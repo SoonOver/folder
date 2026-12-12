@@ -7,7 +7,10 @@ use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
     TextPreview,
 };
+use crate::search::{start_search, SearchBatch, SearchHit};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// ASCII art for the empty-folder state (Candidate A "Folder tab" from
@@ -208,6 +211,21 @@ pub struct FileManagerApp {
     /// Last PDF page-change render failure, shown as a banner inside the
     /// Reader window (the previous page stays visible).
     reader_page_error: Option<String>,
+    /// Global whole-disk search mode (toggled next to the search field).
+    global_search: bool,
+    /// Streaming results of the current global search.
+    search_results: Vec<SearchHit>,
+    search_rx: Option<mpsc::Receiver<SearchBatch>>,
+    search_cancel: Option<Arc<AtomicBool>>,
+    search_scanning: bool,
+    search_truncated: bool,
+    /// `true` once a global search has been started and until it is
+    /// cancelled/exited; distinguishes "no search yet" from "searched,
+    /// zero hits".
+    search_active: bool,
+    /// Bumped on every start/cancel so batches from a superseded search
+    /// (whose receiver is dropped) can never be polled into the new one.
+    search_generation: u64,
 }
 
 impl Default for FileManagerApp {
@@ -235,6 +253,14 @@ impl Default for FileManagerApp {
             reader_request: None,
             reader: None,
             reader_page_error: None,
+            global_search: false,
+            search_results: Vec::new(),
+            search_rx: None,
+            search_cancel: None,
+            search_scanning: false,
+            search_truncated: false,
+            search_active: false,
+            search_generation: 0,
         };
         app.refresh();
         app
@@ -271,20 +297,124 @@ impl FileManagerApp {
     }
 
     fn go_to(&mut self, target: PathBuf) {
+        self.exit_global_search();
         self.navigator.navigate_to(target);
         self.selected = None;
         self.search_text.clear();
         self.refresh();
     }
 
+    /// Cancels any running global scan, drops its receiver (so no stale
+    /// batch can arrive), clears results and turns global mode off.
+    fn exit_global_search(&mut self) {
+        if let Some(cancel) = &self.search_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.search_rx = None;
+        self.search_cancel = None;
+        self.search_scanning = false;
+        self.search_truncated = false;
+        self.search_active = false;
+        self.search_results.clear();
+        self.global_search = false;
+        self.search_generation = self.search_generation.wrapping_add(1);
+    }
+
+    fn global_results_active(&self) -> bool {
+        self.global_search && self.search_active
+    }
+
+    fn start_global_search(&mut self) {
+        if let Some(cancel) = &self.search_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_results.clear();
+        self.search_truncated = false;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_rx = Some(start_search(
+            PathBuf::from("/"),
+            self.search_text.clone(),
+            cancel.clone(),
+        ));
+        self.search_cancel = Some(cancel);
+        self.search_scanning = true;
+        self.search_active = true;
+    }
+
+    fn stop_global_search(&mut self) {
+        if let Some(cancel) = &self.search_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Drains pending batches from the current receiver without blocking.
+    /// Batches from a superseded search cannot arrive: starting a new
+    /// search (or exiting global mode) drops the old receiver and bumps
+    /// `search_generation`.
+    fn poll_search(&mut self, ctx: &egui::Context) {
+        if !self.search_scanning {
+            return;
+        }
+        let generation = self.search_generation;
+        let mut done_truncated: Option<bool> = None;
+        let mut disconnected = false;
+        if let Some(rx) = &self.search_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(SearchBatch::Hits(batch)) => {
+                        if generation == self.search_generation {
+                            self.search_results.extend(batch);
+                        }
+                    }
+                    Ok(SearchBatch::Done { truncated }) => {
+                        done_truncated = Some(truncated);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if done_truncated.is_some() || disconnected {
+            self.search_scanning = false;
+            if let Some(truncated) = done_truncated {
+                self.search_truncated = truncated;
+            }
+            self.search_rx = None;
+            self.search_cancel = None;
+        }
+        if self.search_scanning {
+            ctx.request_repaint();
+        }
+    }
+
+    fn open_file_path(&mut self, path: &Path) {
+        if classify(path) != ReaderKind::Unsupported {
+            self.reader_request = Some(path.to_path_buf());
+        } else if let Err(err) = opener::open(path) {
+            self.error = Some(format!("tidak bisa membuka {}: {err}", path.display()));
+        }
+    }
+
     fn open_entry(&mut self, entry: &Entry) {
         if entry.is_dir {
             let target = entry.path.clone();
             self.go_to(target);
-        } else if classify(&entry.path) != ReaderKind::Unsupported {
-            self.reader_request = Some(entry.path.clone());
-        } else if let Err(err) = opener::open(&entry.path) {
-            self.error = Some(format!("tidak bisa membuka {}: {err}", entry.path.display()));
+        } else {
+            self.open_file_path(&entry.path);
+        }
+    }
+
+    fn open_hit(&mut self, hit: &SearchHit) {
+        if hit.is_dir {
+            let target = hit.path.clone();
+            self.go_to(target);
+        } else {
+            self.open_file_path(&hit.path);
         }
     }
 
@@ -337,6 +467,7 @@ impl FileManagerApp {
         {
             if self.navigator.current.parent().is_some() {
                 if self.navigator.go_up() {
+                    self.exit_global_search();
                     self.selected = None;
                     self.search_text.clear();
                     self.refresh();
@@ -354,6 +485,7 @@ impl FileManagerApp {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Back").clicked() {
                 if self.navigator.go_back() {
+                    self.exit_global_search();
                     self.selected = None;
                     self.search_text.clear();
                     self.refresh();
@@ -361,6 +493,7 @@ impl FileManagerApp {
             }
             if ui.button("Forward").clicked() {
                 if self.navigator.go_forward() {
+                    self.exit_global_search();
                     self.selected = None;
                     self.search_text.clear();
                     self.refresh();
@@ -368,6 +501,7 @@ impl FileManagerApp {
             }
             if ui.button("Up").clicked() {
                 if self.navigator.go_up() {
+                    self.exit_global_search();
                     self.selected = None;
                     self.search_text.clear();
                     self.refresh();
@@ -427,6 +561,28 @@ impl FileManagerApp {
             }
             self.search_has_focus = search_response.has_focus();
 
+            // Global whole-disk search: Enter (or the Search button) runs
+            // it from `/` instead of filtering the current folder.
+            if self.global_search
+                && search_response.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+            {
+                self.start_global_search();
+            }
+
+            let global_response = ui.checkbox(&mut self.global_search, "Global");
+            if global_response.changed() && !self.global_search {
+                self.exit_global_search();
+            }
+            if self.global_search {
+                if ui.button("Search").clicked() {
+                    self.start_global_search();
+                }
+                if self.search_scanning && ui.button("Stop").clicked() {
+                    self.stop_global_search();
+                }
+            }
+
             let hidden_response = ui.checkbox(&mut self.show_hidden, "Hidden");
             if hidden_response.changed() {
                 self.refresh();
@@ -482,6 +638,20 @@ impl FileManagerApp {
     }
 
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        if self.global_results_active() {
+            ui.horizontal(|ui| {
+                ui.label(format!("{} hits", self.search_results.len()));
+                if self.search_scanning {
+                    ui.label("Scanning\u{2026}");
+                }
+                if self.search_truncated {
+                    ui.label("Results capped at 5,000");
+                }
+                ui.separator();
+                ui.label(self.navigator.current.display().to_string());
+            });
+            return;
+        }
         let visible_count = filter_entries(&self.entries, &self.search_text).len();
         ui.horizontal(|ui| {
             ui.label(format!("{visible_count} items"));
@@ -514,6 +684,44 @@ impl FileManagerApp {
             .into_iter()
             .cloned()
             .collect()
+    }
+
+    /// Global results rows: badge, file name, full path in dim text.
+    /// Results stream in via `poll_search`; they are already capped by
+    /// the search core, and this never re-sorts or rebuilds the vec.
+    fn show_global_results(&mut self, ui: &mut egui::Ui) {
+        if self.search_results.is_empty() {
+            if self.search_scanning {
+                ui.label("Scanning\u{2026}");
+            } else {
+                ui.label(format!("No matches for \"{}\"", self.search_text));
+            }
+            return;
+        }
+        let mut pending_open: Option<SearchHit> = None;
+        for hit in &self.search_results {
+            let badge_text = badge_for_path(&hit.path, hit.is_dir);
+            let name = hit
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| hit.path.display().to_string());
+            let path_text = hit.path.display().to_string();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(badge_text);
+                let response = ui.selectable_label(false, name);
+                ui.label(egui::RichText::new(path_text).color(egui::Color32::from_gray(145)));
+                if response.double_clicked() {
+                    pending_open = Some(hit.clone());
+                }
+            });
+            if pending_open.is_some() {
+                break;
+            }
+        }
+        if let Some(hit) = pending_open {
+            self.open_hit(&hit);
+        }
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui) {
@@ -1451,6 +1659,7 @@ impl FileManagerApp {
 impl eframe::App for FileManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_keyboard(ctx);
+        self.poll_search(ctx);
 
         if self.synced_to != self.navigator.current {
             self.path_text = self.navigator.current.display().to_string();
@@ -1482,7 +1691,11 @@ impl eframe::App for FileManagerApp {
             bg_response.context_menu(|ui| {
                 self.show_central_context_menu(ui);
             });
-            if self.entries.is_empty() && self.error.is_none() {
+            if self.global_results_active() {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    self.show_global_results(ui);
+                });
+            } else if self.entries.is_empty() && self.error.is_none() {
                 self.show_empty_state_art(ui);
             } else {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.view_mode {
@@ -1598,12 +1811,14 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
 }
 
 fn badge(entry: &Entry) -> String {
-    if entry.is_dir {
+    badge_for_path(&entry.path, entry.is_dir)
+}
+
+fn badge_for_path(path: &Path, is_dir: bool) -> String {
+    if is_dir {
         return "DIR".to_string();
     }
-    entry
-        .path
-        .extension()
+    path.extension()
         .and_then(|ext| ext.to_str())
         .filter(|ext| !ext.is_empty())
         .map(|ext| ext.to_ascii_uppercase().chars().take(5).collect())

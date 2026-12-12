@@ -4,6 +4,7 @@
 mod app;
 mod fs_ops;
 mod reader;
+mod search;
 mod ui;
 
 fn main() -> eframe::Result {
