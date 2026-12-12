@@ -2469,6 +2469,26 @@ impl FileManagerApp {
                 // rendering; paragraph texts stay in memory either
                 // way, so the dirty-close guard still applies in
                 // view mode.
+                // One save path for the Edit toolbar button, the
+                // View-mode Save button (ribbon formatting can mark
+                // the document dirty in view mode, which has no
+                // editors — without it a mode flip would be required
+                // just to save), and Ctrl+S.
+                let docx_save = |path: &Path,
+                                 paragraphs: &[DocxParagraph],
+                                 original: &mut Vec<DocxParagraph>,
+                                 save_error: &mut Option<String>| {
+                    match save_docx(path, paragraphs) {
+                        Ok(()) => {
+                            *original = paragraphs.to_vec();
+                            *save_error = None;
+                        }
+                        Err(err) => {
+                            *save_error =
+                                Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
+                        }
+                    }
+                };
                 ui.horizontal(|ui| {
                     if *editing {
                         let save_clicked =
@@ -2477,20 +2497,15 @@ impl FileManagerApp {
                             *editing = false;
                         }
                         if save_clicked {
-                            match save_docx(path, paragraphs) {
-                                Ok(()) => {
-                                    *original = paragraphs.clone();
-                                    *save_error = None;
-                                }
-                                Err(err) => {
-                                    *save_error = Some(format!(
-                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
-                                    ));
-                                }
-                            }
+                            docx_save(path, paragraphs, original, save_error);
                         }
-                    } else if ui.button("Edit").clicked() {
-                        *editing = true;
+                    } else {
+                        if ui.button("Edit").clicked() {
+                            *editing = true;
+                        }
+                        if ui.add_enabled(dirty, egui::Button::new("Save")).clicked() {
+                            docx_save(path, paragraphs, original, save_error);
+                        }
                     }
                     if dirty {
                         ui.label("\u{2022} modified");
@@ -2679,16 +2694,7 @@ impl FileManagerApp {
                 if *editing && dirty && no_dialog_open {
                     let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
                     if ctrl_s {
-                        match save_docx(path, paragraphs) {
-                            Ok(()) => {
-                                *original = paragraphs.clone();
-                                *save_error = None;
-                            }
-                            Err(err) => {
-                                *save_error =
-                                    Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                            }
-                        }
+                        docx_save(path, paragraphs, original, save_error);
                     }
                 }
                 if *editing {
@@ -2890,17 +2896,11 @@ impl FileManagerApp {
                     }
                     _ => false,
                 };
-                let formula_dirty = formula_bar_for.is_some_and(|(r, c)| {
-                    let sheet = &doc.sheets[*active_sheet];
-                    sheet
-                        .rows
-                        .get(r)
-                        .and_then(|row| row.get(c))
-                        .is_some_and(|cell| {
-                            cell.formula.clone().unwrap_or_else(|| cell.value.clone())
-                                != *formula_bar_draft
-                        })
-                });
+                let formula_dirty = formula_bar_is_dirty(
+                    &doc.sheets[*active_sheet],
+                    formula_bar_for,
+                    formula_bar_draft,
+                );
                 let toolbar_dirty = *dirty || draft_dirty || rename_dirty || formula_dirty;
                 let mut save_clicked = false;
                 let mut close_button_clicked = false;
@@ -3105,6 +3105,14 @@ impl FileManagerApp {
                         dirty,
                     );
                 }
+                // Frame-local: a bar/toolbar field consumed Enter or
+                // Esc this frame. `key_pressed` reads the whole-frame
+                // input snapshot, so without this the same Enter that
+                // commits a bar field would leak into `render_grid`'s
+                // "Enter starts editing" block (and Esc/Tab into its
+                // edit keys) below — mirroring the rename capture
+                // `grid_keys_suppressed_at_frame_start` above.
+                let mut bar_key_consumed = false;
                 // Formula bar + name box (above the grid) and the
                 // cell-style toolbar (below it, above the grid).
                 // Drafts reseed from the selection whenever it
@@ -3157,7 +3165,15 @@ impl FileManagerApp {
                             ui.add(egui::TextEdit::singleline(name_box_draft).desired_width(70.0));
                         if nb_resp.has_focus() {
                             reader_editor_focus = true;
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                bar_key_consumed = true;
+                                nb_resp.surrender_focus();
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+                                bar_key_consumed = true;
+                            }
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                bar_key_consumed = true;
                                 let target = parse_cell_address(name_box_draft)
                                     .filter(|&(r, c)| r < row_count && c < col_count);
                                 match target {
@@ -3198,6 +3214,12 @@ impl FileManagerApp {
                         let fb_focused_now = fb_resp.has_focus();
                         if fb_focused_now {
                             reader_editor_focus = true;
+                            if ui.input(|i| {
+                                i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab)
+                            }) {
+                                bar_key_consumed = true;
+                                fb_resp.surrender_focus();
+                            }
                             if !*formula_bar_focused {
                                 commit_grid_draft(
                                     grid,
@@ -3208,6 +3230,7 @@ impl FileManagerApp {
                                 );
                             }
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                bar_key_consumed = true;
                                 preseed_formula_commit(
                                     grid,
                                     doc,
@@ -3295,7 +3318,14 @@ impl FileManagerApp {
                         *xlsx_font_name_focused = font_resp.has_focus();
                         if font_resp.has_focus() {
                             reader_editor_focus = true;
+                            if ui.input(|i| {
+                                i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab)
+                            }) {
+                                bar_key_consumed = true;
+                                font_resp.surrender_focus();
+                            }
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                bar_key_consumed = true;
                                 if let Some(rect) = rect {
                                     let name = xlsx_font_draft.trim();
                                     let value = if name.is_empty() {
@@ -3323,7 +3353,14 @@ impl FileManagerApp {
                         *xlsx_font_size_focused = size_resp.has_focus();
                         if size_resp.has_focus() {
                             reader_editor_focus = true;
+                            if ui.input(|i| {
+                                i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Tab)
+                            }) {
+                                bar_key_consumed = true;
+                                size_resp.surrender_focus();
+                            }
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                bar_key_consumed = true;
                                 if let Some(rect) = rect {
                                     // Unparseable / non-positive sizes
                                     // are ignored (draft kept).
@@ -3360,6 +3397,19 @@ impl FileManagerApp {
                                 let value = format_hex_color(fill);
                                 if apply_xlsx_style(&mut doc.sheets[*active_sheet], rect, |cell| {
                                     cell.fill_color = Some(value.clone())
+                                }) {
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("No fill"))
+                            .on_hover_text("Clear fill color")
+                            .clicked()
+                        {
+                            if let Some(rect) = rect {
+                                if apply_xlsx_style(&mut doc.sheets[*active_sheet], rect, |cell| {
+                                    cell.fill_color = None
                                 }) {
                                     *dirty = true;
                                 }
@@ -3484,7 +3534,9 @@ impl FileManagerApp {
                     grid,
                     dirty,
                     false,
-                    grid_keys_suppressed_at_frame_start || renaming_sheet.is_some(),
+                    grid_keys_suppressed_at_frame_start
+                        || renaming_sheet.is_some()
+                        || bar_key_consumed,
                 ) {
                     reader_editor_focus = true;
                 }
@@ -4349,10 +4401,15 @@ fn commit_grid_draft(grid: &mut GridState, model: &mut dyn GridModel, dirty: &mu
 }
 
 /// Stage the formula-bar draft as the grid draft (when no grid edit
-/// is active and the bar's cell is still in bounds) so the next
-/// `commit_grid_draft`/`commit_xlsx_drafts` funnel call commits it
-/// with the usual `=` -> formula semantics. No-op otherwise: an
-/// active grid draft always wins over the bar draft.
+/// is active) so the next `commit_grid_draft`/`commit_xlsx_drafts`
+/// funnel call commits it with the usual `=` -> formula semantics.
+/// No-op otherwise: an active grid draft always wins over the bar
+/// draft. The bar's cell may sit beyond a ragged row's length (the
+/// virtual grid selects by max-column count) or even beyond the
+/// last row: no bound is checked here because the funnel's
+/// `set_cell` pads rows/columns on commit, exactly like typed grid
+/// edits — staging unconditionally (sheet must exist) is what keeps
+/// a typed formula-bar commit from silently vanishing.
 fn preseed_formula_commit(
     grid: &mut GridState,
     doc: &XlsxDocument,
@@ -4363,16 +4420,33 @@ fn preseed_formula_commit(
     if grid.editing.is_some() {
         return;
     }
-    if let Some((row, col)) = *formula_bar_for {
-        let sheet = match doc.sheets.get(active_sheet) {
-            Some(sheet) => sheet,
-            None => return,
-        };
-        if row < sheet.rows.len() && sheet.rows.get(row).is_some_and(|r| col < r.len()) {
-            grid.editing = Some((row, col));
-            grid.draft = formula_bar_draft.to_string();
-        }
+    if doc.sheets.get(active_sheet).is_none() {
+        return;
     }
+    if let Some((row, col)) = *formula_bar_for {
+        grid.editing = Some((row, col));
+        grid.draft = formula_bar_draft.to_string();
+    }
+}
+
+/// Whether the formula-bar draft differs from its cell's current
+/// edit text (missing/ragged cells read as empty, so any non-empty
+/// staged draft counts dirty and enables Save).
+fn formula_bar_is_dirty(
+    sheet: &XlsxSheet,
+    formula_bar_for: &Option<(usize, usize)>,
+    formula_bar_draft: &str,
+) -> bool {
+    let Some((row, col)) = *formula_bar_for else {
+        return false;
+    };
+    let current = sheet
+        .rows
+        .get(row)
+        .and_then(|r| r.get(col))
+        .map(|cell| cell.formula.clone().unwrap_or_else(|| cell.value.clone()))
+        .unwrap_or_default();
+    current != formula_bar_draft
 }
 
 /// Whether an in-progress draft differs from the cell's current
@@ -5548,6 +5622,8 @@ fn build_docx_layout_jobs(
             font_id.size = 22.0;
         } else if para.heading_level == Some(2) {
             font_id.size = 18.0;
+        } else if para.heading_level == Some(3) {
+            font_id.size = 16.0;
         }
         // `TextFormat` has no bold flag; egui's strong treatment is the
         // strong text colour, applied to headings/bold paragraphs here.
@@ -6950,10 +7026,118 @@ mod tests {
         };
         preseed_formula_commit(&mut grid, &doc, 0, &Some((0, 0)), "=A1+1");
         assert_eq!(grid.draft, "grid");
-        // Out-of-bounds bar target stages nothing.
+        // Beyond-model bar targets still stage: the funnel's
+        // `set_cell` pads on commit (ragged cells selectable via the
+        // virtual grid's max-column count must not lose bar text).
         let mut grid = GridState::default();
         preseed_formula_commit(&mut grid, &doc, 0, &Some((9, 9)), "x");
-        assert_eq!(grid.editing, None);
+        assert_eq!(grid.editing, Some((9, 9)));
+        assert_eq!(grid.draft, "x");
+    }
+
+    #[test]
+    fn preseeded_bar_commit_pads_ragged_and_beyond_row_cells() {
+        // Ragged sheet: row 0 has one cell, row 1 has three; (0, 2)
+        // is selectable in the virtual grid but missing in the model.
+        let mut doc = XlsxDocument {
+            sheets: vec![XlsxSheet {
+                name: "S".to_string(),
+                rows: vec![
+                    vec![XlsxCell {
+                        value: "1".to_string(),
+                        ..Default::default()
+                    }],
+                    vec![
+                        XlsxCell::default(),
+                        XlsxCell::default(),
+                        XlsxCell::default(),
+                    ],
+                ],
+            }],
+        };
+        let sheet = &doc.sheets[0];
+        assert!(formula_bar_is_dirty(sheet, &Some((0, 2)), "typed"));
+        assert!(!formula_bar_is_dirty(sheet, &Some((0, 2)), ""));
+        assert!(!formula_bar_is_dirty(sheet, &Some((0, 0)), "1"));
+        assert!(formula_bar_is_dirty(sheet, &Some((0, 0)), "=1+1"));
+        assert!(!formula_bar_is_dirty(sheet, &None, "typed"));
+
+        let mut grid = GridState::default();
+        preseed_formula_commit(&mut grid, &doc, 0, &Some((0, 2)), "=SUM(A1:A1)");
+        let mut dirty = false;
+        commit_grid_draft(
+            &mut grid,
+            &mut XlsxGridAdapter {
+                sheet: &mut doc.sheets[0],
+            },
+            &mut dirty,
+        );
+        assert!(dirty);
+        assert_eq!(doc.sheets[0].rows[0].len(), 3);
+        assert_eq!(
+            doc.sheets[0].rows[0][2].formula.as_deref(),
+            Some("=SUM(A1:A1)")
+        );
+
+        // Row beyond the model: commit pads intermediate rows.
+        let mut grid = GridState::default();
+        preseed_formula_commit(&mut grid, &doc, 0, &Some((4, 1)), "deep");
+        assert!(formula_bar_is_dirty(&doc.sheets[0], &Some((4, 1)), "deep"));
+        let mut dirty = false;
+        commit_grid_draft(
+            &mut grid,
+            &mut XlsxGridAdapter {
+                sheet: &mut doc.sheets[0],
+            },
+            &mut dirty,
+        );
+        assert!(dirty);
+        assert_eq!(doc.sheets[0].rows.len(), 5);
+        assert_eq!(doc.sheets[0].rows[4][1].value, "deep");
+    }
+
+    #[test]
+    fn docx_layout_jobs_size_heading3_between_h2_and_base() {
+        let para = |text: &str, heading: Option<u8>| DocxParagraph {
+            text: text.to_string(),
+            heading_level: heading,
+            in_table: false,
+            style_id: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            font_name: None,
+            font_size_pt: None,
+            alignment: DocxAlignment::Left,
+        };
+        let paras = vec![
+            para("h3", Some(3)),
+            para("plain", None),
+            para("title-ish", Some(1)),
+        ];
+        // Last para gets an explicit size, which must win over H1.
+        let mut paras = paras;
+        paras[2].font_size_pt = Some(30.0);
+        let jobs = build_docx_layout_jobs(
+            &paras,
+            &egui::FontId::monospace(14.0),
+            egui::Color32::WHITE,
+            egui::Color32::LIGHT_GRAY,
+            400.0,
+        );
+        let size_of = |text: &str| {
+            for job in &jobs {
+                for section in &job.sections {
+                    if job.text[section.byte_range.clone()] == *text {
+                        return section.format.font_id.size;
+                    }
+                }
+            }
+            panic!("section for {text:?} present");
+        };
+        assert_eq!(size_of("h3"), 16.0);
+        assert_eq!(size_of("plain"), 14.0);
+        assert_eq!(size_of("title-ish"), 30.0);
     }
 
     #[test]
