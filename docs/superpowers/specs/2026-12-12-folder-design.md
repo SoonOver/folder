@@ -142,6 +142,17 @@ permission-denied folders or unreadable files.
    / GitHub references) used ONLY as background/decoration — e.g. the
    empty-folder state — while the rest of the UI stays a normal file
    manager. Font is JetBrains Mono everywhere.
+8. **Global search (owner, 2026-12-13):** besides filtering the current
+   folder, a search mode scans the whole disk from `/` by file name
+   (skipping `/proc`, `/sys`, `/dev`, `/run`; permission errors skipped),
+   running parallel/streaming on a background thread with cancellation
+   and a result cap, so it stays fast. Content (grep) search is out.
+9. **Reader edit mode (owner, 2026-12-13):** text/code files can be
+   edited in the Reader with syntax highlighting (syntect, dark theme
+   matching the UI). Saving is manual (Ctrl+S / Save button); closing
+   or discarding with unsaved changes asks first. Truncated (>2 MiB)
+   and binary previews stay read-only — editing a partial buffer must
+   never overwrite the full file. Images/PDF stay read-only.
 
 ## Left to the builder
 
