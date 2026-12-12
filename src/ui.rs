@@ -1,20 +1,22 @@
 use crate::app::{bookmarks, Navigator};
-use crate::fs_ops::{filter_entries, format_size, list_entries, sort_entries, Entry, SortKey};
+use crate::fs_ops::{
+    copy_entry, create_dir, create_empty_file, delete_permanent, filter_entries, find_collisions,
+    format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
+};
 use crate::reader::{classify, ReaderKind};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Placeholder ASCII art for the empty-folder state. Final artwork will be
-/// swapped in later; only this constant needs to change. Rendered only when
-/// the current listing is empty (see `show_empty_state_art`).
-const EMPTY_STATE_ART: &str = r"
-   ________________________
-  /                        \
- |     .--------.         |
- |     | folder | empty   |
- |     '--------'         |
-  \______________________/
-";
+/// ASCII art for the empty-folder state (Candidate A "Folder tab" from
+/// `.superpowers/sdd/2026-12-12-folder/research-ascii.md`, verbatim).
+/// Rendered only when the listing is empty (see `show_empty_state_art`).
+const EMPTY_STATE_ART: &str = r"  +------------+
+  |  folder    +-----------------+
+  |                              |
+  |         ( empty )            |
+  |                              |
+  +------------------------------+";
+
 
 /// Loads JetBrains Mono from a system font path and points both the
 /// proportional and monospace families at it, so the whole UI (including
@@ -43,10 +45,29 @@ pub fn setup_fonts(ctx: &egui::Context) {
             .unwrap_or_default();
         fonts.families.insert(egui::FontFamily::Proportional, bundled);
     } else {
+        // JetBrains Mono first; egui's bundled defaults stay after it as
+        // fallback for glyphs JetBrains Mono lacks.
+        let defaults = egui::FontDefinitions::default();
+        let mut proportional = family.clone();
+        if let Some(bundled) = defaults.families.get(&egui::FontFamily::Proportional) {
+            for name in bundled {
+                if !proportional.contains(name) {
+                    proportional.push(name.clone());
+                }
+            }
+        }
+        let mut monospace = family;
+        if let Some(bundled) = defaults.families.get(&egui::FontFamily::Monospace) {
+            for name in bundled {
+                if !monospace.contains(name) {
+                    monospace.push(name.clone());
+                }
+            }
+        }
         fonts
             .families
-            .insert(egui::FontFamily::Proportional, family.clone());
-        fonts.families.insert(egui::FontFamily::Monospace, family);
+            .insert(egui::FontFamily::Proportional, proportional);
+        fonts.families.insert(egui::FontFamily::Monospace, monospace);
     }
     ctx.set_fonts(fonts);
 }
@@ -88,6 +109,42 @@ enum CreateKind {
     File,
 }
 
+#[derive(Debug, Clone)]
+enum NamePromptMode {
+    NewFolder,
+    NewFile,
+    Rename { from: PathBuf },
+}
+
+/// Operation awaiting input/confirmation in a dialog. `ConfirmOverwrite`
+/// is the paste flow (sources keep their names in `dest_dir`);
+/// `ConfirmOverwriteNamed` carries the explicit destination (and create
+/// kind) that the paste shape cannot express for rename/create.
+#[derive(Debug, Clone)]
+enum PendingOp {
+    NamePrompt {
+        mode: NamePromptMode,
+        text: String,
+    },
+    ConfirmOverwrite {
+        sources: Vec<PathBuf>,
+        cut: bool,
+        dest_dir: PathBuf,
+        collisions: Vec<PathBuf>,
+    },
+    ConfirmOverwriteNamed {
+        from: Option<PathBuf>,
+        to: PathBuf,
+        create_kind: Option<CreateKind>,
+    },
+    ConfirmPermanentDelete {
+        targets: Vec<PathBuf>,
+    },
+    Properties {
+        entry: Entry,
+    },
+}
+
 pub struct FileManagerApp {
     navigator: Navigator,
     entries: Vec<Entry>,
@@ -99,7 +156,7 @@ pub struct FileManagerApp {
     /// Set by Ctrl+F; consumed (and cleared) when the search field is next drawn.
     search_focus: bool,
     show_hidden: bool,
-    /// Internal clipboard: (sources, cut?). Task 6 wires Paste to it.
+    /// Internal clipboard: (sources, cut?).
     clipboard: Option<(Vec<PathBuf>, bool)>,
     error: Option<String>,
     path_text: String,
@@ -110,9 +167,10 @@ pub struct FileManagerApp {
     /// Focus state seen on the previous frame, for the Backspace shortcut.
     path_has_focus: bool,
     search_has_focus: bool,
-    /// Task 6: render the name-input dialog while this is `Some(..)` and
-    /// perform the create via `fs_ops::create_dir` / `create_empty_file`.
-    pending_create: Option<CreateKind>,
+    /// Dialog awaiting input/confirmation while this is `Some(..)`.
+    pending_op: Option<PendingOp>,
+    /// Last rejected name-prompt attempt, shown inside the prompt dialog.
+    name_prompt_error: Option<String>,
     /// Task 7: consumed by opening the Reader window for this path.
     reader_request: Option<PathBuf>,
 }
@@ -137,7 +195,8 @@ impl Default for FileManagerApp {
             synced_to: start,
             path_has_focus: false,
             search_has_focus: false,
-            pending_create: None,
+            pending_op: None,
+            name_prompt_error: None,
             reader_request: None,
         };
         app.refresh();
@@ -177,6 +236,7 @@ impl FileManagerApp {
     fn go_to(&mut self, target: PathBuf) {
         self.navigator.navigate_to(target);
         self.selected = None;
+        self.search_text.clear();
         self.refresh();
     }
 
@@ -214,12 +274,13 @@ impl FileManagerApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
-        let (ctrl_l, ctrl_f, ctrl_h, backspace) = ctx.input(|input| {
+        let (ctrl_l, ctrl_f, ctrl_h, backspace, delete) = ctx.input(|input| {
             (
                 input.modifiers.ctrl && input.key_pressed(egui::Key::L),
                 input.modifiers.ctrl && input.key_pressed(egui::Key::F),
                 input.modifiers.ctrl && input.key_pressed(egui::Key::H),
                 input.key_pressed(egui::Key::Backspace),
+                input.key_pressed(egui::Key::Delete),
             )
         });
         if ctrl_l {
@@ -236,8 +297,14 @@ impl FileManagerApp {
             if self.navigator.current.parent().is_some() {
                 if self.navigator.go_up() {
                     self.selected = None;
+                    self.search_text.clear();
                     self.refresh();
                 }
+            }
+        }
+        if delete && !self.path_has_focus && !self.search_has_focus && self.pending_op.is_none() {
+            if let Some(path) = self.selected.clone() {
+                self.trash_path(&path);
             }
         }
     }
@@ -247,18 +314,21 @@ impl FileManagerApp {
             if ui.button("Back").clicked() {
                 if self.navigator.go_back() {
                     self.selected = None;
+                    self.search_text.clear();
                     self.refresh();
                 }
             }
             if ui.button("Forward").clicked() {
                 if self.navigator.go_forward() {
                     self.selected = None;
+                    self.search_text.clear();
                     self.refresh();
                 }
             }
             if ui.button("Up").clicked() {
                 if self.navigator.go_up() {
                     self.selected = None;
+                    self.search_text.clear();
                     self.refresh();
                 }
             }
@@ -284,10 +354,18 @@ impl FileManagerApp {
                 self.refresh();
             }
             if ui.button("New Folder").clicked() {
-                self.pending_create = Some(CreateKind::Folder);
+                self.name_prompt_error = None;
+                self.pending_op = Some(PendingOp::NamePrompt {
+                    mode: NamePromptMode::NewFolder,
+                    text: String::new(),
+                });
             }
             if ui.button("New File").clicked() {
-                self.pending_create = Some(CreateKind::File);
+                self.name_prompt_error = None;
+                self.pending_op = Some(PendingOp::NamePrompt {
+                    mode: NamePromptMode::NewFile,
+                    text: String::new(),
+                });
             }
 
             ui.selectable_value(&mut self.view_mode, ViewMode::List, "List");
@@ -469,12 +547,12 @@ impl FileManagerApp {
     }
 
     fn show_empty_message(&self, ui: &mut egui::Ui) {
+        // The empty-listing/no-error case never reaches here: the central
+        // panel renders `show_empty_state_art` for it instead.
         if !self.search_text.is_empty() {
             ui.label(format!("No matches for \"{}\"", self.search_text));
         } else if self.error.is_some() {
             ui.label("Folder could not be loaded");
-        } else {
-            ui.label("No items in this folder");
         }
     }
 
@@ -515,8 +593,7 @@ impl FileManagerApp {
         });
     }
 
-    // Task 6 fills in Rename / Paste / Delete / Properties; Task 7 owns the
-    // Reader window behind `reader_request`. The menu structure stays put.
+    // Task 7 owns the Reader window behind `reader_request`.
     fn show_context_menu(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         if ui.button("Open").clicked() {
             ui.close();
@@ -528,9 +605,15 @@ impl FileManagerApp {
                 self.reader_request = Some(entry.path.clone());
             }
         }
-        // Task 6: rename dialog.
         if ui.button("Rename").clicked() {
             ui.close();
+            self.name_prompt_error = None;
+            self.pending_op = Some(PendingOp::NamePrompt {
+                mode: NamePromptMode::Rename {
+                    from: entry.path.clone(),
+                },
+                text: entry.name.clone(),
+            });
         }
         if ui.button("Copy").clicked() {
             ui.close();
@@ -540,23 +623,454 @@ impl FileManagerApp {
             ui.close();
             self.clipboard = Some((vec![entry.path.clone()], true));
         }
-        // Task 6: paste (copy/move with collision handling) from `clipboard`.
         let clipboard_ready = self.clipboard.is_some();
         if ui.add_enabled(clipboard_ready, egui::Button::new("Paste")).clicked() {
             ui.close();
-        }
-        // Task 6: confirm + trash/permanent delete.
-        if ui.button("Delete").clicked() {
-            ui.close();
-        }
-        // Task 6: properties dialog.
-        if ui.button("Properties").clicked() {
-            ui.close();
+            self.paste();
         }
         if ui.button("Copy Path").clicked() {
             ui.close();
             ui.ctx().copy_text(entry.path.display().to_string());
         }
+        if ui.button("Properties").clicked() {
+            ui.close();
+            self.pending_op = Some(PendingOp::Properties {
+                entry: entry.clone(),
+            });
+        }
+        if ui.button("Delete").clicked() {
+            ui.close();
+            let path = entry.path.clone();
+            self.trash_path(&path);
+        }
+        ui.separator();
+        if ui
+            .button(egui::RichText::new("Delete Permanently…").color(egui::Color32::RED))
+            .clicked()
+        {
+            ui.close();
+            self.pending_op = Some(PendingOp::ConfirmPermanentDelete {
+                targets: vec![entry.path.clone()],
+            });
+        }
+    }
+
+    fn trash_path(&mut self, path: &Path) {
+        let result = trash_entry(path);
+        self.refresh();
+        if let Err(err) = result {
+            self.error = Some(format!("gagal memindahkan ke sampah: {err}"));
+        }
+    }
+
+    fn paste(&mut self) {
+        let Some((sources, cut)) = self.clipboard.clone() else {
+            return;
+        };
+        let dest_dir = self.navigator.current.clone();
+        let collisions = find_collisions(&sources, &dest_dir);
+        if collisions.is_empty() {
+            self.execute_paste(&sources, cut, &dest_dir, &[]);
+        } else {
+            self.pending_op = Some(PendingOp::ConfirmOverwrite {
+                sources,
+                cut,
+                dest_dir,
+                collisions,
+            });
+        }
+    }
+
+    /// Removes `collisions` first (overwrite), then copies/moves each
+    /// source into `dest_dir`. Stops at the first error.
+    fn execute_paste(
+        &mut self,
+        sources: &[PathBuf],
+        cut: bool,
+        dest_dir: &Path,
+        collisions: &[PathBuf],
+    ) {
+        let mut result: Result<(), String> = Ok(());
+        for collision in collisions {
+            if let Err(err) = delete_permanent(collision) {
+                result = Err(err);
+                break;
+            }
+        }
+        if result.is_ok() {
+            for source in sources {
+                let Some(file_name) = source.file_name() else {
+                    continue;
+                };
+                let dst = dest_dir.join(file_name);
+                if source == &dst {
+                    continue;
+                }
+                let op_result = if cut {
+                    move_entry(source, &dst)
+                } else {
+                    copy_entry(source, &dst)
+                };
+                if let Err(err) = op_result {
+                    result = Err(err);
+                    break;
+                }
+            }
+        }
+        self.refresh();
+        if let Err(err) = result {
+            let verb = if cut {
+                "gagal memindahkan"
+            } else {
+                "gagal menyalin"
+            };
+            self.error = Some(format!("{verb}: {err}"));
+        } else if cut {
+            self.clipboard = None;
+        }
+    }
+
+    /// Returns `true` when the name was accepted (executed or routed to an
+    /// overwrite confirmation); `false` keeps the prompt open.
+    fn confirm_name_prompt(&mut self, mode: &NamePromptMode, text: &str) -> bool {
+        let name = text.trim();
+        if !is_valid_name(name) {
+            self.name_prompt_error =
+                Some("Nama tidak boleh kosong atau mengandung '/'".to_string());
+            return false;
+        }
+        self.name_prompt_error = None;
+        match mode {
+            NamePromptMode::NewFolder => self.create_named(CreateKind::Folder, name),
+            NamePromptMode::NewFile => self.create_named(CreateKind::File, name),
+            NamePromptMode::Rename { from } => self.rename_named(from, name),
+        }
+        true
+    }
+
+    fn create_named(&mut self, kind: CreateKind, name: &str) {
+        let dest = self.navigator.current.join(name);
+        if path_exists(&dest) {
+            self.pending_op = Some(PendingOp::ConfirmOverwriteNamed {
+                from: None,
+                to: dest,
+                create_kind: Some(kind),
+            });
+            return;
+        }
+        let result = match kind {
+            CreateKind::Folder => create_dir(&dest),
+            CreateKind::File => create_empty_file(&dest),
+        };
+        if result.is_ok() {
+            self.selected = Some(dest.clone());
+        }
+        self.refresh();
+        if let Err(err) = result {
+            let what = match kind {
+                CreateKind::Folder => "gagal membuat folder",
+                CreateKind::File => "gagal membuat file",
+            };
+            self.error = Some(format!("{what}: {err}"));
+        }
+    }
+
+    fn rename_named(&mut self, from: &Path, name: &str) {
+        let parent = from
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.navigator.current.clone());
+        let to = parent.join(name);
+        if to == from {
+            return;
+        }
+        if path_exists(&to) {
+            self.pending_op = Some(PendingOp::ConfirmOverwriteNamed {
+                from: Some(from.to_path_buf()),
+                to,
+                create_kind: None,
+            });
+            return;
+        }
+        let result = rename_entry(from, &to);
+        if result.is_ok() && self.selected.as_deref() == Some(from) {
+            self.selected = Some(to.clone());
+        }
+        self.refresh();
+        if let Err(err) = result {
+            self.error = Some(format!("gagal mengganti nama: {err}"));
+        }
+    }
+
+    fn execute_overwrite_named(
+        &mut self,
+        from: Option<PathBuf>,
+        to: PathBuf,
+        create_kind: Option<CreateKind>,
+    ) {
+        let context = match (&from, create_kind) {
+            (Some(_), _) => "gagal mengganti nama",
+            (None, Some(CreateKind::Folder)) => "gagal membuat folder",
+            (None, Some(CreateKind::File)) => "gagal membuat file",
+            (None, None) => "gagal menimpa",
+        };
+        let mut result = delete_permanent(&to);
+        if result.is_ok() {
+            result = match (&from, create_kind) {
+                (Some(from), _) => rename_entry(from, &to),
+                (None, Some(CreateKind::Folder)) => create_dir(&to),
+                (None, Some(CreateKind::File)) => create_empty_file(&to),
+                (None, None) => Ok(()),
+            };
+        }
+        if result.is_ok() {
+            if let Some(from) = &from {
+                if self.selected.as_deref() == Some(from.as_path()) {
+                    self.selected = Some(to.clone());
+                }
+            } else {
+                self.selected = Some(to.clone());
+            }
+        }
+        self.refresh();
+        if let Err(err) = result {
+            self.error = Some(format!("{context}: {err}"));
+        }
+    }
+
+    fn execute_permanent_delete(&mut self, targets: &[PathBuf]) {
+        let mut result: Result<(), String> = Ok(());
+        for target in targets {
+            if let Err(err) = delete_permanent(target) {
+                result = Err(err);
+                break;
+            }
+        }
+        self.refresh();
+        if let Err(err) = result {
+            self.error = Some(format!("gagal menghapus permanen: {err}"));
+        }
+    }
+
+    fn show_pending_op(&mut self, ctx: &egui::Context) {
+        let Some(op) = self.pending_op.take() else {
+            return;
+        };
+        match op {
+            PendingOp::NamePrompt { mode, text } => self.show_name_prompt(ctx, mode, text),
+            PendingOp::ConfirmOverwrite {
+                sources,
+                cut,
+                dest_dir,
+                collisions,
+            } => self.show_confirm_overwrite(ctx, &sources, cut, &dest_dir, &collisions),
+            PendingOp::ConfirmOverwriteNamed {
+                from,
+                to,
+                create_kind,
+            } => self.show_confirm_overwrite_named(ctx, from, to, create_kind),
+            PendingOp::ConfirmPermanentDelete { targets } => {
+                self.show_confirm_permanent_delete(ctx, &targets)
+            }
+            PendingOp::Properties { entry } => self.show_properties(ctx, &entry),
+        }
+    }
+
+    fn show_name_prompt(&mut self, ctx: &egui::Context, mode: NamePromptMode, mut text: String) {
+        let title = match &mode {
+            NamePromptMode::NewFolder => "New Folder",
+            NamePromptMode::NewFile => "New File",
+            NamePromptMode::Rename { .. } => "Rename",
+        };
+        let prompt_error = self.name_prompt_error.clone();
+        let original = text.clone();
+        #[derive(PartialEq)]
+        enum Outcome {
+            Stay,
+            Confirm,
+            Cancel,
+        }
+        let mut outcome = Outcome::Stay;
+        let mut open = true;
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Nama:");
+                let response =
+                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(220.0));
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    outcome = Outcome::Confirm;
+                }
+                if let Some(err) = &prompt_error {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        outcome = Outcome::Cancel;
+                    }
+                    let valid = is_valid_name(&text);
+                    if ui.add_enabled(valid, egui::Button::new("OK")).clicked() {
+                        outcome = Outcome::Confirm;
+                    }
+                });
+            });
+        if text != original {
+            self.name_prompt_error = None;
+        }
+        match outcome {
+            Outcome::Confirm => {
+                if !self.confirm_name_prompt(&mode, &text) {
+                    self.pending_op = Some(PendingOp::NamePrompt { mode, text });
+                }
+            }
+            Outcome::Cancel => {}
+            Outcome::Stay => {
+                if open {
+                    self.pending_op = Some(PendingOp::NamePrompt { mode, text });
+                }
+            }
+        }
+    }
+
+    fn show_confirm_overwrite(
+        &mut self,
+        ctx: &egui::Context,
+        sources: &[PathBuf],
+        cut: bool,
+        dest_dir: &Path,
+        collisions: &[PathBuf],
+    ) {
+        let mut open = true;
+        let mut confirmed = false;
+        egui::Window::new("Timpa?")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Item berikut sudah ada di folder tujuan dan akan ditimpa:");
+                for collision in collisions {
+                    ui.label(collision.display().to_string());
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        // Dismiss: `pending_op` was taken, so it is not shown again.
+                    }
+                    if ui.button("Timpa").clicked() {
+                        confirmed = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.execute_paste(sources, cut, dest_dir, collisions);
+        }
+    }
+
+    fn show_confirm_overwrite_named(
+        &mut self,
+        ctx: &egui::Context,
+        from: Option<PathBuf>,
+        to: PathBuf,
+        create_kind: Option<CreateKind>,
+    ) {
+        let mut open = true;
+        let mut confirmed = false;
+        egui::Window::new("Timpa?")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Item berikut sudah ada dan akan ditimpa:");
+                ui.label(to.display().to_string());
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        // Dismiss: `pending_op` was taken, so it is not shown again.
+                    }
+                    if ui.button("Timpa").clicked() {
+                        confirmed = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.execute_overwrite_named(from, to, create_kind);
+        }
+    }
+
+    fn show_confirm_permanent_delete(&mut self, ctx: &egui::Context, targets: &[PathBuf]) {
+        let mut open = true;
+        let mut confirmed = false;
+        egui::Window::new("Hapus Permanen")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Item berikut akan dihapus permanen dan tidak bisa dikembalikan:");
+                for target in targets {
+                    ui.label(target.display().to_string());
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        // Dismiss: `pending_op` was taken, so it is not shown again.
+                    }
+                    if ui
+                        .button(egui::RichText::new("Hapus Permanen").color(egui::Color32::RED))
+                        .clicked()
+                    {
+                        confirmed = true;
+                    }
+                });
+            });
+        if confirmed {
+            self.execute_permanent_delete(targets);
+        }
+    }
+
+    fn show_properties(&mut self, ctx: &egui::Context, entry: &Entry) {
+        let mut open = true;
+        egui::Window::new("Properties")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("properties").num_columns(2).show(ui, |ui| {
+                    ui.label("Name");
+                    ui.label(&entry.name);
+                    ui.end_row();
+                    ui.label("Type");
+                    ui.label(entry_type_label(entry));
+                    ui.end_row();
+                    ui.label(if entry.is_dir { "Contents" } else { "Size" });
+                    if entry.is_dir {
+                        match count_dir_entries(&entry.path) {
+                            Some(count) => {
+                                ui.label(format!("{count} items"));
+                            }
+                            None => {
+                                ui.label("-");
+                            }
+                        }
+                    } else {
+                        ui.label(entry.size.map(format_size).unwrap_or_else(|| "-".to_string()));
+                    }
+                    ui.end_row();
+                    ui.label("Modified");
+                    let modified = format_modified(entry.modified);
+                    ui.label(if modified.is_empty() { "-" } else { modified.as_str() });
+                    ui.end_row();
+                    ui.label("Mode (octal)");
+                    ui.label(
+                        entry
+                            .mode
+                            .map(|mode| format!("0o{:o}", mode & 0o7777))
+                            .unwrap_or_else(|| "-".to_string()),
+                    );
+                    ui.end_row();
+                });
+                if ui.button("Close").clicked() {
+                    // Dismiss: `pending_op` was taken, so it is not shown again.
+                }
+            });
     }
 
     fn show_error_window(&mut self, ctx: &egui::Context) {
@@ -616,10 +1130,38 @@ impl eframe::App for FileManagerApp {
         });
 
         self.show_error_window(ctx);
+        self.show_pending_op(ctx);
 
-        // Task 6: when `pending_create` is Some(..), show the create dialog.
         // Task 7: when `reader_request` is Some(path), open the Reader window.
     }
+}
+
+fn path_exists(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+/// A name is accepted when its trimmed form is non-empty, contains no
+/// `/`, and is not `.` or `..`.
+fn is_valid_name(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && !name.contains('/') && name != "." && name != ".."
+}
+
+fn entry_type_label(entry: &Entry) -> String {
+    if entry.is_dir {
+        return "Folder".to_string();
+    }
+    entry
+        .path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| ext.to_ascii_uppercase())
+        .unwrap_or_else(|| "File".to_string())
+}
+
+fn count_dir_entries(path: &Path) -> Option<usize> {
+    std::fs::read_dir(path).ok().map(|read_dir| read_dir.count())
 }
 
 fn expand_tilde(path: PathBuf) -> PathBuf {
@@ -681,4 +1223,42 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
         month_prime - 9
     } as u32;
     (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn valid_name_rejects_empty_slash_and_dots() {
+        assert!(is_valid_name("folder baru"));
+        assert!(is_valid_name("  a.txt  "));
+        assert!(!is_valid_name(""));
+        assert!(!is_valid_name("   "));
+        assert!(!is_valid_name("a/b"));
+        assert!(!is_valid_name("/"));
+        assert!(!is_valid_name("."));
+        assert!(!is_valid_name(".."));
+    }
+
+    #[test]
+    fn count_dir_entries_counts_children() {
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+
+        assert_eq!(count_dir_entries(&dir), Some(2));
+        assert_eq!(count_dir_entries(&dir.join("missing")), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
