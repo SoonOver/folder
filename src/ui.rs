@@ -2352,11 +2352,22 @@ impl FileManagerApp {
                         reset_grid_editing(grid);
                     }
                     if delete_sheet_clicked && doc.sheets.len() > 1 {
+                        // Commit drafts first (like sheet switch / +Sheet):
+                        // a rename draft for a surviving sheet must land
+                        // in the model before the active sheet is removed.
+                        // The grid draft lands in the sheet about to be
+                        // deleted, which is harmless.
+                        commit_xlsx_drafts(
+                            doc,
+                            *active_sheet,
+                            grid,
+                            renaming_sheet,
+                            rename_draft,
+                        );
                         doc.sheets.remove(*active_sheet);
                         if *active_sheet >= doc.sheets.len() {
                             *active_sheet = doc.sheets.len() - 1;
                         }
-                        *renaming_sheet = None;
                         reset_grid_editing(grid);
                     }
                     if let Some(op) = render_grid_ops(ui, grid) {
@@ -4084,6 +4095,45 @@ mod tests {
             _ => unreachable!(),
         }
         assert!(reader_is_dirty(&xlsx));
+    }
+
+    #[test]
+    fn delete_sheet_commit_preserves_rename_of_surviving_sheet() {
+        // Delete Sheet path: commit drafts (incl. a rename draft for a
+        // surviving non-active sheet) BEFORE removing the active sheet,
+        // so the rename survives into the model.
+        let mut doc = XlsxDocument {
+            sheets: vec![
+                XlsxSheet {
+                    name: "Sheet1".to_string(),
+                    rows: vec![vec![XlsxCell::default()]],
+                },
+                XlsxSheet {
+                    name: "Other".to_string(),
+                    rows: vec![vec![XlsxCell::default()]],
+                },
+            ],
+        };
+        let mut grid = GridState {
+            selected: Some((0, 0)),
+            editing: Some((0, 0)),
+            draft: "typed".to_string(),
+            edit_focus_requested: false,
+        };
+        let mut renaming_sheet = Some(1);
+        let mut rename_draft = "Survivor Renamed".to_string();
+        commit_xlsx_drafts(
+            &mut doc,
+            0,
+            &mut grid,
+            &mut renaming_sheet,
+            &mut rename_draft,
+        );
+        assert_eq!(renaming_sheet, None);
+        assert_eq!(doc.sheets[1].name, "Survivor Renamed");
+        doc.sheets.remove(0);
+        assert_eq!(doc.sheets.len(), 1);
+        assert_eq!(doc.sheets[0].name, "Survivor Renamed");
     }
 
     #[test]
