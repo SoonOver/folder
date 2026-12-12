@@ -10,6 +10,10 @@
 //! - `%%` comments are stripped to end-of-line before parsing. A `%%`
 //!   inside a quoted label is also stripped (accepted approximation).
 //! - Statements are split on newlines and `;`; blank lines are ignored.
+//!   Splitting is quote-aware: a `;` inside single/double quotes does not
+//!   split, and node-label bracket closers inside quotes do not close the
+//!   label. A backslash escapes the next character only inside double
+//!   quotes (mermaid labels normally use no escapes).
 //! - Input with more than 2000 lines yields `Unsupported { kind: "too-large" }`
 //!   to bound work on pathological input. Empty input yields
 //!   `Unsupported { kind: "empty" }`.
@@ -50,7 +54,8 @@
 //!   `-->` is also accepted as solid+head.
 //! - `activate`/`deactivate` lines are parsed and ignored: lifelines
 //!   are always full height in the unit-based layout (the UI maps
-//!   indices to pixels).
+//!   indices to pixels). A leading `+`/`-` activation suffix on a
+//!   message target (`A->>+B:`) is likewise stripped and ignored.
 //! - `Note over X:`, `Note left of X:`, `Note right of X:` record a
 //!   [`SeqNote`] at the current message count. Notes over two
 //!   participants keep only the first target.
@@ -62,9 +67,10 @@
 //! - `commit` with optional `id:"x"` / `tag:"t"` quoted values,
 //!   `branch NAME`, `checkout NAME`, `merge NAME` with optional
 //!   `id:"x"`.
-//! - A point's label is its `id:"…"` value, or `""` when absent (the
-//!   layout `seq` disambiguates points); a commit carrying a `tag:`
-//!   becomes a [`GitEventKind::Tag`] point.
+//! - A point's label is its `id:"…"` value, else its `tag:"…"` value,
+//!   else `""` (the layout `seq` disambiguates points); a commit carrying
+//!   a `tag:` becomes a [`GitEventKind::Tag`] point. A merge whose source
+//!   is the current lane records `from_lane = None`.
 //! - Layout keeps lanes in creation order (`main` implicit lane 0),
 //!   `seq` increments per commit/merge point across the whole diagram,
 //!   branching copies the current lane tip, checkout of an unknown
@@ -86,7 +92,11 @@
 //!   are the capped relaxation result, not a longest simple path).
 //! - Within a level, nodes keep first-appearance order. Edge points are
 //!   a 3-point elbow polyline: exit point, one midpoint elbow, entry
-//!   point. Self-loops form a small 4-point loop above the node.
+//!   point. Self-loop edges are excluded from level relaxation entirely
+//!   (they never bump their node's level) and form a small 4-point loop
+//!   above the node; when any self-loop exists, a top margin equal to
+//!   the loop height is reserved (all nodes shifted down, size grown)
+//!   so every placed node/point stays inside the returned bbox.
 
 use std::collections::HashMap;
 
@@ -159,14 +169,6 @@ pub struct PlacedEdge {
 pub struct Participant {
     pub id: String,
     pub label: String,
-}
-
-/// Line style of a sequence message; the full head/style pair lives on
-/// [`SeqMessage`] (`dashed` + `arrow_head`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SeqKind {
-    Solid,
-    Dashed,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -282,7 +284,9 @@ fn clean_label(s: &str) -> String {
     t.to_string()
 }
 
-/// Strip `%%` comments per line, then split statements on newlines and `;`.
+/// Strip `%%` comments per line, then split statements on newlines and
+/// `;`. Quote-aware: `;` inside single/double quotes does not split; a
+/// backslash escapes the next char only inside double quotes.
 fn split_statements(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in src.lines() {
@@ -290,14 +294,92 @@ fn split_statements(src: &str) -> Vec<String> {
             Some(idx) => &line[..idx],
             None => line,
         };
-        for part in line.split(';') {
-            let part = part.trim();
-            if !part.is_empty() {
-                out.push(part.to_string());
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        for c in line.chars() {
+            if escaped {
+                cur.push(c);
+                escaped = false;
+                continue;
             }
+            if quote == Some('"') && c == '\\' {
+                cur.push(c);
+                escaped = true;
+                continue;
+            }
+            match quote {
+                Some(q) => {
+                    cur.push(c);
+                    if c == q {
+                        quote = None;
+                    }
+                }
+                None => {
+                    if c == '"' || c == '\'' {
+                        quote = Some(c);
+                        cur.push(c);
+                    } else if c == ';' {
+                        let part = cur.trim();
+                        if !part.is_empty() {
+                            out.push(part.to_string());
+                        }
+                        cur.clear();
+                    } else {
+                        cur.push(c);
+                    }
+                }
+            }
+        }
+        let part = cur.trim();
+        if !part.is_empty() {
+            out.push(part.to_string());
         }
     }
     out
+}
+
+/// Find `needle` in `haystack` ignoring matches inside single/double
+/// quotes (backslash escapes only inside double quotes, as above).
+fn find_unquoted(haystack: &str, needle: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < haystack.len() {
+        let c = haystack[i..].chars().next()?;
+        if escaped {
+            escaped = false;
+            i += c.len_utf8();
+            continue;
+        }
+        if quote == Some('"') && c == '\\' {
+            escaped = true;
+            i += c.len_utf8();
+            continue;
+        }
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            None => {
+                if c == '"' || c == '\'' {
+                    quote = Some(c);
+                } else if haystack[i..].starts_with(needle) {
+                    return Some(i);
+                }
+            }
+        }
+        i += c.len_utf8();
+    }
+    None
+}
+
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 fn first_word(s: &str) -> &str {
@@ -407,7 +489,7 @@ fn parse_node_ref(
     for (open, close, shape) in &forms {
         if let Some(inner) = after.strip_prefix(open) {
             let id_owned = id.to_string();
-            return match inner.find(close) {
+            return match find_unquoted(inner, close) {
                 Some(end) => {
                     let label = clean_label(&inner[..end]);
                     *pos += open.len() + end + close.len();
@@ -588,11 +670,15 @@ pub fn layout_flowchart(
         .collect();
 
     // Longest-path levels by iterative relaxation, capped at n iterations
-    // so cycles terminate (their levels grow until the cap).
+    // so cycles terminate (their levels grow until the cap). Self-loop
+    // edges are excluded entirely: they must never bump their own level.
     let mut level = vec![0usize; n];
     for _ in 0..n {
         let mut changed = false;
         for e in &g.edges {
+            if e.from == e.to {
+                continue;
+            }
             if let (Some(&f), Some(&t)) = (index.get(e.from.as_str()), index.get(e.to.as_str())) {
                 if level[t] < level[f] + 1 {
                     level[t] = level[f] + 1;
@@ -637,6 +723,21 @@ pub fn layout_flowchart(
         }
     }
 
+    // Self-loops are drawn above their node (negative y offset); reserve
+    // a top margin of the loop height whenever any self-loop exists so
+    // all loop points stay inside the returned bbox.
+    let loop_h = (node_h * 0.5).max(1.0);
+    let top_margin = if g.edges.iter().any(|e| e.from == e.to) {
+        loop_h
+    } else {
+        0.0
+    };
+    if top_margin > 0.0 {
+        for (_, y) in coords.iter_mut() {
+            *y += top_margin;
+        }
+    }
+
     let placed_nodes: Vec<PlacedNode> = g
         .nodes
         .iter()
@@ -653,7 +754,7 @@ pub fn layout_flowchart(
     let size = if n == 0 {
         (0.0, 0.0)
     } else {
-        (max_x + node_w, max_y + node_h)
+        (max_x + node_w, max_y + node_h + top_margin)
     };
 
     let by_id: HashMap<&str, (f32, f32)> = placed_nodes
@@ -668,7 +769,6 @@ pub fn layout_flowchart(
             let (fx, fy) = by_id.get(e.from.as_str()).copied().unwrap_or((0.0, 0.0));
             let (tx, ty) = by_id.get(e.to.as_str()).copied().unwrap_or((0.0, 0.0));
             let points = if e.from == e.to {
-                let loop_h = (node_h * 0.5).max(1.0);
                 vec![
                     (fx + node_w * 0.75, fy),
                     (fx + node_w * 0.75, fy - loop_h),
@@ -775,11 +875,11 @@ fn parse_sequence(stmts: &[String]) -> SequenceDiagram {
             "activate" | "deactivate" => continue,
             "note" => {
                 let rest = stmt[word.len()..].trim();
-                let target_part = if let Some(r) = rest.strip_prefix("over ") {
+                let target_part = if let Some(r) = strip_prefix_ci(rest, "over ") {
                     r
-                } else if let Some(r) = rest.strip_prefix("left of ") {
+                } else if let Some(r) = strip_prefix_ci(rest, "left of ") {
                     r
-                } else if let Some(r) = rest.strip_prefix("right of ") {
+                } else if let Some(r) = strip_prefix_ci(rest, "right of ") {
                     r
                 } else {
                     rest
@@ -824,7 +924,14 @@ fn parse_sequence(stmts: &[String]) -> SequenceDiagram {
             continue;
         };
         let from_id = left[..idx].trim();
-        let to_id = left[idx + op_len..].trim();
+        // Strip a leading `+`/`-` activation suffix on the target
+        // (`A->>+Bob:`); activation is ignored like activate lines.
+        let to_raw = left[idx + op_len..].trim();
+        let to_id = to_raw
+            .strip_prefix('+')
+            .or_else(|| to_raw.strip_prefix('-'))
+            .unwrap_or(to_raw)
+            .trim();
         if from_id.is_empty() || to_id.is_empty() {
             continue;
         }
@@ -949,7 +1056,7 @@ pub fn layout_gitgraph(events: &[GitEvent]) -> GitLayout {
                 points.push(GitPoint {
                     lane: current,
                     seq,
-                    label: id.clone().unwrap_or_default(),
+                    label: id.clone().or_else(|| tag.clone()).unwrap_or_default(),
                     kind,
                     from_lane: None,
                 });
@@ -974,7 +1081,11 @@ pub fn layout_gitgraph(events: &[GitEvent]) -> GitLayout {
                     seq,
                     label: id.clone().unwrap_or_default(),
                     kind: GitEventKind::Merge,
-                    from_lane: Some(source),
+                    from_lane: if source == current {
+                        None
+                    } else {
+                        Some(source)
+                    },
                 });
                 tips[current] = Some(seq);
                 tips[source] = Some(seq);
@@ -1288,6 +1399,118 @@ not a slice line
         assert_eq!(d.slices[1].value, 20.0);
         assert_eq!(d.slices[2].label, "Birds");
         assert_eq!(d.slices[2].value, 50.0);
+    }
+
+    #[test]
+    fn flowchart_self_loop_does_not_corrupt_levels() {
+        // Lone self-loop: the node stays at level 0.
+        let Diagram::Flowchart(g) = parse_mermaid("flowchart LR\nA-->A\n") else {
+            panic!("expected flowchart");
+        };
+        let (placed, _, _) = layout_flowchart(&g, 100.0, 40.0, 20.0, 10.0);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].x, 0.0);
+
+        // Diamond + self-loop on the source: A<B,C<D level order preserved.
+        let Diagram::Flowchart(g) =
+            parse_mermaid("flowchart LR\nA-->B\nA-->C\nB-->D\nC-->D\nA-->A\n")
+        else {
+            panic!("expected flowchart");
+        };
+        let (placed, _, _) = layout_flowchart(&g, 100.0, 40.0, 20.0, 10.0);
+        let at = |id: &str| placed.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(at("A").x, 0.0);
+        assert_eq!(at("B").x, 120.0);
+        assert_eq!(at("C").x, 120.0);
+        assert_eq!(at("D").x, 240.0);
+        assert!(at("A").x < at("D").x);
+    }
+
+    #[test]
+    fn flowchart_self_loop_points_within_bbox() {
+        for header in ["flowchart LR", "flowchart TD"] {
+            for body in ["A-->A\n", "A-->B\nA-->C\nB-->D\nC-->D\nA-->A\n"] {
+                let src = format!("{header}\n{body}");
+                let Diagram::Flowchart(g) = parse_mermaid(&src) else {
+                    panic!("expected flowchart");
+                };
+                let (placed, edges, (w, h)) = layout_flowchart(&g, 100.0, 40.0, 20.0, 10.0);
+                for p in &placed {
+                    assert!(
+                        p.x >= 0.0 && p.y >= 0.0 && p.x + p.w <= w && p.y + p.h <= h,
+                        "node {} outside bbox {w}x{h} in {src:?}",
+                        p.id
+                    );
+                }
+                for e in &edges {
+                    for &(x, y) in &e.points {
+                        assert!(
+                            x >= 0.0 && y >= 0.0 && x <= w && y <= h,
+                            "point ({x},{y}) outside bbox {w}x{h} in {src:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flowchart_quoted_label_closers_and_semicolons() {
+        let Diagram::Flowchart(g) = parse_mermaid("flowchart LR\nA[\"a]b\"] --> B\n") else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(node(&g, "A").label, "a]b");
+        assert!(g.nodes.iter().any(|n| n.id == "B"));
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(
+            (g.edges[0].from.as_str(), g.edges[0].to.as_str()),
+            ("A", "B")
+        );
+
+        let Diagram::Flowchart(g) = parse_mermaid("flowchart LR\nA[\"a;b\"] --> B\n") else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(node(&g, "A").label, "a;b");
+        let ids: Vec<&str> = g.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, ["A", "B"]);
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(
+            (g.edges[0].from.as_str(), g.edges[0].to.as_str()),
+            ("A", "B")
+        );
+    }
+
+    #[test]
+    fn sequence_note_prefix_case_and_activation_suffix() {
+        let src = "\
+sequenceDiagram
+Alice->>+Bob: hi
+Note Over Bob: hey
+Note LEFT OF Alice: yo
+";
+        let Diagram::Sequence(d) = parse_mermaid(src) else {
+            panic!("expected sequence");
+        };
+        let ids: Vec<&str> = d.participants.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["Alice", "Bob"]);
+        assert_eq!(d.messages.len(), 1);
+        assert_eq!((d.messages[0].from, d.messages[0].to), (0, 1));
+        assert_eq!(d.notes.len(), 2);
+        assert_eq!(d.notes[0].target, 1);
+        assert_eq!(d.notes[1].target, 0);
+    }
+
+    #[test]
+    fn gitgraph_tag_label_fallback_and_self_merge() {
+        let Diagram::GitGraph(events) = parse_mermaid("gitGraph\ncommit tag:\"v1\"\nmerge main\n")
+        else {
+            panic!("expected gitGraph");
+        };
+        let layout = layout_gitgraph(&events);
+        assert_eq!(layout.points[0].label, "v1");
+        assert_eq!(layout.points[0].kind, GitEventKind::Tag);
+        assert_eq!(layout.points[1].kind, GitEventKind::Merge);
+        assert_eq!(layout.points[1].from_lane, None);
     }
 
     #[test]
