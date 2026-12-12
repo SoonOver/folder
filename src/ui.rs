@@ -4,7 +4,7 @@ use crate::fs_ops::{
     format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
 };
 use crate::csv_model::{load_csv, save_csv, CsvDocument};
-use crate::docx::{load_docx, save_docx, DocxParagraph};
+use crate::docx::{load_docx, save_docx, DocxAlignment, DocxParagraph};
 use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
     TextPreview,
@@ -12,6 +12,7 @@ use crate::reader::{
 use crate::xlsx::{load_xlsx, save_xlsx, XlsxCell, XlsxDocument, XlsxSheet};
 use crate::search::{start_search, SearchBatch, SearchHit, MAX_RESULTS};
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +40,24 @@ const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 /// bounded (rows wrap to variable heights, so uniform-height
 /// `show_rows` virtualisation would clip/mis-scroll long paths).
 const MAX_RENDERED_SEARCH_ROWS: usize = 500;
+
+/// Above this buffer size the editable text reader skips syntect
+/// highlighting entirely (plain monospace layout job): re-highlighting
+/// a whole large buffer on every keystroke is the main edit-lag cost.
+const HIGHLIGHT_MAX_BYTES: usize = 256 * 1024;
+
+/// DOCX edit mode renders at most this many paragraph editors; the
+/// rest stay in the model untouched (and are preserved verbatim by
+/// the core save), so a huge document does not build thousands of
+/// widgets per frame.
+const DOCX_EDIT_MAX_PARAGRAPHS: usize = 1_000;
+
+/// Longest side (px) a PDF page texture is downscaled to before upload.
+const PDF_MAX_DIMENSION: u32 = 2200;
+/// Pages kept in the PDF texture cache (current/displayed never evicted).
+const PDF_CACHE_MAX_PAGES: usize = 6;
+/// Longest side (px) an opened image is downscaled to before upload.
+const IMAGE_MAX_DIMENSION: u32 = 2048;
 
 /// Loads JetBrains Mono from a system font path and points both the
 /// proportional and monospace families at it, so the whole UI (including
@@ -177,6 +196,17 @@ pub(crate) struct HighlightCache {
     job: egui::text::LayoutJob,
 }
 
+/// One PDF render worker result: RGBA bytes + dimensions AFTER
+/// downscale to `PDF_MAX_DIMENSION`, or the render/decode error text.
+pub(crate) struct PdfResult {
+    page: u32,
+    result: Result<(Vec<u8>, u32, u32), String>,
+}
+
+/// Image worker result: downscaled RGBA, its dims, and the original
+/// dims (aspect source for fit/zoom while the texture is smaller).
+pub(crate) type ImageResult = Result<(Vec<u8>, u32, u32, u32, u32), String>;
+
 /// State of the built-in Reader window. `Error` carries the display-time
 /// (relaxed Indonesian) message for a file that could not be opened, so
 /// binary-text / corrupt-PDF / missing-poppler failures are shown inside
@@ -198,18 +228,39 @@ pub enum ReaderState {
         /// the Save & Close / Discard / Batal confirmation.
         confirm_close: bool,
         highlight_cache: Arc<Mutex<Option<HighlightCache>>>,
+        /// Byte ranges `(start, end)` of each line in the view-mode
+        /// text (`preview.text` at open; recomputed from `buffer`
+        /// when toggling back to view after edits). View mode renders
+        /// only visible rows from these slices instead of laying out
+        /// the whole buffer as one label.
+        line_ranges: Vec<(usize, usize)>,
     },
     Image {
         path: PathBuf,
-        texture: egui::TextureHandle,
+        /// `None` while the decode/downscale worker is still running.
+        texture: Option<egui::TextureHandle>,
+        /// Original image size (points), for fit/zoom once loaded.
         size: egui::Vec2,
         zoom: f32,
+        /// Worker result: downscaled RGBA + dims + original dims.
+        rx: Option<mpsc::Receiver<ImageResult>>,
     },
     Pdf {
         path: PathBuf,
+        /// Requested (target) page, shown in the header.
         page: u32,
         pages: u32,
-        texture: Option<egui::TextureHandle>,
+        /// Page whose texture is on screen (may lag `page` while the
+        /// target renders); `None` until the first page arrives.
+        displayed_page: Option<u32>,
+        /// Recently rendered page textures, capped at
+        /// `PDF_CACHE_MAX_PAGES` (oldest inserted evicted first).
+        cache: HashMap<u32, egui::TextureHandle>,
+        cache_order: VecDeque<u32>,
+        /// Pages with a render worker in flight.
+        pending: HashSet<u32>,
+        tx: Option<mpsc::Sender<PdfResult>>,
+        rx: Option<mpsc::Receiver<PdfResult>>,
     },
     Docx {
         path: PathBuf,
@@ -1595,7 +1646,7 @@ impl FileManagerApp {
     /// Opens the Reader for `path`: success sets `reader`, failure sets an
     /// `Error` state shown inside the Reader window (message already in
     /// relaxed Indonesian via [`wrap_reader_error`]).
-    fn open_reader(&mut self, ctx: &egui::Context, path: PathBuf) {
+    fn open_reader(&mut self, _ctx: &egui::Context, path: PathBuf) {
         // Opening any reader supersedes a held open request (callers that
         // consume the held request take it before calling this).
         self.pending_reader_request = None;
@@ -1605,6 +1656,7 @@ impl FileManagerApp {
             ReaderKind::Text => match load_text(&path) {
                 Ok(preview) => {
                     let text = preview.text.clone();
+                    let line_ranges = compute_line_ranges(&preview.text);
                     ReaderState::Text {
                         path,
                         preview,
@@ -1614,6 +1666,7 @@ impl FileManagerApp {
                         save_error: None,
                         confirm_close: false,
                         highlight_cache: Arc::new(Mutex::new(None)),
+                        line_ranges,
                     }
                 }
                 Err(err) => ReaderState::Error {
@@ -1621,52 +1674,44 @@ impl FileManagerApp {
                     path,
                 },
             },
-            ReaderKind::Image => match load_image_rgba(&path) {
-                Ok((rgba, width, height)) if width > 0 && height > 0 => {
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [width as usize, height as usize],
-                        &rgba,
-                    );
-                    let texture = ctx.load_texture(
-                        format!("reader-image-{}", path.display()),
-                        image,
-                        egui::TextureOptions::default(),
-                    );
-                    ReaderState::Image {
-                        path,
-                        texture,
-                        size: egui::vec2(width as f32, height as f32),
-                        zoom: 1.0,
-                    }
+            ReaderKind::Image => {
+                // Async decode+downscale on a worker thread; the UI
+                // shows "Loading image…" until the result lands (and
+                // then switches to the existing Error state on failure).
+                // `std::thread::spawn` only panics on OS thread failure,
+                // accepted here as elsewhere in the codebase.
+                let (tx, rx) = mpsc::channel();
+                spawn_image_load(&path, tx);
+                ReaderState::Image {
+                    path,
+                    texture: None,
+                    size: egui::Vec2::ZERO,
+                    zoom: 1.0,
+                    rx: Some(rx),
                 }
-                Ok(_) => ReaderState::Error {
-                    message:
-                        "Gambarnya kosong atau rusak, jadi nggak bisa ditampilkan, ya."
-                            .to_string(),
-                    path,
-                },
-                Err(err) => ReaderState::Error {
-                    message: wrap_reader_error(ReaderKind::Image, &err),
-                    path,
-                },
-            },
+            }
             ReaderKind::Pdf => match pdf_page_count(&path) {
                 Ok(0) => ReaderState::Error {
                     message: "PDF-nya nggak punya halaman, ya.".to_string(),
                     path,
                 },
-                Ok(pages) => match render_pdf_texture(ctx, &path, 1) {
-                    Ok(texture) => ReaderState::Pdf {
+                Ok(pages) => {
+                    let (tx, rx) = mpsc::channel();
+                    let mut pending = HashSet::new();
+                    pending.insert(1);
+                    spawn_pdf_render(&path, 1, tx.clone());
+                    ReaderState::Pdf {
                         path,
                         page: 1,
                         pages,
-                        texture: Some(texture),
-                    },
-                    Err(err) => ReaderState::Error {
-                        message: wrap_reader_error(ReaderKind::Pdf, &err),
-                        path,
-                    },
-                },
+                        displayed_page: None,
+                        cache: HashMap::new(),
+                        cache_order: VecDeque::new(),
+                        pending,
+                        tx: Some(tx),
+                        rx: Some(rx),
+                    }
+                }
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Pdf, &err),
                     path,
@@ -1778,6 +1823,142 @@ impl FileManagerApp {
             | ReaderState::Xlsx { path, .. }
             | ReaderState::Error { path, .. } => path.clone(),
         };
+        // Poll async image/PDF workers before rendering: results land
+        // as textures (errors via the existing Error state / page-error
+        // banner), and a pending worker keeps frames coming.
+        let mut image_error: Option<String> = None;
+        match &mut state {
+            ReaderState::Image {
+                path: image_path,
+                texture,
+                size,
+                rx,
+                ..
+            } => {
+                let poll = rx.as_ref().map(|r| r.try_recv());
+                match poll {
+                    Some(Ok(Ok((rgba, dw, dh, ow, oh)))) => {
+                        *rx = None;
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [dw as usize, dh as usize],
+                            &rgba,
+                        );
+                        *texture = Some(ctx.load_texture(
+                            format!("reader-image-{}", image_path.display()),
+                            image,
+                            egui::TextureOptions::default(),
+                        ));
+                        *size = egui::vec2(ow as f32, oh as f32);
+                    }
+                    Some(Ok(Err(err))) => {
+                        *rx = None;
+                        image_error = Some(wrap_reader_error(ReaderKind::Image, &err));
+                    }
+                    Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                        *rx = None;
+                        image_error = Some(wrap_reader_error(
+                            ReaderKind::Image,
+                            "gambarnya nggak selesai dimuat",
+                        ));
+                    }
+                    Some(Err(mpsc::TryRecvError::Empty)) => {
+                        ctx.request_repaint_after(Duration::from_millis(50));
+                    }
+                    None => {}
+                }
+            }
+            ReaderState::Pdf {
+                path: pdf_path,
+                page,
+                pages,
+                displayed_page,
+                cache,
+                cache_order,
+                pending,
+                tx,
+                rx,
+            } => {
+                let mut results: Vec<PdfResult> = Vec::new();
+                let mut disconnected = false;
+                if let Some(receiver) = rx.as_ref() {
+                    loop {
+                        match receiver.try_recv() {
+                            Ok(result) => results.push(result),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if disconnected {
+                    *rx = None;
+                }
+                for result in results {
+                    pending.remove(&result.page);
+                    match result.result {
+                        Ok((rgba, w, h)) => {
+                            let texture = ctx.load_texture(
+                                format!("pdf-{}", result.page),
+                                egui::ColorImage::from_rgba_unmultiplied(
+                                    [w as usize, h as usize],
+                                    &rgba,
+                                ),
+                                egui::TextureOptions::default(),
+                            );
+                            let is_current = result.page == *page;
+                            pdf_cache_insert(
+                                cache,
+                                cache_order,
+                                result.page,
+                                texture,
+                                [Some(*page), *displayed_page],
+                            );
+                            if is_current {
+                                *displayed_page = Some(result.page);
+                                self.reader_page_error = None;
+                                if let Some(sender) = tx.as_ref() {
+                                    pdf_prefetch_neighbors(
+                                        pdf_path,
+                                        *pages,
+                                        result.page,
+                                        sender,
+                                        cache,
+                                        pending,
+                                    );
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            // Only a failure of the requested page uses
+                            // the banner (and keeps the previous page on
+                            // screen); prefetch failures stay silent.
+                            if result.page == *page {
+                                if let Some(shown) = *displayed_page {
+                                    *page = shown;
+                                }
+                                self.reader_page_error =
+                                    Some(wrap_reader_error(ReaderKind::Pdf, &err));
+                            }
+                        }
+                    }
+                }
+                if disconnected {
+                    pending.clear();
+                }
+                if !pending.is_empty() {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+            _ => {}
+        }
+        if let Some(message) = image_error {
+            state = ReaderState::Error {
+                path: state_path.clone(),
+                message,
+            };
+        }
         let spreadsheet_sized = matches!(state, ReaderState::Csv { .. } | ReaderState::Xlsx { .. });
         let no_dialog_open = self.pending_op.is_none();
         let title = format!(
@@ -1818,6 +1999,7 @@ impl FileManagerApp {
                     save_error,
                     confirm_close,
                     highlight_cache,
+                    line_ranges,
                 } => {
                     let truncated = preview.truncated;
                     let dirty = text_dirty(buffer, original);
@@ -1840,6 +2022,9 @@ impl FileManagerApp {
                                     .clicked();
                                 if ui.button("View").clicked() {
                                     *editing = false;
+                                    // View rows slice `buffer`; refresh
+                                    // ranges after any edits made above.
+                                    *line_ranges = compute_line_ranges(buffer);
                                 }
                                 if save_clicked {
                                     match save_text_file(path, buffer) {
@@ -1872,6 +2057,9 @@ impl FileManagerApp {
                     });
                     if let Some(err) = save_error.clone() {
                         ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
+                    if *editing && buffer.len() > HIGHLIGHT_MAX_BYTES {
+                        ui.label("Highlight off (large file)");
                     }
                     // Ctrl+S saves only from edit mode on a non-truncated
                     // text file; opening/viewing/toggling never writes.
@@ -1910,6 +2098,18 @@ impl FileManagerApp {
                                 .cloned()
                                 .unwrap_or_else(|| egui::FontId::monospace(14.0));
                             let text_str = text.as_str();
+                            if text_str.len() > HIGHLIGHT_MAX_BYTES {
+                                // Large buffer: plain job, no syntect
+                                // call and no cache entry (see toolbar notice).
+                                let mut job = build_plain_layout_job(
+                                    text_str,
+                                    &font_id,
+                                    egui::Color32::LIGHT_GRAY,
+                                );
+                                job.wrap.max_width = wrap_width;
+                                job.wrap.break_anywhere = true;
+                                return ui.fonts_mut(|f| f.layout_job(job));
+                            }
                             let mut hasher = DefaultHasher::new();
                             text_str.hash(&mut hasher);
                             let hash = hasher.finish();
@@ -1957,14 +2157,40 @@ impl FileManagerApp {
                             );
                             reader_editor_focus = editor_response.has_focus();
                         });
-                    } else {
+                    } else if buffer.is_empty() {
                         egui::ScrollArea::both().show(ui, |ui| {
-                            if buffer.is_empty() {
-                                ui.label("(file kosong)");
-                            } else {
-                                ui.label(egui::RichText::new(buffer.as_str()).monospace());
-                            }
+                            ui.label("(file kosong)");
                         });
+                    } else {
+                        // Virtualized view: only visible lines are
+                        // laid out, sliced from `buffer` via the ranges
+                        // computed at open / on returning to view. Long
+                        // lines do not wrap (`TextWrapMode::Extend` plus
+                        // horizontal scrolling), which reads sanely for
+                        // code/log files.
+                        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                        let total_rows = line_ranges.len();
+                        egui::ScrollArea::both().show_rows(
+                            ui,
+                            row_height,
+                            total_rows,
+                            |ui, row_range| {
+                                for row in row_range {
+                                    let Some(&(start, end)) = line_ranges.get(row) else {
+                                        continue;
+                                    };
+                                    let slice = line_display_slice(buffer, (start, end));
+                                    let text =
+                                        if slice.is_empty() { " " } else { slice };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(text).monospace(),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                }
+                            },
+                        );
                     }
                 }
                 ReaderState::Docx {
@@ -2045,25 +2271,24 @@ impl FileManagerApp {
                             }
                         }
                     }
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        if paragraphs.is_empty() {
-                            ui.label("(dokumen kosong)");
+                    if *editing {
+                        if paragraphs.len() > DOCX_EDIT_MAX_PARAGRAPHS {
+                            // Pinned above the scroll area; paragraphs past
+                            // the cap are not rendered but stay in the
+                            // model unchanged (core save preserves them).
+                            ui.label(
+                                "Showing first 1,000 paragraphs — the rest are unchanged on save",
+                            );
                         }
-                        for (para_idx, para) in paragraphs.iter_mut().enumerate() {
-                            let text_owned;
-                            let display: &str = if para.text.is_empty() {
-                                text_owned = " ".to_string();
-                                &text_owned
-                            } else {
-                                &para.text
-                            };
-                            let rich = match para.heading_level {
-                                Some(1) => egui::RichText::new(display).size(22.0).strong(),
-                                Some(2) => egui::RichText::new(display).size(18.0).strong(),
-                                Some(_) => egui::RichText::new(display).strong(),
-                                None => egui::RichText::new(display),
-                            };
-                            if *editing {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if paragraphs.is_empty() {
+                                ui.label("(dokumen kosong)");
+                            }
+                            for (para_idx, para) in paragraphs
+                                .iter_mut()
+                                .take(DOCX_EDIT_MAX_PARAGRAPHS)
+                                .enumerate()
+                            {
                                 let mut edit = |ui: &mut egui::Ui, text: &mut String| {
                                     let resp = ui.add(
                                         egui::TextEdit::multiline(text)
@@ -2078,16 +2303,36 @@ impl FileManagerApp {
                                 } else {
                                     edit(ui, &mut para.text);
                                 }
-                            } else if para.in_table {
-                                ui.indent(para_idx, |ui| {
-                                    ui.label(rich);
-                                });
-                            } else {
-                                ui.label(rich);
+                                ui.add_space(6.0);
                             }
-                            ui.add_space(6.0);
-                        }
-                    });
+                        });
+                    } else {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            if paragraphs.is_empty() {
+                                ui.label("(dokumen kosong)");
+                            } else {
+                                let mono_font = ui
+                                    .style()
+                                    .text_styles
+                                    .get(&egui::TextStyle::Monospace)
+                                    .cloned()
+                                    .unwrap_or_else(|| egui::FontId::monospace(14.0));
+                                let color = ui.visuals().text_color();
+                                let strong_color = ui.visuals().strong_text_color();
+                                let jobs = build_docx_layout_jobs(
+                                    paragraphs,
+                                    &mono_font,
+                                    color,
+                                    strong_color,
+                                    ui.available_width(),
+                                );
+                                for job in jobs {
+                                    ui.label(job);
+                                    ui.add_space(6.0);
+                                }
+                            }
+                        });
+                    }
                 }
                 ReaderState::Csv {
                     path,
@@ -2431,14 +2676,23 @@ impl FileManagerApp {
                         }
                     });
                     egui::ScrollArea::both().show(ui, |ui| {
-                        let fitted = fit_size(*size, ui.available_size());
-                        ui.image((texture.id(), fitted * *zoom));
+                        match texture {
+                            Some(texture) => {
+                                let fitted = fit_size(*size, ui.available_size());
+                                ui.image((texture.id(), fitted * *zoom));
+                            }
+                            None => {
+                                ui.label("Loading image…");
+                            }
+                        }
                     });
                 }
                 ReaderState::Pdf {
                     page,
                     pages,
-                    texture,
+                    displayed_page,
+                    cache,
+                    pending,
                     ..
                 } => {
                     ui.horizontal(|ui| {
@@ -2459,14 +2713,27 @@ impl FileManagerApp {
                     if let Some(err) = &page_error {
                         ui.label(egui::RichText::new(err).color(egui::Color32::RED));
                     }
-                    match texture {
+                    // Current page if cached; otherwise keep showing the
+                    // previously displayed page while the target renders.
+                    let shown = cache
+                        .get(page)
+                        .filter(|_| *displayed_page == Some(*page))
+                        .or_else(|| displayed_page.and_then(|p| cache.get(&p)));
+                    match shown {
                         Some(texture) => {
                             let fitted =
                                 fit_size(texture.size_vec2(), ui.available_size());
                             ui.image((texture.id(), fitted));
+                            if *displayed_page != Some(*page) {
+                                ui.label(format!("Rendering page {}…", page));
+                            }
                         }
                         None => {
-                            ui.label("Halaman PDF-nya belum bisa ditampilkan, ya.");
+                            if pending.contains(page) {
+                                ui.label("Rendering…");
+                            } else {
+                                ui.label("Halaman PDF-nya belum bisa ditampilkan, ya.");
+                            }
                         }
                     }
                 }
@@ -2684,32 +2951,43 @@ impl FileManagerApp {
             return;
         }
         if let Some(target) = pending_page {
-            let request = match &state {
-                ReaderState::Pdf { path, page, pages, .. }
-                    if target >= 1 && target <= *pages =>
-                {
-                    Some((path.clone(), *page))
-                }
-                _ => None,
-            };
-            if let Some((path, _current)) = request {
-                match render_pdf_texture(ctx, &path, target) {
-                    Ok(texture) => {
-                        if let ReaderState::Pdf {
-                            page, texture: slot, ..
-                        } = &mut state
-                        {
-                            *page = target;
-                            *slot = Some(texture);
-                        }
+            // Async page turn: show a cached page immediately (+prefetch
+            // neighbours), otherwise spawn the render worker and keep
+            // the previous texture on screen until it lands (a failure
+            // then restores the previous page + banner in the poll).
+            if let ReaderState::Pdf {
+                path,
+                page,
+                pages,
+                displayed_page,
+                cache,
+                pending,
+                tx,
+                ..
+            } = &mut state
+            {
+                if target >= 1 && target <= *pages {
+                    *page = target;
+                    if cache.contains_key(&target) {
+                        *displayed_page = Some(target);
                         self.reader_page_error = None;
+                        if let Some(sender) = tx.as_ref() {
+                            pdf_prefetch_neighbors(
+                                path,
+                                *pages,
+                                target,
+                                sender,
+                                cache,
+                                pending,
+                            );
+                        }
+                    } else if !pending.contains(&target) {
+                        if let Some(sender) = tx.as_ref() {
+                            pending.insert(target);
+                            spawn_pdf_render(path, target, sender.clone());
+                        }
                     }
-                    Err(err) => {
-                        // Keep the previous page/texture; show the failure
-                        // inside the window instead of closing it.
-                        self.reader_page_error =
-                            Some(wrap_reader_error(ReaderKind::Pdf, &err));
-                    }
+                    ctx.request_repaint_after(Duration::from_millis(50));
                 }
             }
         }
@@ -3465,6 +3743,247 @@ fn save_text_file(path: &Path, text: &str) -> Result<(), String> {
         .map_err(|err| format!("{}: {err}", path.display()))
 }
 
+/// Byte range of every line in `text` (each range includes its
+/// trailing `\n` when present; the last line may have none). Empty
+/// text yields no ranges. Ranges cover `text` exactly, in order.
+fn compute_line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    for (idx, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            ranges.push((start, idx + 1));
+            start = idx + 1;
+        }
+    }
+    if start < text.len() {
+        ranges.push((start, text.len()));
+    }
+    ranges
+}
+
+/// The display slice for one line range: trailing `\n` (and a `\r`
+/// before it, for CRLF files) stripped. No allocation.
+fn line_display_slice(text: &str, range: (usize, usize)) -> &str {
+    let slice = &text[range.0..range.1];
+    let slice = slice.strip_suffix('\n').unwrap_or(slice);
+    slice.strip_suffix('\r').unwrap_or(slice)
+}
+
+/// `(w, h)` scaled down so the longest side is at most `max`
+/// (aspect preserved, never upscaled, each side at least 1).
+fn fit_dimensions(w: u32, h: u32, max: u32) -> (u32, u32) {
+    let max = max.max(1);
+    let (w, h) = (w.max(1), h.max(1));
+    if w <= max && h <= max {
+        return (w, h);
+    }
+    if w >= h {
+        (max, ((h as u64 * max as u64) / w as u64).max(1) as u32)
+    } else {
+        (((w as u64 * max as u64) / h as u64).max(1) as u32, max)
+    }
+}
+
+/// Decode a rendered PDF page PNG from memory and downscale it
+/// (longest side at most `PDF_MAX_DIMENSION`) to RGBA bytes + dims.
+fn decode_pdf_page_rgba(png: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    let decoded = image::load_from_memory(png).map_err(|err| err.to_string())?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w == 0 || h == 0 {
+        return Err("halaman PDF kosong".to_string());
+    }
+    let (fw, fh) = fit_dimensions(w, h, PDF_MAX_DIMENSION);
+    let thumb = decoded.thumbnail(fw, fh);
+    Ok((thumb.to_rgba8().into_raw(), thumb.width(), thumb.height()))
+}
+
+/// Downscale decoded RGBA (worker thread) to `IMAGE_MAX_DIMENSION`;
+/// returns `(rgba, disp_w, disp_h, orig_w, orig_h)` for [`ImageResult`].
+fn downscale_image_rgba(
+    rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<u8>, u32, u32, u32, u32), String> {
+    if width == 0 || height == 0 {
+        return Err("gambar kosong".to_string());
+    }
+    let buffer = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| "gambar kosong".to_string())?;
+    let dyn_image = image::DynamicImage::ImageRgba8(buffer);
+    let (fw, fh) = fit_dimensions(width, height, IMAGE_MAX_DIMENSION);
+    let thumb = dyn_image.thumbnail(fw, fh);
+    Ok((
+        thumb.to_rgba8().into_raw(),
+        thumb.width(),
+        thumb.height(),
+        width,
+        height,
+    ))
+}
+
+/// Spawn the PDF page render worker (pdftoppm + PNG decode +
+/// downscale, all off the UI thread) reporting on `tx`.
+fn spawn_pdf_render(path: &Path, page: u32, tx: mpsc::Sender<PdfResult>) {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let result = render_pdf_page_png(&path, page, 150).and_then(|png| decode_pdf_page_rgba(&png));
+        let _ = tx.send(PdfResult { page, result });
+    });
+}
+
+/// Spawn the image decode+downscale worker reporting on `tx`.
+fn spawn_image_load(path: &Path, tx: mpsc::Sender<ImageResult>) {
+    let path = path.to_path_buf();
+    std::thread::spawn(move || {
+        let result = load_image_rgba(&path).and_then(|(rgba, w, h)| downscale_image_rgba(rgba, w, h));
+        let _ = tx.send(result);
+    });
+}
+
+/// Insert a page texture into the PDF cache, evicting oldest-inserted
+/// pages beyond `PDF_CACHE_MAX_PAGES` (never the displayed/target page).
+fn pdf_cache_insert(
+    cache: &mut HashMap<u32, egui::TextureHandle>,
+    order: &mut VecDeque<u32>,
+    page: u32,
+    texture: egui::TextureHandle,
+    protected: [Option<u32>; 2],
+) {
+    if !cache.contains_key(&page) {
+        order.push_back(page);
+    }
+    cache.insert(page, texture);
+    while cache.len() > PDF_CACHE_MAX_PAGES {
+        let Some(victim) = order.iter().copied().find(|p| !protected.contains(&Some(*p))) else {
+            break;
+        };
+        order.retain(|p| *p != victim);
+        cache.remove(&victim);
+    }
+}
+
+/// Prefetch the pages neighbouring `center` (next first, then
+/// previous) when in range and neither cached nor already pending.
+fn pdf_prefetch_neighbors(
+    path: &Path,
+    pages: u32,
+    center: u32,
+    tx: &mpsc::Sender<PdfResult>,
+    cache: &HashMap<u32, egui::TextureHandle>,
+    pending: &mut HashSet<u32>,
+) {
+    for neighbor in [center.saturating_add(1), center.saturating_sub(1)] {
+        if neighbor >= 1
+            && neighbor <= pages
+            && !cache.contains_key(&neighbor)
+            && !pending.contains(&neighbor)
+        {
+            pending.insert(neighbor);
+            spawn_pdf_render(path, neighbor, tx.clone());
+        }
+    }
+}
+
+/// Grouped DOCX view jobs: one `LayoutJob` per run of consecutive
+/// paragraphs sharing an alignment (job `halign`/`justify` carries
+/// it). Paragraphs inside a job are sections separated by blank-line
+/// breaks; heading level picks the size/bold mapping the old
+/// per-paragraph view used (H1 22pt bold, H2 18pt bold, other
+/// headings bold at base size); table paragraphs get a leading
+/// indent (four spaces in the monospace face).
+fn build_docx_layout_jobs(
+    paragraphs: &[DocxParagraph],
+    base_font: &egui::FontId,
+    color: egui::Color32,
+    strong_color: egui::Color32,
+    wrap_width: f32,
+) -> Vec<egui::text::LayoutJob> {
+    let mut jobs: Vec<egui::text::LayoutJob> = Vec::new();
+    let mut segment_alignment: Option<DocxAlignment> = None;
+    for (idx, para) in paragraphs.iter().enumerate() {
+        if segment_alignment != Some(para.alignment) {
+            let job = egui::text::LayoutJob {
+                halign: match para.alignment {
+                    DocxAlignment::Center => egui::Align::Center,
+                    DocxAlignment::Right => egui::Align::Max,
+                    DocxAlignment::Left | DocxAlignment::Justify => egui::Align::Min,
+                },
+                justify: para.alignment == DocxAlignment::Justify,
+                wrap: egui::text::TextWrapping {
+                    max_width: wrap_width,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            jobs.push(job);
+            segment_alignment = Some(para.alignment);
+        }
+        let job = jobs.last_mut().expect("segment job just pushed");
+        if idx > 0 && paragraphs[idx - 1].alignment == para.alignment {
+            job.append(
+                "\n\n",
+                0.0,
+                egui::TextFormat {
+                    font_id: base_font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        let text = if para.text.is_empty() { " " } else { para.text.as_str() };
+        if para.in_table {
+            // Indent is its own leading-spaces section (monospace face).
+            job.append(
+                "    ",
+                0.0,
+                egui::TextFormat {
+                    font_id: base_font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut font_id = base_font.clone();
+        if para.heading_level == Some(1) {
+            font_id.size = 22.0;
+        } else if para.heading_level == Some(2) {
+            font_id.size = 18.0;
+        }
+        // `TextFormat` has no bold flag; egui's strong treatment is the
+        // strong text colour, applied to headings/bold paragraphs here.
+        let color = if para.heading_level.is_some() || para.bold {
+            strong_color
+        } else {
+            color
+        };
+        let format = egui::TextFormat {
+            font_id,
+            color,
+            italics: para.italic,
+            underline: if para.underline {
+                egui::Stroke::new(1.0_f32, color)
+            } else {
+                egui::Stroke::NONE
+            },
+            ..Default::default()
+        };
+        job.append(text, 0.0, format);
+    }
+    jobs
+}
+
+/// Plain (unhighlighted) monospace layout job for one buffer: used
+/// for editor buffers over `HIGHLIGHT_MAX_BYTES`.
+fn build_plain_layout_job(
+    text: &str,
+    font_id: &egui::FontId,
+    color: egui::Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    append_plain_section(&mut job, text, font_id, color);
+    job
+}
+
 fn syntect_color_to_egui(color: syntect::highlighting::Color) -> egui::Color32 {
     // syntect uses alpha 0 as its "unset" sentinel for some style
     // fields; foregrounds must stay opaque to remain visible.
@@ -3515,6 +4034,9 @@ fn build_highlighted_layout_job(
     if text.is_empty() {
         return job;
     }
+    if text.len() > HIGHLIGHT_MAX_BYTES {
+        return build_plain_layout_job(text, font_id, egui::Color32::LIGHT_GRAY);
+    }
     let syntax_set = reader_syntax_set();
     let theme_set = reader_theme_set();
     let fallback_color = egui::Color32::LIGHT_GRAY;
@@ -3560,31 +4082,6 @@ fn build_highlighted_layout_job(
         }
     }
     job
-}
-
-/// Renders one PDF page at 150 DPI (via `render_pdf_page_png`) and loads
-/// it as a texture. Only the current page is kept by the caller.
-fn render_pdf_texture(
-    ctx: &egui::Context,
-    path: &Path,
-    page: u32,
-) -> Result<egui::TextureHandle, String> {
-    let png = render_pdf_page_png(path, page, 150)?;
-    let decoded = image::load_from_memory(&png).map_err(|err| err.to_string())?;
-    let (width, height) = (decoded.width(), decoded.height());
-    if width == 0 || height == 0 {
-        return Err("halaman PDF kosong".to_string());
-    }
-    let rgba = decoded.to_rgba8().into_raw();
-    let color = egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        &rgba,
-    );
-    Ok(ctx.load_texture(
-        format!("reader-pdf-{}-p{}", path.display(), page),
-        color,
-        egui::TextureOptions::default(),
-    ))
 }
 
 /// `original` scaled to fit inside `available`, preserving aspect ratio.
@@ -3832,6 +4329,7 @@ mod tests {
                 save_error: None,
                 confirm_close: false,
                 highlight_cache: Arc::new(Mutex::new(None)),
+                line_ranges: compute_line_ranges(original),
             })
         };
         // Dirty (edited, or edited then toggled back to view): hold the
@@ -3844,7 +4342,12 @@ mod tests {
             path: PathBuf::from("/tmp/a.pdf"),
             page: 1,
             pages: 3,
-            texture: None,
+            displayed_page: None,
+            cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            pending: HashSet::new(),
+            tx: None,
+            rx: None,
         };
         assert!(!reader_needs_open_confirm(Some(&pdf)));
         let error = ReaderState::Error {
@@ -3870,6 +4373,13 @@ mod tests {
             text: text.to_string(),
             heading_level: None,
             in_table: false,
+            style_id: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            font_name: None,
+            font_size_pt: None,
+            alignment: DocxAlignment::Left,
         };
         let docx_state = |texts: &[&str], originals: &[&str]| {
             ReaderState::Docx {
@@ -3929,6 +4439,7 @@ mod tests {
         let cell = |value: &str, formula: Option<&str>| XlsxCell {
             value: value.to_string(),
             formula: formula.map(str::to_string),
+            ..Default::default()
         };
         let xlsx_doc = |sheets: Vec<XlsxSheet>| XlsxDocument { sheets };
         let sheet = |name: &str, rows: Vec<Vec<XlsxCell>>| XlsxSheet {
@@ -4014,6 +4525,7 @@ mod tests {
             rows: vec![vec![XlsxCell {
                 value: "3.5".to_string(),
                 formula: Some("=SUM(A1:A1)".to_string()),
+                ..Default::default()
             }]],
         };
         let base = XlsxDocument {
@@ -4213,6 +4725,101 @@ mod tests {
             ],
         };
         assert_eq!(unique_sheet_name(&doc), "Sheet3");
+    }
+
+    #[test]
+    fn fit_dimensions_caps_longest_side_without_upscale() {
+        // Wide / tall downscale, aspect preserved.
+        assert_eq!(fit_dimensions(4400, 2200, 2200), (2200, 1100));
+        assert_eq!(fit_dimensions(1100, 4400, 2200), (550, 2200));
+        // Exact fit and smaller inputs are unchanged (no upscale).
+        assert_eq!(fit_dimensions(2200, 1000, 2200), (2200, 1000));
+        assert_eq!(fit_dimensions(800, 600, 2200), (800, 600));
+        assert_eq!(fit_dimensions(1, 1, 2200), (1, 1));
+        assert_eq!(fit_dimensions(0, 0, 2200), (1, 1));
+        // Odd ratio floors the short side but keeps it >= 1.
+        assert_eq!(fit_dimensions(2201, 3, 2200), (2200, 2));
+        assert_eq!(fit_dimensions(10000, 1, 2200), (2200, 1));
+    }
+
+    #[test]
+    fn line_ranges_cover_text_exactly_incl_last_line_and_crlf() {
+        assert_eq!(compute_line_ranges(""), Vec::<(usize, usize)>::new());
+        assert_eq!(compute_line_ranges("abc"), vec![(0, 3)]);
+        assert_eq!(compute_line_ranges("a\nbc\n"), vec![(0, 2), (2, 5)]);
+        assert_eq!(compute_line_ranges("a\n\n"), vec![(0, 2), (2, 3)]);
+        assert_eq!(compute_line_ranges("\n"), vec![(0, 1)]);
+        assert_eq!(compute_line_ranges("a\r\nb"), vec![(0, 3), (3, 4)]);
+        // Ranges tile the text with no gaps/overlaps.
+        let text = "one\ntwo\r\nthree";
+        let ranges = compute_line_ranges(text);
+        let joined: String = ranges
+            .iter()
+            .map(|&(s, e)| &text[s..e])
+            .collect::<Vec<_>>()
+            .concat();
+        assert_eq!(joined, text);
+        // Display slices strip LF and CRLF endings.
+        assert_eq!(line_display_slice(text, ranges[0]), "one");
+        assert_eq!(line_display_slice(text, ranges[1]), "two");
+        assert_eq!(line_display_slice(text, ranges[2]), "three");
+        assert_eq!(line_display_slice("x\n", (0, 2)), "x");
+        assert_eq!(line_display_slice("x\r\n", (0, 3)), "x");
+        assert_eq!(line_display_slice("\n", (0, 1)), "");
+    }
+
+    #[test]
+    fn docx_layout_jobs_group_by_alignment_with_heading_sizes() {
+        let para = |text: &str, alignment: DocxAlignment, heading: Option<u8>| DocxParagraph {
+            text: text.to_string(),
+            heading_level: heading,
+            in_table: false,
+            style_id: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            font_name: None,
+            font_size_pt: None,
+            alignment,
+        };
+        let paras = vec![
+            para("Title", DocxAlignment::Left, Some(1)),
+            para("body", DocxAlignment::Left, None),
+            para("centered", DocxAlignment::Center, None),
+            para("justified", DocxAlignment::Justify, None),
+            para("right", DocxAlignment::Right, Some(2)),
+        ];
+        let font = egui::FontId::monospace(14.0);
+        let jobs = build_docx_layout_jobs(
+            &paras,
+            &font,
+            egui::Color32::WHITE,
+            egui::Color32::LIGHT_GRAY,
+            400.0,
+        );
+        // Consecutive same-alignment paragraphs share one job.
+        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs[0].halign, egui::Align::Min);
+        assert!(!jobs[0].justify);
+        assert_eq!(jobs[1].halign, egui::Align::Center);
+        assert_eq!(jobs[2].halign, egui::Align::Min);
+        assert!(jobs[2].justify);
+        assert_eq!(jobs[3].halign, egui::Align::Max);
+        // Heading sizes follow the old per-paragraph mapping.
+        let h1 = jobs[0]
+            .sections
+            .iter()
+            .find(|s| jobs[0].text[s.byte_range.clone()] == *"Title")
+            .expect("H1 section");
+        assert_eq!(h1.format.font_id.size, 22.0);
+        let h2 = jobs[3]
+            .sections
+            .iter()
+            .find(|s| jobs[3].text[s.byte_range.clone()] == *"right")
+            .expect("H2 section");
+        assert_eq!(h2.format.font_id.size, 18.0);
+        // The grouped job text equals the paragraph texts joined by breaks.
+        assert_eq!(jobs[0].text, "Title\n\nbody");
     }
 
     #[test]
