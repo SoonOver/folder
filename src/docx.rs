@@ -4,6 +4,13 @@
 //! `word/document.xml`; every other zip entry is preserved unchanged. An
 //! edited paragraph keeps its paragraph properties and the first run's
 //! properties; any other runs in that paragraph collapse into the first run.
+//!
+//! Only outermost `w:p` elements become paragraphs: a `w:p` nested inside
+//! another `w:p` (e.g. in a textbox) is not separately editable — its text
+//! folds into the enclosing paragraph's text, and saving an edited enclosing
+//! paragraph may collapse the textbox structure (same fidelity class as the
+//! hyperlink-wrapper drop above). `heading_level` and `in_table` are
+//! load-derived only; saving preserves the original structure.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -13,6 +20,9 @@ use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 use quick_xml::XmlVersion;
 
+/// One outermost `w:p` paragraph. Paragraphs nested inside another
+/// paragraph (e.g. textbox content) are folded into the enclosing
+/// paragraph's `text` and never appear as separate entries.
 pub struct DocxParagraph {
     pub text: String,
     pub heading_level: Option<u8>,
@@ -25,13 +35,29 @@ pub struct DocxDocument {
 
 const DOCUMENT_ENTRY: &str = "word/document.xml";
 
+/// Load every outermost paragraph in document order.
 pub fn load_docx(path: &Path) -> Result<DocxDocument, String> {
     let xml = read_document_xml(path)?;
     let paragraphs = parse_document_xml(&xml, path)?;
     Ok(DocxDocument { paragraphs })
 }
 
+/// Save edited paragraph texts in place. `heading_level`/`in_table` are
+/// ignored on save (the original structure is preserved). `\r` and `\r\n`
+/// in edited text are normalized to a single `\n` on reload. Edited text
+/// containing XML-1.0-invalid characters is rejected before anything is
+/// written.
 pub fn save_docx(path: &Path, paragraphs: &[DocxParagraph]) -> Result<(), String> {
+    for (i, para) in paragraphs.iter().enumerate() {
+        if let Some(bad) = para.text.chars().find(|c| is_xml_invalid_char(*c)) {
+            return Err(format!(
+                "paragraph {i} of {} contains XML-invalid character U+{:04X} \
+                 (control characters other than tab/newline are not allowed)",
+                path.display(),
+                bad as u32
+            ));
+        }
+    }
     let xml = read_document_xml(path)?;
     // Validates the XML and gives the original paragraph count. Nothing has
     // been written yet, so a mismatch leaves the original file untouched.
@@ -51,15 +77,34 @@ pub fn save_docx(path: &Path, paragraphs: &[DocxParagraph]) -> Result<(), String
     // over the original. On any failure the temp file is removed and the
     // original stays intact.
     let temp_path = temp_path_for(path);
-    let result = write_repacked_zip(path, &temp_path, &new_xml);
-    match result {
-        Ok(()) => std::fs::rename(&temp_path, path).map_err(|e| {
-            let _ = std::fs::remove_file(&temp_path);
+    // create_new refuses to follow a pre-planted symlink/file at temp_path.
+    // If creation fails we did not create anything, so nothing is removed.
+    let temp_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+        .map_err(|e| format!("cannot create temporary file {}: {e}", temp_path.display()))?;
+    let result = (|| -> Result<(), String> {
+        write_repacked_zip(path, &temp_path, temp_file, &new_xml)?;
+        let permissions = std::fs::metadata(path)
+            .map(|m| m.permissions())
+            .map_err(|e| format!("cannot read permissions of {}: {e}", path.display()))?;
+        std::fs::set_permissions(&temp_path, permissions).map_err(|e| {
+            format!(
+                "cannot copy permissions of {} onto {}: {e}",
+                path.display(),
+                temp_path.display()
+            )
+        })?;
+        std::fs::rename(&temp_path, path).map_err(|e| {
             format!(
                 "cannot replace {} with edited DOCX ({temp_path:?}): {e}",
                 path.display()
             )
-        }),
+        })
+    })();
+    match result {
+        Ok(()) => Ok(()),
         Err(e) => {
             let _ = std::fs::remove_file(&temp_path);
             Err(e)
@@ -83,14 +128,13 @@ fn temp_path_for(path: &Path) -> std::path::PathBuf {
 fn write_repacked_zip(
     path: &Path,
     temp_path: &Path,
+    dst: std::fs::File,
     new_document_xml: &[u8],
 ) -> Result<(), String> {
     let src = std::fs::File::open(path)
         .map_err(|e| format!("cannot open DOCX file {}: {e}", path.display()))?;
     let mut archive = zip::ZipArchive::new(src)
         .map_err(|e| format!("cannot read DOCX zip archive {}: {e}", path.display()))?;
-    let dst = std::fs::File::create(temp_path)
-        .map_err(|e| format!("cannot create temporary file {}: {e}", temp_path.display()))?;
     let mut writer = zip::ZipWriter::new(dst);
     let count = archive.len();
     for i in 0..count {
@@ -148,15 +192,16 @@ fn read_document_xml(path: &Path) -> Result<String, String> {
     Ok(xml.strip_prefix('\u{feff}').unwrap_or(&xml).to_string())
 }
 
+fn is_xml_invalid_char(c: char) -> bool {
+    (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') || matches!(c, '\u{fffe}' | '\u{ffff}')
+}
+
 fn heading_level_from_style(val: &str) -> Option<u8> {
     let normalized: String = val
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
         .collect::<String>()
         .to_ascii_lowercase();
-    if normalized == "title" {
-        return Some(1);
-    }
     let rest = normalized.strip_prefix("heading")?;
     match rest {
         "1" => Some(1),
@@ -192,6 +237,10 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
     let mut stack: Vec<ParaBuilder> = Vec::new();
     let mut elements: Vec<String> = Vec::new();
     let mut table_depth: usize = 0;
+    // Depth of w:p nesting; only the outermost w:p gets a ParaBuilder, so
+    // nested (e.g. textbox) paragraphs fold their text into the outer one
+    // instead of becoming separate entries.
+    let mut p_depth: usize = 0;
 
     loop {
         let event = reader.read_event().map_err(|e| {
@@ -206,18 +255,26 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
                 let name = e.name().as_ref().to_string();
                 match name.as_str() {
                     "w:tbl" => table_depth += 1,
-                    "w:p" => stack.push(ParaBuilder {
-                        text: String::new(),
-                        heading_level: None,
-                        in_table: table_depth > 0,
-                        in_text: 0,
-                    }),
+                    "w:p" => {
+                        if p_depth == 0 {
+                            stack.push(ParaBuilder {
+                                text: String::new(),
+                                heading_level: None,
+                                in_table: table_depth > 0,
+                                in_text: 0,
+                            });
+                        }
+                        p_depth += 1;
+                    }
                     "w:pStyle" => {
-                        if let Some(para) = stack.last_mut() {
-                            let n = elements.len();
-                            if n >= 2 && elements[n - 1] == "w:pPr" && elements[n - 2] == "w:p" {
-                                if let Some(val) = style_attr(&e) {
-                                    para.heading_level = heading_level_from_style(&val);
+                        if p_depth == 1 {
+                            if let Some(para) = stack.last_mut() {
+                                let n = elements.len();
+                                if n >= 2 && elements[n - 1] == "w:pPr" && elements[n - 2] == "w:p"
+                                {
+                                    if let Some(val) = style_attr(&e) {
+                                        para.heading_level = heading_level_from_style(&val);
+                                    }
                                 }
                             }
                         }
@@ -244,17 +301,24 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
             Event::Empty(e) => {
                 let name = e.name().as_ref().to_string();
                 match name.as_str() {
-                    "w:p" => paragraphs.push(DocxParagraph {
-                        text: String::new(),
-                        heading_level: None,
-                        in_table: table_depth > 0,
-                    }),
+                    "w:p" => {
+                        if p_depth == 0 {
+                            paragraphs.push(DocxParagraph {
+                                text: String::new(),
+                                heading_level: None,
+                                in_table: table_depth > 0,
+                            });
+                        }
+                    }
                     "w:pStyle" => {
-                        if let Some(para) = stack.last_mut() {
-                            let n = elements.len();
-                            if n >= 2 && elements[n - 1] == "w:pPr" && elements[n - 2] == "w:p" {
-                                if let Some(val) = style_attr(&e) {
-                                    para.heading_level = heading_level_from_style(&val);
+                        if p_depth == 1 {
+                            if let Some(para) = stack.last_mut() {
+                                let n = elements.len();
+                                if n >= 2 && elements[n - 1] == "w:pPr" && elements[n - 2] == "w:p"
+                                {
+                                    if let Some(val) = style_attr(&e) {
+                                        para.heading_level = heading_level_from_style(&val);
+                                    }
                                 }
                             }
                         }
@@ -328,17 +392,26 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
                         }
                     }
                     "w:p" => {
-                        let Some(para) = stack.pop() else {
+                        if p_depth == 0 {
                             return Err(format!(
                                 "malformed XML in {DOCUMENT_ENTRY} of {}: </w:p> without <w:p>",
                                 path.display()
                             ));
-                        };
-                        paragraphs.push(DocxParagraph {
-                            text: para.text,
-                            heading_level: para.heading_level,
-                            in_table: para.in_table,
-                        });
+                        }
+                        p_depth -= 1;
+                        if p_depth == 0 {
+                            let Some(para) = stack.pop() else {
+                                return Err(format!(
+                                    "malformed XML in {DOCUMENT_ENTRY} of {}: </w:p> without <w:p>",
+                                    path.display()
+                                ));
+                            };
+                            paragraphs.push(DocxParagraph {
+                                text: para.text,
+                                heading_level: para.heading_level,
+                                in_table: para.in_table,
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -347,7 +420,7 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
             _ => {}
         }
     }
-    if !stack.is_empty() {
+    if p_depth > 0 || !stack.is_empty() {
         return Err(format!(
             "malformed XML in {DOCUMENT_ENTRY} of {}: unclosed <w:p>",
             path.display()
@@ -911,6 +984,82 @@ mod tests {
         write_zip(&badxml, Some("<w:document><w:body><w:p><w:r>"));
         assert!(load_docx(&badxml).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_style_is_not_a_heading() {
+        let dir = temp_dir("title");
+        let path = dir.join("title.docx");
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr>",
+                "<w:r><w:t>Big Title</w:t></w:r></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs.len(), 1);
+        assert_eq!(doc.paragraphs[0].text, "Big Title");
+        assert_eq!(doc.paragraphs[0].heading_level, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nested_textbox_paragraph_folds_into_outer_paragraph() {
+        let dir = temp_dir("nested");
+        let path = dir.join("nested.docx");
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:r><w:t>Outer </w:t>",
+                "<w:txbxContent><w:p><w:r><w:t>Inner</w:t></w:r></w:p></w:txbxContent>",
+                "</w:r><w:r><w:t> tail</w:t></w:r></w:p>",
+                "<w:p><w:r><w:t>Other</w:t></w:r></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let mut doc = load_docx(&path).unwrap();
+        // Inner textbox paragraph is not its own entry; its text folds in.
+        assert_eq!(doc.paragraphs.len(), 2);
+        assert_eq!(doc.paragraphs[0].text, "Outer Inner tail");
+        assert_eq!(doc.paragraphs[1].text, "Other");
+
+        // Editing a different paragraph must save successfully.
+        doc.paragraphs[1].text = "Other edited".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs.len(), 2);
+        assert_eq!(reloaded.paragraphs[1].text, "Other edited");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_original_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, path) = fixture("perms");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut doc = load_docx(&path).unwrap();
+        doc.paragraphs[0].text = "Perms kept".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_rejects_xml_invalid_control_characters() {
+        let (dir, path) = fixture("control");
+        let before = std::fs::read(&path).unwrap();
+        let mut doc = load_docx(&path).unwrap();
+        doc.paragraphs[1].text = "bad\u{b}text".to_string();
+        let err = save_docx(&path, &doc.paragraphs).unwrap_err();
+        assert!(err.contains("XML"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
