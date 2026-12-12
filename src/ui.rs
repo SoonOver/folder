@@ -250,6 +250,12 @@ pub struct FileManagerApp {
     /// it waits behind the dirty confirmation (Save & Open / Discard /
     /// Batal) and is consumed exactly once by that choice.
     pending_reader_request: Option<PathBuf>,
+    /// Set when a main-window close was cancelled because a dirty text
+    /// buffer is open in the Reader: the dirty confirmation then
+    /// decides app exit (Save & Close saves then exits, Discard exits
+    /// without saving, Batal stays). Invariant: never set together
+    /// with `pending_reader_request` (the newer intent wins).
+    quit_after_reader_confirm: bool,
     /// Open Reader content, if any.
     reader: Option<ReaderState>,
     /// Last PDF page-change render failure, shown as a banner inside the
@@ -297,6 +303,7 @@ impl Default for FileManagerApp {
             name_prompt_error: None,
             reader_request: None,
             pending_reader_request: None,
+            quit_after_reader_confirm: false,
             reader: None,
             reader_page_error: None,
             global_search: false,
@@ -491,6 +498,31 @@ impl FileManagerApp {
         }
     }
 
+    /// App-quit guard (Decision 9, extended to the main window):
+    /// closing the main window / OS quit while a dirty, non-truncated
+    /// text buffer is open in the Reader cancels the close and arms the
+    /// Reader's dirty confirmation with `quit_after_reader_confirm`, so
+    /// its Save & Close saves then exits, Discard exits without saving,
+    /// and Batal stays with edits intact. Repeated close requests while
+    /// dirty keep being cancelled. With no dirty reader, the close is
+    /// untouched and the app exits immediately as before.
+    fn handle_app_close_request(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        if reader_blocks_app_close(self.reader.as_ref()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_after_reader_confirm = true;
+            // The quit intent supersedes a held open request (like the
+            // Reader-window X while its confirmation shows): the
+            // confirmation becomes a plain quit confirmation.
+            self.pending_reader_request = None;
+            if let Some(ReaderState::Text { confirm_close, .. }) = &mut self.reader {
+                *confirm_close = true;
+            }
+        }
+    }
+
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
         let (ctrl_l, ctrl_f, ctrl_h, backspace, delete) = ctx.input(|input| {
             (
@@ -536,6 +568,7 @@ impl FileManagerApp {
             && !self.search_has_focus
             && !reader_focus
             && self.pending_op.is_none()
+            && !self.global_results_active()
         {
             if let Some(path) = self.selected.clone() {
                 self.trash_path(&path);
@@ -1506,6 +1539,7 @@ impl FileManagerApp {
         // Opening any reader supersedes a held open request (callers that
         // consume the held request take it before calling this).
         self.pending_reader_request = None;
+        self.quit_after_reader_confirm = false;
         self.reader_page_error = None;
         self.reader = Some(match classify(&path) {
             ReaderKind::Text => match load_text(&path) {
@@ -1602,6 +1636,8 @@ impl FileManagerApp {
                 // (Save & Open / Discard / Batal), like a dirty close.
                 // A newer request replaces a still-held one.
                 self.pending_reader_request = Some(path);
+                // The newer open intent supersedes a pending app quit.
+                self.quit_after_reader_confirm = false;
                 if let Some(ReaderState::Text { confirm_close, .. }) = &mut self.reader {
                     *confirm_close = true;
                 }
@@ -1613,6 +1649,7 @@ impl FileManagerApp {
             // No reader to show: a held request has nothing to confirm
             // against, so drop it rather than leak it into a later open.
             self.pending_reader_request = None;
+            self.quit_after_reader_confirm = false;
             return;
         };
         let state_path = match &state {
@@ -1879,6 +1916,17 @@ impl FileManagerApp {
         } = &mut state
         {
             text_dirty_now = !preview.truncated && text_dirty(buffer, original);
+            // Stale confirmation: the buffer became clean while armed
+            // (reverted to `original` in the editor, or a toolbar/Ctrl+S
+            // save updated `original`), so disarm the confirmation and
+            // any pending app quit. Clean-only, so a just-armed
+            // same-frame close (armed only when dirty) is never fought;
+            // a held open request keeps its confirmation so the
+            // Save & Open reverted-clean path still opens that file.
+            if !text_dirty_now && *confirm_close && self.pending_reader_request.is_none() {
+                *confirm_close = false;
+                self.quit_after_reader_confirm = false;
+            }
             if (!open || close_clicked || dirty_close_attempted) && text_dirty_now {
                 // Closing the reader window itself while an open
                 // confirmation is showing counts as Batal for the held
@@ -1887,6 +1935,12 @@ impl FileManagerApp {
                 // dirty-close confirmation for this close attempt.
                 if confirm_was_showing && self.pending_reader_request.is_some() {
                     self.pending_reader_request = None;
+                }
+                if confirm_was_showing {
+                    // A reader-window close attempt is the newer intent
+                    // and supersedes a pending app quit: Discard then
+                    // only closes the reader, as before.
+                    self.quit_after_reader_confirm = false;
                 }
                 *confirm_close = true;
             }
@@ -1954,6 +2008,14 @@ impl FileManagerApp {
         match confirm_action {
             ConfirmAction::Discard => {
                 self.reader_page_error = None;
+                // Discard of a pending app quit exits without saving;
+                // the taken reader state is dropped with this return.
+                if self.quit_after_reader_confirm {
+                    self.quit_after_reader_confirm = false;
+                    self.pending_reader_request = None;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
                 // Discard drops the buffer; a held open request is
                 // consumed by actually opening that file now.
                 if let Some(path) = self.pending_reader_request.take() {
@@ -2033,6 +2095,12 @@ impl FileManagerApp {
                             Ok(()) => {
                                 self.reader_page_error = None;
                                 self.pending_reader_request = None;
+                                // A pending app quit exits once saved;
+                                // on failure below we stay open instead.
+                                if self.quit_after_reader_confirm {
+                                    self.quit_after_reader_confirm = false;
+                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                }
                                 return;
                             }
                             Err(err) => {
@@ -2049,6 +2117,10 @@ impl FileManagerApp {
                     Some(_) => {
                         self.reader_page_error = None;
                         self.pending_reader_request = None;
+                        if self.quit_after_reader_confirm {
+                            self.quit_after_reader_confirm = false;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
                         return;
                     }
                     None => {}
@@ -2058,8 +2130,10 @@ impl FileManagerApp {
             }
             ConfirmAction::Cancel => {
                 // Batal drops a held open request; the current reader
-                // and its buffer stay untouched.
+                // and its buffer stay untouched. A pending app quit is
+                // likewise cancelled: the app stays open.
                 self.pending_reader_request = None;
+                self.quit_after_reader_confirm = false;
                 if let ReaderState::Text { confirm_close, .. } = &mut state {
                     *confirm_close = false;
                 }
@@ -2075,6 +2149,7 @@ impl FileManagerApp {
             // Closing the reader supersedes a held open request (the
             // buffer was saved or reverted clean, so nothing is lost).
             self.pending_reader_request = None;
+            self.quit_after_reader_confirm = false;
             self.reader_page_error = None;
             return;
         }
@@ -2135,6 +2210,7 @@ impl FileManagerApp {
 
 impl eframe::App for FileManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_app_close_request(ctx);
         self.handle_keyboard(ctx);
         self.poll_search(ctx);
 
@@ -2165,9 +2241,13 @@ impl eframe::App for FileManagerApp {
             let bg_rect = ui.available_rect_before_wrap();
             let bg_response =
                 ui.interact(bg_rect, egui::Id::new("central-context"), egui::Sense::click());
-            bg_response.context_menu(|ui| {
-                self.show_central_context_menu(ui);
-            });
+            // No central menu during global results: its Paste/New
+            // effects would invisibly hit the folder behind the results.
+            if !self.global_results_active() {
+                bg_response.context_menu(|ui| {
+                    self.show_central_context_menu(ui);
+                });
+            }
             if self.global_results_active() {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     self.show_global_results(ui);
@@ -2215,6 +2295,14 @@ fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
 
 fn text_dirty(buffer: &str, original: &str) -> bool {
     buffer != original
+}
+
+/// `true` when closing the main window must be blocked behind the
+/// dirty-buffer confirmation: exactly a dirty, non-truncated text
+/// reader (truncated can never be dirty), mirroring
+/// [`reader_needs_open_confirm`].
+fn reader_blocks_app_close(reader: Option<&ReaderState>) -> bool {
+    reader_needs_open_confirm(reader)
 }
 
 /// `true` only for a dirty, non-truncated text reader — the one state
@@ -2630,6 +2718,14 @@ mod tests {
         assert!(!reader_needs_open_confirm(Some(&error)));
         // Truncated previews can never be dirty and must never be held.
         assert!(!reader_needs_open_confirm(text_state("edited", "orig", true).as_ref()));
+        // App-close blocking uses the same predicate: only a dirty,
+        // non-truncated text reader blocks closing the main window.
+        assert!(reader_blocks_app_close(text_state("edited", "orig", false).as_ref()));
+        assert!(!reader_blocks_app_close(text_state("orig", "orig", false).as_ref()));
+        assert!(!reader_blocks_app_close(text_state("edited", "orig", true).as_ref()));
+        assert!(!reader_blocks_app_close(None));
+        assert!(!reader_blocks_app_close(Some(&pdf)));
+        assert!(!reader_blocks_app_close(Some(&error)));
     }
 
     #[test]
