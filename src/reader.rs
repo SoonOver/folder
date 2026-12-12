@@ -13,6 +13,7 @@ pub enum ReaderKind {
     Docx,
     Xlsx,
     Csv,
+    Mermaid,
     Unsupported,
 }
 
@@ -26,8 +27,8 @@ pub struct TextPreview {
 }
 
 const TEXT_EXTENSIONS: &[&str] = &[
-    "txt", "md", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css", "js", "ts", "py", "c",
-    "h", "cpp", "java", "go", "sh", "log", "ini",
+    "txt", "md", "markdown", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css", "js", "ts",
+    "py", "c", "h", "cpp", "java", "go", "sh", "log", "ini",
 ];
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
@@ -46,6 +47,7 @@ pub fn classify(path: &Path) -> ReaderKind {
         Some("docx") => ReaderKind::Docx,
         Some("xlsx") => ReaderKind::Xlsx,
         Some("csv" | "tsv") => ReaderKind::Csv,
+        Some("mmd" | "mermaid") => ReaderKind::Mermaid,
         Some(_) => ReaderKind::Unsupported,
         None if sniff_as_text(path) => ReaderKind::Text,
         None => ReaderKind::Unsupported,
@@ -203,6 +205,12 @@ mod tests {
         assert_eq!(classify(Path::new("s.Xlsx")), ReaderKind::Xlsx);
         assert_eq!(classify(Path::new("t.CSV")), ReaderKind::Csv);
         assert_eq!(classify(Path::new("t.Tsv")), ReaderKind::Csv);
+        // Markdown stays an editable Text file (preview is a view mode
+        // inside Text); diagram sources get their own read-only state.
+        assert_eq!(classify(Path::new("README.md")), ReaderKind::Text);
+        assert_eq!(classify(Path::new("notes.markdown")), ReaderKind::Text);
+        assert_eq!(classify(Path::new("flow.mmd")), ReaderKind::Mermaid);
+        assert_eq!(classify(Path::new("flow.Mermaid")), ReaderKind::Mermaid);
 
         let makefile = write_temp("Makefile", b"all:\n\techo hi\n");
         assert_eq!(classify(&makefile), ReaderKind::Text);

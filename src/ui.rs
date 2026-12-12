@@ -245,6 +245,18 @@ pub(crate) struct PdfResult {
 /// dims (aspect source for fit/zoom while the texture is smaller).
 pub(crate) type ImageResult = Result<(Vec<u8>, u32, u32, u32, u32), String>;
 
+/// Whether `path` names a markdown file (`.md` / `.markdown`,
+/// case-insensitive): decides the Text state's Preview toggle.
+fn is_markdown_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref(),
+        Some("md" | "markdown")
+    )
+}
+
 /// State of the built-in Reader window. `Error` carries the display-time
 /// (relaxed Indonesian) message for a file that could not be opened, so
 /// binary-text / corrupt-PDF / missing-poppler failures are shown inside
@@ -277,6 +289,28 @@ pub enum ReaderState {
         /// during the session are out of scope). `None` = the file's
         /// extension has no runner, so no Run button is shown.
         run_plan: Option<RunPlan>,
+        /// Whether the path has a markdown extension (`.md` /
+        /// `.markdown`), decided at open (and on rename retarget):
+        /// only then does the toolbar offer the Preview view mode.
+        is_markdown: bool,
+        /// View mode only: render the buffer as formatted markdown
+        /// instead of the virtualized line view. Never set while
+        /// editing; toggling it never touches the buffer/dirty state.
+        preview_md: bool,
+    },
+    Mermaid {
+        path: PathBuf,
+        /// Raw `.mmd`/`.mermaid` source (also the parse input), shown
+        /// verbatim in Source view and under unsupported diagrams.
+        source: String,
+        /// Parsed diagram; `Unsupported { kind: "large-file" }` when
+        /// the 2 MiB load cap truncated the source (see `truncated`).
+        diagram: crate::mermaid::Diagram,
+        /// `true` = Source view, `false` = drawn Diagram view.
+        show_source: bool,
+        /// The load hit the 2 MiB cap, so `source` is incomplete:
+        /// shown as a notice + the large-file fallback box.
+        truncated: bool,
     },
     Image {
         path: PathBuf,
@@ -1844,6 +1878,7 @@ impl FileManagerApp {
                     // run with cwd = the file's directory, so a relative
                     // file arg would double-descend into it.
                     let run_plan = crate::runner::plan_for(&absolutize(&path));
+                    let is_markdown = is_markdown_path(&path);
                     ReaderState::Text {
                         path,
                         preview,
@@ -1855,6 +1890,8 @@ impl FileManagerApp {
                         highlight_cache: Arc::new(Mutex::new(None)),
                         line_ranges,
                         run_plan,
+                        is_markdown,
+                        preview_md: false,
                     }
                 }
                 Err(err) => ReaderState::Error {
@@ -1964,6 +2001,30 @@ impl FileManagerApp {
                     path,
                 },
             },
+            ReaderKind::Mermaid => match load_text(&path) {
+                Ok(preview) => {
+                    let truncated = preview.truncated;
+                    let source = preview.text;
+                    let diagram = if truncated {
+                        crate::mermaid::Diagram::Unsupported {
+                            kind: "large-file".to_string(),
+                        }
+                    } else {
+                        crate::mermaid::parse_mermaid(&source)
+                    };
+                    ReaderState::Mermaid {
+                        path,
+                        source,
+                        diagram,
+                        show_source: false,
+                        truncated,
+                    }
+                }
+                Err(err) => ReaderState::Error {
+                    message: wrap_reader_error(ReaderKind::Text, &err),
+                    path,
+                },
+            },
             ReaderKind::Unsupported => ReaderState::Error {
                 message: wrap_reader_error(ReaderKind::Unsupported, ""),
                 path,
@@ -2013,6 +2074,7 @@ impl FileManagerApp {
             | ReaderState::Docx { path, .. }
             | ReaderState::Csv { path, .. }
             | ReaderState::Xlsx { path, .. }
+            | ReaderState::Mermaid { path, .. }
             | ReaderState::Error { path, .. } => path.clone(),
         };
         // Poll async image/PDF workers before rendering: results land
@@ -2194,6 +2256,8 @@ impl FileManagerApp {
                 highlight_cache,
                 line_ranges,
                 run_plan,
+                is_markdown,
+                preview_md,
             } => {
                 let truncated = preview.truncated;
                 let dirty = text_dirty(buffer, original);
@@ -2232,6 +2296,16 @@ impl FileManagerApp {
                             }
                         } else if ui.button("Edit").clicked() {
                             *editing = true;
+                        }
+                    }
+                    // Markdown preview: view mode only (never while
+                    // editing), markdown files only. It swaps the
+                    // line view for rendered markdown over the same
+                    // buffer; dirty/close guards are untouched.
+                    if !*editing && *is_markdown {
+                        let label = if *preview_md { "Text" } else { "Preview" };
+                        if ui.button(label).clicked() {
+                            *preview_md = !*preview_md;
                         }
                     }
                     if run_plan.is_some() {
@@ -2359,6 +2433,16 @@ impl FileManagerApp {
                                     .layouter(&mut layouter),
                             );
                             reader_editor_focus = editor_response.has_focus();
+                        });
+                } else if *preview_md && *is_markdown {
+                    // Rendered markdown over the current view buffer
+                    // (the same buffer the line view slices):
+                    // read-only, so dirty state cannot change here.
+                    let file_dir = path.parent().map(|dir| dir.to_path_buf());
+                    egui::ScrollArea::vertical()
+                        .max_height(editor_max_height)
+                        .show(ui, |ui| {
+                            show_markdown(ui, buffer, file_dir.as_deref());
                         });
                 } else if buffer.is_empty() {
                     egui::ScrollArea::both()
@@ -3068,6 +3152,12 @@ impl FileManagerApp {
                         reset_grid_editing(grid);
                         clear_selection_on_sheet_change(grid);
                         *formula_bar_for = None;
+                        // Selection is gone, so the bar/name-box must
+                        // not keep showing the old sheet's cell text
+                        // (the reseed below only fires on a selection
+                        // CHANGE, and None -> None is not one).
+                        formula_bar_draft.clear();
+                        name_box_draft.clear();
                     }
                 }
                 if add_sheet_clicked {
@@ -3096,6 +3186,10 @@ impl FileManagerApp {
                     reset_grid_editing(grid);
                     clear_selection_on_sheet_change(grid);
                     *formula_bar_for = None;
+                    // See the sheet-switch site: no selection means
+                    // no stale bar/name-box text from the old sheet.
+                    formula_bar_draft.clear();
+                    name_box_draft.clear();
                 }
                 if delete_sheet_clicked && doc.sheets.len() > 1 {
                     // Commit drafts first (like sheet switch / +Sheet):
@@ -3126,6 +3220,10 @@ impl FileManagerApp {
                     reset_grid_editing(grid);
                     clear_selection_on_sheet_change(grid);
                     *formula_bar_for = None;
+                    // See the sheet-switch site: no selection means
+                    // no stale bar/name-box text from the old sheet.
+                    formula_bar_draft.clear();
+                    name_box_draft.clear();
                 }
                 if let Some(op) = render_grid_ops(ui, grid) {
                     apply_grid_op(
@@ -3580,6 +3678,51 @@ impl FileManagerApp {
                 let status = range_status_text(&doc.sheets[*active_sheet], grid.selection_rect());
                 if !status.is_empty() {
                     ui.label(status);
+                }
+            }
+            ReaderState::Mermaid {
+                source,
+                diagram,
+                show_source,
+                truncated,
+                ..
+            } => {
+                // Read-only (dirty guards never fire): Diagram draws
+                // the parsed geometry, Source shows the raw text.
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new("Diagram").selected(!*show_source))
+                        .clicked()
+                    {
+                        *show_source = false;
+                    }
+                    if ui
+                        .add(egui::Button::new("Source").selected(*show_source))
+                        .clicked()
+                    {
+                        *show_source = true;
+                    }
+                });
+                if *truncated {
+                    ui.label("File-nya kepanjangan, jadi yang ditampilkan baru 2 MB pertama, ya.");
+                    ui.separator();
+                }
+                if *show_source {
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        let shown = if source.is_empty() {
+                            " "
+                        } else {
+                            source.as_str()
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(shown).monospace())
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        show_mermaid_diagram(ui, diagram, source);
+                    });
                 }
             }
             ReaderState::Image {
@@ -4196,6 +4339,7 @@ fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
         ),
         ReaderKind::Csv => format!("CSV-nya nggak bisa dibuka.\nDetail: {err}"),
         ReaderKind::Text => format!("Teksnya nggak bisa dibuka.\nDetail: {err}"),
+        ReaderKind::Mermaid => format!("Diagramnya nggak bisa dibuka.\nDetail: {err}"),
         ReaderKind::Unsupported => {
             "Jenis file ini belum didukung Reader, ya.".to_string()
         }
@@ -5291,6 +5435,7 @@ fn reader_path(state: &ReaderState) -> &Path {
         | ReaderState::Docx { path, .. }
         | ReaderState::Csv { path, .. }
         | ReaderState::Xlsx { path, .. }
+        | ReaderState::Mermaid { path, .. }
         | ReaderState::Error { path, .. } => path,
     }
 }
@@ -5299,23 +5444,42 @@ fn reader_path(state: &ReaderState) -> &Path {
 /// successful main-window rename, returning whether it matched.
 /// Without this, saving the open (edited) reader would recreate
 /// the OLD path while the renamed file keeps pre-edit content.
-/// The cached `RunPlan` needs no recompute: a same-directory
-/// rename changes neither extension nor cwd.
+/// A Text state's cached `RunPlan` IS recomputed here: a rename
+/// across directories changes the cwd a run would use, and an
+/// extension change (`.rs` -> `.txt`) changes the runner entirely
+/// (`plan_for` is cheap PATH/disk-stat work, rename events only).
+/// The markdown flag is recomputed with it for the same reason.
 fn retarget_reader_path(state: &mut ReaderState, old: &Path, new: &Path) -> bool {
-    let path = match state {
-        ReaderState::Text { path, .. }
-        | ReaderState::Image { path, .. }
+    match state {
+        ReaderState::Text {
+            path,
+            run_plan,
+            is_markdown,
+            ..
+        } => {
+            if path == old {
+                *path = new.to_path_buf();
+                *run_plan = crate::runner::plan_for(&absolutize(new));
+                *is_markdown = is_markdown_path(new);
+                true
+            } else {
+                false
+            }
+        }
+        ReaderState::Image { path, .. }
         | ReaderState::Pdf { path, .. }
         | ReaderState::Docx { path, .. }
         | ReaderState::Csv { path, .. }
         | ReaderState::Xlsx { path, .. }
-        | ReaderState::Error { path, .. } => path,
-    };
-    if path == old {
-        *path = new.to_path_buf();
-        true
-    } else {
-        false
+        | ReaderState::Mermaid { path, .. }
+        | ReaderState::Error { path, .. } => {
+            if path == old {
+                *path = new.to_path_buf();
+                true
+            } else {
+                false
+            }
+        }
     }
 }
 
@@ -5359,7 +5523,10 @@ fn reader_is_dirty(state: &ReaderState) -> bool {
         } => docx_dirty(paragraphs, original),
         ReaderState::Csv { dirty, .. } => *dirty,
         ReaderState::Xlsx { dirty, .. } => *dirty,
-        ReaderState::Image { .. } | ReaderState::Pdf { .. } | ReaderState::Error { .. } => false,
+        ReaderState::Image { .. }
+        | ReaderState::Pdf { .. }
+        | ReaderState::Mermaid { .. }
+        | ReaderState::Error { .. } => false,
     }
 }
 
@@ -5883,6 +6050,1400 @@ fn build_highlighted_layout_job(
     job
 }
 
+// ---------------------------------------------------------------------------
+// Markdown preview (Text state) + Mermaid drawing
+//
+// `show_markdown` walks pulldown-cmark events with a small state
+// machine and renders into the current vertical ScrollArea. Inline
+// content is collected into styled segments and laid out one label
+// per segment inside `horizontal_wrapped` (spec'd simple rendering:
+// segment-granular wrapping, no full layout engine). Links are
+// clickable labels in that same flow.
+// ---------------------------------------------------------------------------
+
+use pulldown_cmark::{
+    CodeBlockKind, Event, HeadingLevel, Options as MdOptions, Parser, Tag, TagEnd,
+};
+
+/// One styled inline run inside a paragraph/heading/table cell.
+#[derive(Clone)]
+struct MdSegment {
+    text: String,
+    strong: bool,
+    italics: bool,
+    strike: bool,
+    code: bool,
+    /// Raw link destination while inside a `Link` (resolved against
+    /// the markdown file's directory at render time).
+    link: Option<String>,
+    /// `[image: alt]` placeholder: rendered dim (no image fetching).
+    dim: bool,
+    /// HardBreak marker attached to this segment: ends the current
+    /// wrapped row after it.
+    break_after: bool,
+}
+
+impl MdSegment {
+    fn plain(text: String) -> Self {
+        Self {
+            text,
+            strong: false,
+            italics: false,
+            strike: false,
+            code: false,
+            link: None,
+            dim: false,
+            break_after: false,
+        }
+    }
+}
+
+/// Resolve a markdown link destination to something `opener::open`
+/// accepts: http(s)/mailto URLs verbatim, other `#anchor`s dropped,
+/// absolute paths verbatim, relative paths joined onto the markdown
+/// file's directory (fragment stripped; no percent-decoding).
+fn resolve_md_link(dest: &str, file_dir: Option<&Path>) -> Option<String> {
+    let dest = dest.trim();
+    if dest.is_empty() || dest.starts_with('#') {
+        return None;
+    }
+    if dest.starts_with("http://") || dest.starts_with("https://") || dest.starts_with("mailto:") {
+        return Some(dest.to_string());
+    }
+    let path_part = dest.split('#').next().unwrap_or("");
+    if path_part.is_empty() {
+        return None;
+    }
+    let path = Path::new(path_part);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match file_dir {
+            Some(dir) => dir.join(path),
+            None => path.to_path_buf(),
+        }
+    };
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+fn md_rich_text(
+    seg: &MdSegment,
+    size: Option<f32>,
+    force_strong: bool,
+    dim_block: bool,
+) -> egui::RichText {
+    let mut rt = egui::RichText::new(seg.text.as_str());
+    if seg.code {
+        rt = rt
+            .code()
+            .background_color(egui::Color32::from_rgb(60, 60, 68));
+    }
+    if seg.strong || force_strong {
+        rt = rt.strong();
+    }
+    if seg.italics {
+        rt = rt.italics();
+    }
+    if seg.strike {
+        rt = rt.strikethrough();
+    }
+    if seg.link.is_some() {
+        rt = rt.color(egui::Color32::from_rgb(120, 170, 255)).underline();
+    } else if seg.dim {
+        rt = rt.color(egui::Color32::GRAY);
+    } else if dim_block {
+        rt = rt.weak();
+    }
+    if let Some(size) = size {
+        rt = rt.size(size);
+    }
+    rt
+}
+
+/// Render one inline segment as a label; link segments are clickable
+/// and open their resolved destination.
+fn show_md_segment(
+    ui: &mut egui::Ui,
+    seg: &MdSegment,
+    file_dir: Option<&Path>,
+    size: Option<f32>,
+    force_strong: bool,
+    dim_block: bool,
+) {
+    if seg.text.is_empty() {
+        return;
+    }
+    let rt = md_rich_text(seg, size, force_strong, dim_block);
+    if let Some(dest) = &seg.link {
+        let resp = ui.add(egui::Label::new(rt).sense(egui::Sense::click()));
+        if resp.clicked() {
+            if let Some(target) = resolve_md_link(dest, file_dir) {
+                let _ = opener::open(target);
+            }
+        }
+    } else {
+        ui.label(rt);
+    }
+}
+
+/// Render collected inline segments as wrapped rows (one
+/// `horizontal_wrapped` per row; `break_after` segments end a row).
+fn flush_md_segments(
+    ui: &mut egui::Ui,
+    segments: &[MdSegment],
+    file_dir: Option<&Path>,
+    size: Option<f32>,
+    force_strong: bool,
+    dim_block: bool,
+) {
+    if segments.is_empty() {
+        return;
+    }
+    let mut rows: Vec<Vec<&MdSegment>> = vec![Vec::new()];
+    for seg in segments {
+        rows.last_mut().expect("row exists").push(seg);
+        if seg.break_after {
+            rows.push(Vec::new());
+        }
+    }
+    for row in rows {
+        if row.iter().all(|seg| seg.text.is_empty()) {
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for seg in row {
+                show_md_segment(ui, seg, file_dir, size, force_strong, dim_block);
+            }
+        });
+    }
+}
+
+/// Highlighted layout job for a fenced code block, by info-string
+/// token (`find_syntax_by_token`, else the plain-text syntax). Same
+/// syntect theme/loop as the edit-mode highlighter, bounded by the
+/// caller (line-capped text).
+fn build_highlighted_job_for_token(
+    text: &str,
+    token: &str,
+    font_id: &egui::FontId,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    if text.is_empty() {
+        return job;
+    }
+    let syntax_set = reader_syntax_set();
+    let theme_set = reader_theme_set();
+    let fallback_color = egui::Color32::LIGHT_GRAY;
+    let Some(theme) = theme_set
+        .themes
+        .get("base16-ocean.dark")
+        .or_else(|| theme_set.themes.values().next())
+    else {
+        append_plain_section(&mut job, text, font_id, fallback_color);
+        return job;
+    };
+    let syntax = if token.is_empty() {
+        syntax_set.find_syntax_plain_text()
+    } else {
+        syntax_set
+            .find_syntax_by_token(token)
+            .unwrap_or_else(|| syntax_set.find_syntax_plain_text())
+    };
+    let mut highlighter = syntect::easy::HighlightLines::new(syntax, theme);
+    for line in syntect::util::LinesWithEndings::from(text) {
+        match highlighter.highlight_line(line, syntax_set) {
+            Ok(ranges) => {
+                for (style, piece) in ranges {
+                    append_plain_section(
+                        &mut job,
+                        piece,
+                        font_id,
+                        syntect_color_to_egui(style.foreground),
+                    );
+                }
+            }
+            Err(_) => append_plain_section(
+                &mut job,
+                line,
+                font_id,
+                theme
+                    .settings
+                    .foreground
+                    .map(syntect_color_to_egui)
+                    .unwrap_or(fallback_color),
+            ),
+        }
+    }
+    job
+}
+
+/// Render one non-mermaid code block: line-capped highlighted text
+/// (pre-truncated to 1,000 lines to bound highlighting cost) plus a
+/// dim note when the block was longer.
+fn show_md_code_block(ui: &mut egui::Ui, raw: &str, info: &str) {
+    const MAX_CODE_LINES: usize = 1_000;
+    let token = info.split_whitespace().next().unwrap_or("");
+    let total_lines = raw.lines().count();
+    let shown: String = raw
+        .lines()
+        .take(MAX_CODE_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if shown.is_empty() && total_lines == 0 {
+        ui.label(egui::RichText::new("(empty code block)").weak());
+        return;
+    }
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Monospace)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::monospace(14.0));
+    let job = build_highlighted_job_for_token(&shown, token, &font_id);
+    ui.add(egui::Label::new(job));
+    if total_lines > MAX_CODE_LINES {
+        ui.label(
+            egui::RichText::new(format!(
+                "\u{2026} {} more lines (code preview capped at {MAX_CODE_LINES} lines)",
+                total_lines - MAX_CODE_LINES
+            ))
+            .small()
+            .weak(),
+        );
+    }
+}
+
+/// Walking state for the markdown event stream: inline style depths
+/// plus the segment sinks (paragraph / heading / table cell). Code
+/// blocks and image alt text are handled by the caller loop.
+struct MdWalk {
+    strong: i32,
+    italics: i32,
+    strike: i32,
+    link_stack: Vec<Option<String>>,
+    para: Vec<MdSegment>,
+    heading: Option<(HeadingLevel, Vec<MdSegment>)>,
+    in_cell: bool,
+    cell: Vec<MdSegment>,
+}
+
+impl MdWalk {
+    fn new() -> Self {
+        Self {
+            strong: 0,
+            italics: 0,
+            strike: 0,
+            link_stack: Vec::new(),
+            para: Vec::new(),
+            heading: None,
+            in_cell: false,
+            cell: Vec::new(),
+        }
+    }
+
+    fn sink(&mut self) -> &mut Vec<MdSegment> {
+        if let Some((_, segs)) = &mut self.heading {
+            segs
+        } else if self.in_cell {
+            &mut self.cell
+        } else {
+            &mut self.para
+        }
+    }
+
+    fn push_styled(&mut self, text: String, code: bool) {
+        let link = self.link_stack.last().cloned().flatten();
+        let (strong, italics, strike) = (self.strong > 0, self.italics > 0, self.strike > 0);
+        self.sink().push(MdSegment {
+            text,
+            strong,
+            italics,
+            strike,
+            code,
+            link,
+            dim: false,
+            break_after: false,
+        });
+    }
+
+    fn push_plain(&mut self, text: String) {
+        self.sink().push(MdSegment::plain(text));
+    }
+}
+
+fn md_heading_size(level: HeadingLevel) -> f32 {
+    match level {
+        HeadingLevel::H1 => 26.0,
+        HeadingLevel::H2 => 22.0,
+        HeadingLevel::H3 => 18.0,
+        HeadingLevel::H4 => 16.0,
+        HeadingLevel::H5 | HeadingLevel::H6 => 14.0,
+    }
+}
+
+/// Render markdown `text` (link targets resolve against `file_dir`,
+/// the markdown file's parent directory) into `ui`: headings,
+/// paragraphs, lists (incl. task markers), blockquotes, tables
+/// (rows as ` · `-joined wrapped lines, capped at 1,000 rows),
+/// rules, highlighted code blocks, and ```mermaid blocks drawn via
+/// [`show_mermaid_diagram`]. Images render as dim `[image: alt]`
+/// placeholders (no fetching); raw HTML blocks/tags are skipped
+/// (inline HTML tags vanish, their text content still arrives as
+/// Text events); footnote definitions render in place.
+fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
+    const MAX_TABLE_ROWS: usize = 1_000;
+    let options =
+        MdOptions::ENABLE_TABLES | MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TASKLISTS;
+    let parser = Parser::new_ext(text, options);
+
+    let mut walk = MdWalk::new();
+    let mut in_paragraph = false;
+    let mut blockquote_depth = 0usize;
+    let mut html_block_depth = 0i32;
+    // (info string, collected raw text) while inside a code block.
+    let mut code_block: Option<(String, String)> = None;
+    // Alt text accumulator while inside an Image (nesting flattened:
+    // inner images contribute their alt text to the outer buffer).
+    let mut image_alt: Option<String> = None;
+    let mut image_depth = 0i32;
+    // (ordered, next number) per open list; depth = stack length.
+    let mut list_stack: Vec<(bool, u64)> = Vec::new();
+    // Table assembly: finished cells of the current row. Header-ness
+    // comes from the TableHead end tag, not separate state.
+    let mut row_cells: Vec<Vec<MdSegment>> = Vec::new();
+    let mut table_rows_rendered = 0usize;
+    let mut table_overflow_noted = false;
+
+    for event in parser {
+        match event {
+            Event::Start(tag) => match tag {
+                Tag::Paragraph => {
+                    in_paragraph = true;
+                    if blockquote_depth > 0 {
+                        walk.push_plain("\u{2502} ".repeat(blockquote_depth));
+                    }
+                }
+                Tag::Heading { level, .. } => {
+                    walk.heading = Some((level, Vec::new()));
+                }
+                Tag::BlockQuote(_) => {
+                    blockquote_depth += 1;
+                }
+                Tag::CodeBlock(kind) => {
+                    let info = match kind {
+                        CodeBlockKind::Fenced(info) => info.to_string(),
+                        CodeBlockKind::Indented => String::new(),
+                    };
+                    code_block = Some((info, String::new()));
+                }
+                Tag::HtmlBlock => {
+                    html_block_depth += 1;
+                }
+                Tag::List(start) => {
+                    // Tight-list outer text pending in `para` becomes
+                    // its own line before the nested list starts.
+                    if !in_paragraph
+                        && walk.heading.is_none()
+                        && !walk.in_cell
+                        && !walk.para.is_empty()
+                    {
+                        let segs = std::mem::take(&mut walk.para);
+                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                    }
+                    list_stack.push((start.is_some(), start.unwrap_or(1)));
+                }
+                Tag::Item => {
+                    let depth = list_stack.len();
+                    let prefix = match list_stack.last_mut() {
+                        Some((true, next)) => {
+                            let text =
+                                format!("{} {}. ", "  ".repeat(depth.saturating_sub(1)), next);
+                            *next += 1;
+                            text
+                        }
+                        Some((false, _)) => {
+                            format!("{}\u{2022} ", "  ".repeat(depth.saturating_sub(1)))
+                        }
+                        None => "\u{2022} ".to_string(),
+                    };
+                    walk.push_plain(prefix);
+                }
+                Tag::Table(_) => {
+                    table_rows_rendered = 0;
+                    table_overflow_noted = false;
+                }
+                Tag::TableHead => {
+                    row_cells.clear();
+                }
+                Tag::TableRow => {
+                    row_cells.clear();
+                }
+                Tag::TableCell => {
+                    walk.cell.clear();
+                    walk.in_cell = true;
+                }
+                Tag::Emphasis => walk.italics += 1,
+                Tag::Strong => walk.strong += 1,
+                Tag::Strikethrough => walk.strike += 1,
+                Tag::Link { dest_url, .. } => {
+                    walk.link_stack.push(Some(dest_url.to_string()));
+                }
+                Tag::Image { .. } => {
+                    if image_depth == 0 {
+                        image_alt = Some(String::new());
+                    }
+                    image_depth += 1;
+                }
+                // Superscript/subscript/metadata/footnote-definition/
+                // definition-list wrappers: content flows through.
+                _ => {}
+            },
+            Event::End(end) => match end {
+                TagEnd::Paragraph => {
+                    in_paragraph = false;
+                    if !walk.para.is_empty() {
+                        let segs = std::mem::take(&mut walk.para);
+                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                        if list_stack.is_empty() {
+                            ui.add_space(4.0);
+                        }
+                    }
+                }
+                TagEnd::Heading(_) => {
+                    if let Some((level, segs)) = walk.heading.take() {
+                        flush_md_segments(
+                            ui,
+                            &segs,
+                            file_dir,
+                            Some(md_heading_size(level)),
+                            true,
+                            false,
+                        );
+                        ui.add_space(6.0);
+                    }
+                }
+                TagEnd::BlockQuote(_) => {
+                    blockquote_depth = blockquote_depth.saturating_sub(1);
+                }
+                TagEnd::CodeBlock => {
+                    if let Some((info, raw)) = code_block.take() {
+                        let token = info.split_whitespace().next().unwrap_or("");
+                        if token.eq_ignore_ascii_case("mermaid") {
+                            let diagram = crate::mermaid::parse_mermaid(&raw);
+                            show_mermaid_diagram(ui, &diagram, &raw);
+                        } else {
+                            show_md_code_block(ui, &raw, &info);
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+                TagEnd::HtmlBlock => {
+                    html_block_depth = html_block_depth.saturating_sub(1);
+                }
+                TagEnd::List(_) => {
+                    list_stack.pop();
+                }
+                TagEnd::Item => {
+                    // Tight items have no Paragraph wrapper: their
+                    // segments are still sitting in `para`.
+                    if !in_paragraph
+                        && walk.heading.is_none()
+                        && !walk.in_cell
+                        && !walk.para.is_empty()
+                    {
+                        let segs = std::mem::take(&mut walk.para);
+                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                    }
+                }
+                TagEnd::TableHead | TagEnd::TableRow => {
+                    let is_header = matches!(end, TagEnd::TableHead);
+                    if table_rows_rendered >= MAX_TABLE_ROWS {
+                        if !table_overflow_noted {
+                            table_overflow_noted = true;
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "\u{2026} (table preview capped at {MAX_TABLE_ROWS} rows)"
+                                ))
+                                .small()
+                                .weak(),
+                            );
+                        }
+                    } else {
+                        table_rows_rendered += 1;
+                        let cells = std::mem::take(&mut row_cells);
+                        ui.horizontal_wrapped(|ui| {
+                            for (idx, cell_segs) in cells.iter().enumerate() {
+                                if idx > 0 {
+                                    ui.label(egui::RichText::new(" \u{00b7} ").weak());
+                                }
+                                if cell_segs.is_empty() {
+                                    ui.label(" ");
+                                } else {
+                                    for seg in cell_segs {
+                                        show_md_segment(ui, seg, file_dir, None, is_header, false);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    row_cells.clear();
+                }
+                TagEnd::TableCell => {
+                    walk.in_cell = false;
+                    row_cells.push(std::mem::take(&mut walk.cell));
+                }
+                TagEnd::Emphasis => walk.italics = (walk.italics - 1).max(0),
+                TagEnd::Strong => walk.strong = (walk.strong - 1).max(0),
+                TagEnd::Strikethrough => walk.strike = (walk.strike - 1).max(0),
+                TagEnd::Link => {
+                    walk.link_stack.pop();
+                }
+                TagEnd::Image => {
+                    image_depth = (image_depth - 1).max(0);
+                    if image_depth == 0 {
+                        if let Some(alt) = image_alt.take() {
+                            let alt = alt.trim();
+                            let placeholder = if alt.is_empty() {
+                                "[image]".to_string()
+                            } else {
+                                format!("[image: {alt}]")
+                            };
+                            let mut seg = MdSegment::plain(placeholder);
+                            seg.dim = true;
+                            walk.sink().push(seg);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Event::Text(t) => {
+                if let Some((_, raw)) = &mut code_block {
+                    raw.push_str(&t);
+                } else if html_block_depth > 0 {
+                    // Raw HTML block content: skipped.
+                } else if let Some(alt) = &mut image_alt {
+                    alt.push_str(&t);
+                } else {
+                    walk.push_styled(t.to_string(), false);
+                }
+            }
+            Event::Code(t) => {
+                if let Some((_, raw)) = &mut code_block {
+                    raw.push_str(&t);
+                } else if let Some(alt) = &mut image_alt {
+                    alt.push_str(&t);
+                } else {
+                    walk.push_styled(t.to_string(), true);
+                }
+            }
+            Event::InlineMath(t) | Event::DisplayMath(t) => {
+                if code_block.is_none() && html_block_depth == 0 && image_alt.is_none() {
+                    walk.push_styled(t.to_string(), false);
+                }
+            }
+            Event::SoftBreak => {
+                if code_block.is_none() && image_alt.is_none() {
+                    walk.push_plain(" ".to_string());
+                }
+            }
+            Event::HardBreak => {
+                if code_block.is_none() && image_alt.is_none() {
+                    let mut seg = MdSegment::plain(String::new());
+                    seg.break_after = true;
+                    walk.sink().push(seg);
+                }
+            }
+            Event::Rule => {
+                if !in_paragraph && walk.heading.is_none() && !walk.para.is_empty() {
+                    let segs = std::mem::take(&mut walk.para);
+                    flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                }
+                ui.separator();
+                ui.add_space(2.0);
+            }
+            Event::TaskListMarker(checked) => {
+                if code_block.is_none() {
+                    walk.push_plain(if checked {
+                        "[x] ".to_string()
+                    } else {
+                        "[ ] ".to_string()
+                    });
+                }
+            }
+            Event::FootnoteReference(name) => {
+                if code_block.is_none() {
+                    walk.push_plain(format!("[{name}]"));
+                }
+            }
+            // Raw HTML (blocks and inline tags): skipped silently.
+            Event::Html(_) | Event::InlineHtml(_) => {}
+        }
+    }
+    // Leftovers (unbalanced input cannot occur from pulldown, but a
+    // trailing tight item / heading flush is cheap insurance).
+    if let Some((level, segs)) = walk.heading.take() {
+        flush_md_segments(
+            ui,
+            &segs,
+            file_dir,
+            Some(md_heading_size(level)),
+            true,
+            false,
+        );
+    }
+    if !walk.para.is_empty() {
+        let segs = std::mem::take(&mut walk.para);
+        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mermaid drawing
+//
+// `show_mermaid_diagram` lays each supported diagram kind out in its
+// own unit space, then scales it down (never up) to the available
+// width and paints with the egui painter. It serves both the
+// Mermaid reader state and ```mermaid blocks in markdown preview.
+// ---------------------------------------------------------------------------
+
+const MERMAID_NODE_FILL: egui::Color32 = egui::Color32::from_rgb(38, 42, 52);
+const MERMAID_EDGE_COLOR: egui::Color32 = egui::Color32::from_rgb(170, 175, 185);
+const MERMAID_TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(232, 232, 238);
+
+/// Scale/offset mapping layout units to screen points for one
+/// diagram allocation.
+#[derive(Clone, Copy)]
+struct DiagramScale {
+    origin: egui::Pos2,
+    scale: f32,
+}
+
+impl DiagramScale {
+    fn pt(&self, x: f32, y: f32) -> egui::Pos2 {
+        egui::pos2(
+            self.origin.x + x * self.scale,
+            self.origin.y + y * self.scale,
+        )
+    }
+
+    fn stroke(&self, width: f32, color: egui::Color32) -> egui::Stroke {
+        egui::Stroke {
+            width: (width * self.scale).max(1.0),
+            color,
+        }
+    }
+
+    fn corner(&self, radius: f32) -> egui::CornerRadius {
+        egui::CornerRadius::same(((radius * self.scale).max(0.0)) as u8)
+    }
+}
+
+/// Allocate `total_w x total_h` (layout units) scaled down to the
+/// available width (scale capped at 1.0 — never upscale). Returns
+/// the rect plus the mapping; `None` for a degenerate total width.
+fn allocate_diagram(
+    ui: &mut egui::Ui,
+    total_w: f32,
+    total_h: f32,
+) -> Option<(egui::Rect, DiagramScale)> {
+    if total_w <= 0.0 || total_h <= 0.0 {
+        return None;
+    }
+    let avail_w = ui.available_width().max(1.0);
+    let scale = (avail_w / total_w).min(1.0);
+    let size = egui::vec2(total_w * scale, total_h * scale);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    Some((
+        rect,
+        DiagramScale {
+            origin: rect.min,
+            scale,
+        },
+    ))
+}
+
+/// Lay out `text` (optionally wrapped to `wrap_width` screen px).
+fn diagram_galley(
+    ui: &mut egui::Ui,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    wrap_width: Option<f32>,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(size),
+            color,
+            ..Default::default()
+        },
+    );
+    if let Some(wrap_width) = wrap_width {
+        job.wrap.max_width = wrap_width;
+    }
+    ui.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// Draw `text` centered on `center` (may overflow its box visibly).
+fn draw_centered_text(
+    painter: &egui::Painter,
+    ui: &mut egui::Ui,
+    center: egui::Pos2,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    wrap_width: Option<f32>,
+) {
+    let galley = diagram_galley(ui, text, size, color, wrap_width);
+    let pos = center - galley.size() / 2.0;
+    painter.galley(pos, galley, color);
+}
+
+/// Stroke a polyline; when `dashed`, walk the segments emitting
+/// 6px screen-space dashes with 4px gaps along the whole path.
+fn stroke_polyline(
+    painter: &egui::Painter,
+    points: &[egui::Pos2],
+    stroke: egui::Stroke,
+    dashed: bool,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    if !dashed {
+        painter.add(egui::Shape::line(points.to_vec(), stroke));
+        return;
+    }
+    const DASH: f32 = 6.0;
+    const GAP: f32 = 4.0;
+    let mut drawing = true;
+    let mut left_in_phase = DASH;
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let seg_len = a.distance(b);
+        if seg_len <= f32::EPSILON {
+            continue;
+        }
+        let mut t = 0.0f32;
+        while t < seg_len {
+            let step = left_in_phase.min(seg_len - t);
+            if drawing && step > 0.0 {
+                let start = a.lerp(b, t / seg_len);
+                let end = a.lerp(b, (t + step) / seg_len);
+                painter.line_segment([start, end], stroke);
+            }
+            t += step;
+            left_in_phase -= step;
+            if left_in_phase <= f32::EPSILON {
+                drawing = !drawing;
+                left_in_phase = if drawing { DASH } else { GAP };
+            }
+        }
+    }
+}
+
+/// Filled triangle arrowhead at `tip`, pointing away from `from`
+/// (size in screen px).
+fn draw_arrowhead(
+    painter: &egui::Painter,
+    tip: egui::Pos2,
+    from: egui::Pos2,
+    color: egui::Color32,
+    size: f32,
+) {
+    let dir = tip - from;
+    let len = dir.length();
+    if len <= f32::EPSILON {
+        return;
+    }
+    let unit = dir / len;
+    let perp = egui::vec2(-unit.y, unit.x);
+    let base = tip - unit * size;
+    let wing = size * 0.45;
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, base + perp * wing, base - perp * wing],
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+fn draw_flowchart(ui: &mut egui::Ui, g: &crate::mermaid::Flowchart) {
+    use crate::mermaid::MermaidShape;
+    let (placed, edges, (total_w, total_h)) =
+        crate::mermaid::layout_flowchart(g, 150.0, 40.0, 36.0, 18.0);
+    if placed.is_empty() {
+        ui.label(egui::RichText::new("(no nodes)").weak());
+        return;
+    }
+    let Some((rect, sc)) = allocate_diagram(ui, total_w, total_h) else {
+        return;
+    };
+    let painter = ui.painter_at(rect);
+    let edge_stroke = sc.stroke(1.5, MERMAID_EDGE_COLOR);
+    // Edges first so node fills cover the edge entry/exit ends.
+    for edge in &edges {
+        let pts: Vec<egui::Pos2> = edge.points.iter().map(|&(x, y)| sc.pt(x, y)).collect();
+        stroke_polyline(&painter, &pts, edge_stroke, edge.dashed);
+        if edge.arrow && pts.len() >= 2 {
+            let n = pts.len();
+            draw_arrowhead(
+                &painter,
+                pts[n - 1],
+                pts[n - 2],
+                MERMAID_EDGE_COLOR,
+                (9.0 * sc.scale).max(4.0),
+            );
+        }
+        if let Some(label) = &edge.label {
+            if !label.is_empty() && !pts.is_empty() {
+                let mid = pts[pts.len() / 2];
+                let size = 11.0 * sc.scale;
+                let galley = diagram_galley(ui, label, size, MERMAID_TEXT_COLOR, None);
+                let bg = egui::Rect::from_center_size(mid, galley.size() + egui::vec2(8.0, 4.0));
+                painter.rect_filled(
+                    bg,
+                    egui::CornerRadius::same(3),
+                    egui::Color32::from_rgba_unmultiplied(24, 24, 28, 220),
+                );
+                painter.galley(mid - galley.size() / 2.0, galley, MERMAID_TEXT_COLOR);
+            }
+        }
+    }
+    let stroke = sc.stroke(1.0, egui::Color32::LIGHT_GRAY);
+    for (node, shape) in placed.iter().zip(g.nodes.iter()) {
+        let rect = egui::Rect::from_min_max(
+            sc.pt(node.x, node.y),
+            sc.pt(node.x + node.w, node.y + node.h),
+        );
+        match shape.shape {
+            MermaidShape::Rect => {
+                painter.add(egui::Shape::rect_filled(
+                    rect,
+                    egui::CornerRadius::same(0),
+                    MERMAID_NODE_FILL,
+                ));
+                painter.add(egui::Shape::rect_stroke(
+                    rect,
+                    egui::CornerRadius::same(0),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                ));
+            }
+            MermaidShape::Rounded => {
+                painter.add(egui::Shape::rect_filled(
+                    rect,
+                    sc.corner(10.0),
+                    MERMAID_NODE_FILL,
+                ));
+                painter.add(egui::Shape::rect_stroke(
+                    rect,
+                    sc.corner(10.0),
+                    stroke,
+                    egui::StrokeKind::Inside,
+                ));
+            }
+            MermaidShape::Stadium => {
+                let radius = sc.corner(node.h / 2.0);
+                painter.add(egui::Shape::rect_filled(rect, radius, MERMAID_NODE_FILL));
+                painter.add(egui::Shape::rect_stroke(
+                    rect,
+                    radius,
+                    stroke,
+                    egui::StrokeKind::Inside,
+                ));
+            }
+            MermaidShape::Circle => {
+                let radii = egui::vec2(rect.width() / 2.0, rect.height() / 2.0);
+                painter.add(egui::Shape::ellipse_filled(
+                    rect.center(),
+                    radii,
+                    MERMAID_NODE_FILL,
+                ));
+                painter.add(egui::Shape::ellipse_stroke(rect.center(), radii, stroke));
+            }
+            MermaidShape::Diamond => {
+                let c = rect.center();
+                let pts = vec![
+                    egui::pos2(c.x, rect.top()),
+                    egui::pos2(rect.right(), c.y),
+                    egui::pos2(c.x, rect.bottom()),
+                    egui::pos2(rect.left(), c.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(pts, MERMAID_NODE_FILL, stroke));
+            }
+        }
+        if !shape.label.is_empty() {
+            draw_centered_text(
+                &painter,
+                ui,
+                rect.center(),
+                &shape.label,
+                13.0 * sc.scale,
+                MERMAID_TEXT_COLOR,
+                Some(((node.w - 16.0) * sc.scale).max(10.0)),
+            );
+        }
+    }
+}
+
+fn draw_sequence(ui: &mut egui::Ui, d: &crate::mermaid::SequenceDiagram) {
+    if d.participants.is_empty() {
+        ui.label(egui::RichText::new("(no participants)").weak());
+        return;
+    }
+    const GAP: f32 = 44.0;
+    const MARGIN: f32 = 12.0;
+    const HEADER_H: f32 = 36.0;
+    const ROW_H: f32 = 36.0;
+    // Uniform header width from the longest label estimate.
+    let box_w = d
+        .participants
+        .iter()
+        .map(|p| (p.label.chars().count() as f32 * 8.0 + 32.0).clamp(120.0, 240.0))
+        .fold(0.0f32, f32::max);
+    let n = d.participants.len();
+    let self_loop_extra = if d.messages.iter().any(|m| m.from == m.to) {
+        70.0
+    } else {
+        0.0
+    };
+    let total_w =
+        MARGIN * 2.0 + n as f32 * box_w + (n as f32 - 1.0).max(0.0) * GAP + self_loop_extra;
+    let header_bottom = MARGIN + HEADER_H;
+    let note_rows = d
+        .notes
+        .iter()
+        .map(|note| note.message_index + 1)
+        .max()
+        .unwrap_or(0);
+    let rows = d.messages.len().max(note_rows);
+    let total_h = if rows == 0 {
+        header_bottom + 24.0
+    } else {
+        header_bottom + 24.0 + rows as f32 * ROW_H + 16.0
+    };
+    let Some((rect, sc)) = allocate_diagram(ui, total_w, total_h) else {
+        return;
+    };
+    let painter = ui.painter_at(rect);
+    let center_x = |i: usize| MARGIN + i as f32 * (box_w + GAP) + box_w / 2.0;
+    let msg_y = |idx: usize| header_bottom + 24.0 + idx as f32 * ROW_H;
+    let lifeline_bottom = total_h - 8.0;
+
+    // Lifelines (dashed, full height inside the diagram).
+    let life_stroke = sc.stroke(1.0, egui::Color32::GRAY);
+    for i in 0..n {
+        stroke_polyline(
+            &painter,
+            &[
+                sc.pt(center_x(i), header_bottom),
+                sc.pt(center_x(i), lifeline_bottom),
+            ],
+            life_stroke,
+            true,
+        );
+    }
+    // Participant headers.
+    let stroke = sc.stroke(1.0, egui::Color32::LIGHT_GRAY);
+    for (i, participant) in d.participants.iter().enumerate() {
+        let rect = egui::Rect::from_min_max(
+            sc.pt(center_x(i) - box_w / 2.0, MARGIN),
+            sc.pt(center_x(i) + box_w / 2.0, header_bottom),
+        );
+        painter.add(egui::Shape::rect_filled(
+            rect,
+            sc.corner(8.0),
+            MERMAID_NODE_FILL,
+        ));
+        painter.add(egui::Shape::rect_stroke(
+            rect,
+            sc.corner(8.0),
+            stroke,
+            egui::StrokeKind::Inside,
+        ));
+        draw_centered_text(
+            &painter,
+            ui,
+            rect.center(),
+            &participant.label,
+            13.0 * sc.scale,
+            MERMAID_TEXT_COLOR,
+            Some((box_w - 12.0) * sc.scale),
+        );
+    }
+    // Notes (under messages): centered on the target lifeline at
+    // their recorded message row.
+    for note in &d.notes {
+        if note.target >= n {
+            continue;
+        }
+        let center = sc.pt(center_x(note.target), msg_y(note.message_index));
+        let note_w = 220.0 * sc.scale;
+        let galley = diagram_galley(
+            ui,
+            &note.text,
+            12.0 * sc.scale,
+            MERMAID_TEXT_COLOR,
+            Some((note_w - 16.0 * sc.scale).max(10.0)),
+        );
+        let size = egui::vec2(note_w, galley.size().y + 12.0 * sc.scale);
+        let rect = egui::Rect::from_center_size(center, size);
+        painter.add(egui::Shape::rect_filled(
+            rect,
+            sc.corner(6.0),
+            egui::Color32::from_rgb(90, 80, 30),
+        ));
+        painter.galley(center - galley.size() / 2.0, galley, MERMAID_TEXT_COLOR);
+    }
+    // Messages.
+    let msg_stroke = |dashed: bool| {
+        sc.stroke(
+            1.5,
+            if dashed {
+                egui::Color32::from_rgb(190, 170, 90)
+            } else {
+                MERMAID_EDGE_COLOR
+            },
+        )
+    };
+    for (idx, msg) in d.messages.iter().enumerate() {
+        if msg.from >= n || msg.to >= n {
+            continue;
+        }
+        let y = msg_y(idx);
+        let x1 = center_x(msg.from);
+        let x2 = center_x(msg.to);
+        let text_size = 12.0 * sc.scale;
+        if msg.from == msg.to {
+            // Self-message: small loop to the right, arrow back into
+            // the lifeline; text above the loop.
+            let pts = vec![
+                sc.pt(x1, y),
+                sc.pt(x1 + 56.0, y),
+                sc.pt(x1 + 56.0, y - 16.0),
+                sc.pt(x1, y - 16.0),
+            ];
+            stroke_polyline(&painter, &pts, msg_stroke(msg.dashed), msg.dashed);
+            if msg.arrow_head {
+                draw_arrowhead(
+                    &painter,
+                    pts[3],
+                    pts[2],
+                    MERMAID_EDGE_COLOR,
+                    (9.0 * sc.scale).max(4.0),
+                );
+            }
+            if !msg.text.is_empty() {
+                draw_centered_text(
+                    &painter,
+                    ui,
+                    sc.pt(x1 + 28.0, y - 24.0),
+                    &msg.text,
+                    text_size,
+                    MERMAID_TEXT_COLOR,
+                    None,
+                );
+            }
+            continue;
+        }
+        let a = sc.pt(x1, y);
+        let b = sc.pt(x2, y);
+        stroke_polyline(&painter, &[a, b], msg_stroke(msg.dashed), msg.dashed);
+        if msg.arrow_head {
+            draw_arrowhead(
+                &painter,
+                b,
+                a,
+                MERMAID_EDGE_COLOR,
+                (9.0 * sc.scale).max(4.0),
+            );
+        }
+        if !msg.text.is_empty() {
+            let mid = sc.pt((x1 + x2) / 2.0, y - 10.0);
+            draw_centered_text(
+                &painter,
+                ui,
+                mid,
+                &msg.text,
+                text_size,
+                MERMAID_TEXT_COLOR,
+                None,
+            );
+        }
+    }
+}
+
+fn draw_gitgraph(ui: &mut egui::Ui, events: &[crate::mermaid::GitEvent]) {
+    use crate::mermaid::GitEventKind;
+    let layout = crate::mermaid::layout_gitgraph(events);
+    if layout.points.is_empty() {
+        ui.label(egui::RichText::new("(no commits)").weak());
+        return;
+    }
+    const LANE_W: f32 = 56.0;
+    const MARGIN_X: f32 = 16.0;
+    const ROW_H: f32 = 36.0;
+    const TOP: f32 = 44.0;
+    let lane_x = |lane: usize| MARGIN_X + lane as f32 * LANE_W;
+    let point_y = |seq: usize| TOP + seq as f32 * ROW_H;
+    let max_seq = layout.points.iter().map(|p| p.seq).max().unwrap_or(0);
+    let total_w = MARGIN_X + layout.lanes.len() as f32 * LANE_W + 130.0;
+    let total_h = point_y(max_seq) + 36.0;
+    let Some((rect, sc)) = allocate_diagram(ui, total_w, total_h) else {
+        return;
+    };
+    let painter = ui.painter_at(rect);
+    // Lane names above the first point row.
+    for (idx, name) in layout.lanes.iter().enumerate() {
+        draw_centered_text(
+            &painter,
+            ui,
+            sc.pt(lane_x(idx), 20.0),
+            name,
+            11.0 * sc.scale,
+            egui::Color32::GRAY,
+            None,
+        );
+    }
+    let lane_stroke = sc.stroke(1.5, egui::Color32::from_rgb(150, 155, 165));
+    let merge_stroke = sc.stroke(1.5, egui::Color32::from_rgb(230, 140, 60));
+    // Latest drawn point (layout units) per lane.
+    let mut last: Vec<Option<(f32, f32)>> = vec![None; layout.lanes.len()];
+    for point in &layout.points {
+        let p = (lane_x(point.lane), point_y(point.seq));
+        // Vertical continuation on the same lane.
+        if let Some(prev) = last[point.lane] {
+            stroke_polyline(
+                &painter,
+                &[sc.pt(prev.0, prev.1), sc.pt(p.0, p.1)],
+                lane_stroke,
+                false,
+            );
+        }
+        // Merge elbow from the source lane's latest point.
+        if point.kind == GitEventKind::Merge {
+            if let Some(src_lane) = point.from_lane {
+                if let Some(src) = last.get(src_lane).copied().flatten() {
+                    stroke_polyline(
+                        &painter,
+                        &[sc.pt(src.0, src.1), sc.pt(src.0, p.1), sc.pt(p.0, p.1)],
+                        merge_stroke,
+                        false,
+                    );
+                }
+            }
+        }
+        let center = sc.pt(p.0, p.1);
+        let radius = (6.0 * sc.scale).max(2.0);
+        match point.kind {
+            GitEventKind::Commit => {
+                painter.add(egui::Shape::circle_filled(
+                    center,
+                    radius,
+                    egui::Color32::from_rgb(205, 208, 218),
+                ));
+            }
+            GitEventKind::Merge => {
+                painter.add(egui::Shape::circle_filled(
+                    center,
+                    radius,
+                    egui::Color32::from_rgb(230, 140, 60),
+                ));
+            }
+            GitEventKind::Tag => {
+                // Flag: pole up from the point, small rect on top.
+                let flag_size = egui::vec2(16.0, 10.0) * sc.scale;
+                let flag_bottom = center.y - 14.0 * sc.scale;
+                painter.line_segment([center, egui::pos2(center.x, flag_bottom)], merge_stroke);
+                let flag_rect = egui::Rect::from_min_size(
+                    egui::pos2(center.x, flag_bottom - flag_size.y),
+                    flag_size,
+                );
+                painter.add(egui::Shape::rect_filled(
+                    flag_rect,
+                    egui::CornerRadius::same(2),
+                    egui::Color32::from_rgb(230, 140, 60),
+                ));
+                painter.add(egui::Shape::circle_filled(
+                    center,
+                    radius,
+                    egui::Color32::from_rgb(205, 208, 218),
+                ));
+            }
+        }
+        if !point.label.is_empty() {
+            let label_color = MERMAID_TEXT_COLOR;
+            let label_size = 12.0 * sc.scale;
+            if point.kind == GitEventKind::Tag {
+                // Above the point/flag.
+                draw_centered_text(
+                    &painter,
+                    ui,
+                    sc.pt(p.0 + 8.0, p.1 - 34.0),
+                    &point.label,
+                    label_size,
+                    label_color,
+                    None,
+                );
+            } else {
+                let galley = diagram_galley(ui, &point.label, label_size, label_color, None);
+                let pos = egui::pos2(
+                    center.x + radius + 6.0 * sc.scale,
+                    center.y - galley.size().y / 2.0,
+                );
+                painter.galley(pos, galley, label_color);
+            }
+        }
+        if point.lane < last.len() {
+            last[point.lane] = Some(p);
+        }
+    }
+}
+
+fn draw_pie(ui: &mut egui::Ui, d: &crate::mermaid::PieDiagram) {
+    const PALETTE: [egui::Color32; 8] = [
+        egui::Color32::from_rgb(96, 140, 190),
+        egui::Color32::from_rgb(190, 120, 80),
+        egui::Color32::from_rgb(110, 170, 110),
+        egui::Color32::from_rgb(180, 160, 80),
+        egui::Color32::from_rgb(150, 110, 180),
+        egui::Color32::from_rgb(90, 170, 170),
+        egui::Color32::from_rgb(190, 100, 130),
+        egui::Color32::from_rgb(130, 140, 150),
+    ];
+    let avail_w = ui.available_width().max(1.0);
+    let diameter = avail_w.clamp(60.0, 320.0);
+    let radius = diameter / 2.0;
+    let title_h = if d.title.is_some() { 28.0 } else { 0.0 };
+    let total_h = title_h + diameter + 44.0;
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(avail_w, total_h), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    let center = egui::pos2(
+        rect.min.x + avail_w / 2.0,
+        rect.min.y + title_h + radius + 12.0,
+    );
+    if let Some(title) = &d.title {
+        if !title.is_empty() {
+            draw_centered_text(
+                &painter,
+                ui,
+                egui::pos2(center.x, rect.min.y + 14.0),
+                title,
+                15.0,
+                MERMAID_TEXT_COLOR,
+                Some(avail_w - 16.0),
+            );
+        }
+    }
+    let total: f64 = d.slices.iter().map(|s| s.value.max(0.0)).sum();
+    if total <= 0.0 {
+        painter.add(egui::Shape::circle_stroke(
+            center,
+            radius,
+            egui::Stroke {
+                width: 1.5,
+                color: egui::Color32::GRAY,
+            },
+        ));
+        draw_centered_text(
+            &painter,
+            ui,
+            center,
+            "(no data)",
+            13.0,
+            egui::Color32::GRAY,
+            None,
+        );
+        return;
+    }
+    let mut angle = -std::f32::consts::FRAC_PI_2;
+    for (idx, slice) in d.slices.iter().enumerate() {
+        if slice.value <= 0.0 {
+            continue;
+        }
+        let sweep = (slice.value / total) as f32 * std::f32::consts::TAU;
+        let color = PALETTE[idx % PALETTE.len()];
+        // Fan of triangles from the center along the arc.
+        let steps = ((sweep / std::f32::consts::TAU) * 48.0).ceil().max(2.0) as usize;
+        let arc_point =
+            |a: f32| egui::pos2(center.x + radius * a.cos(), center.y + radius * a.sin());
+        for step in 0..steps {
+            let a0 = angle + sweep * step as f32 / steps as f32;
+            let a1 = angle + sweep * (step + 1) as f32 / steps as f32;
+            painter.add(egui::Shape::convex_polygon(
+                vec![center, arc_point(a0), arc_point(a1)],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        let mid_angle = angle + sweep / 2.0;
+        let label_pos = egui::pos2(
+            center.x + (radius + 18.0) * mid_angle.cos(),
+            center.y + (radius + 18.0) * mid_angle.sin(),
+        );
+        let percent = slice.value / total * 100.0;
+        draw_centered_text(
+            &painter,
+            ui,
+            label_pos,
+            &format!("{} {percent:.0}%", slice.label),
+            12.0,
+            MERMAID_TEXT_COLOR,
+            None,
+        );
+        angle += sweep;
+    }
+}
+
+/// First `max_lines` lines of `source` (plus whether more remain),
+/// for the unsupported-diagram fallback dump.
+fn capped_source(source: &str, max_lines: usize) -> (String, bool) {
+    let total = source.lines().count();
+    let capped = source
+        .lines()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (capped, total > max_lines)
+}
+
+/// Draw a parsed mermaid diagram: flowchart/sequence/gitGraph/pie
+/// per their layout helpers; anything else gets a bordered notice
+/// plus the raw source (`source_for_fallback`, capped at 200 lines).
+fn show_mermaid_diagram(
+    ui: &mut egui::Ui,
+    diagram: &crate::mermaid::Diagram,
+    source_for_fallback: &str,
+) {
+    use crate::mermaid::Diagram;
+    match diagram {
+        Diagram::Flowchart(g) => draw_flowchart(ui, g),
+        Diagram::Sequence(d) => draw_sequence(ui, d),
+        Diagram::GitGraph(events) => draw_gitgraph(ui, events),
+        Diagram::Pie(d) => draw_pie(ui, d),
+        Diagram::Unsupported { kind } => {
+            ui.label(
+                egui::RichText::new(format!("Diagram type not supported here: {kind}"))
+                    .strong()
+                    .color(egui::Color32::GRAY),
+            );
+            let (capped, more) = capped_source(source_for_fallback, 200);
+            if !capped.is_empty() {
+                ui.label(egui::RichText::new(capped).monospace().small().weak());
+            }
+            if more {
+                ui.label(
+                    egui::RichText::new("\u{2026} (source truncated)")
+                        .small()
+                        .weak(),
+                );
+            }
+        }
+    }
+}
+
 /// `original` scaled to fit inside `available`, preserving aspect ratio.
 fn fit_size(original: egui::Vec2, available: egui::Vec2) -> egui::Vec2 {
     if original.x <= 0.0 || original.y <= 0.0 {
@@ -6147,6 +7708,8 @@ mod tests {
                 highlight_cache: Arc::new(Mutex::new(None)),
                 line_ranges: compute_line_ranges(original),
                 run_plan: None,
+                is_markdown: false,
+                preview_md: false,
             })
         };
         // Dirty (edited, or edited then toggled back to view): hold the

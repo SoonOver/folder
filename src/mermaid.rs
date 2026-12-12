@@ -13,7 +13,10 @@
 //!   Splitting is quote-aware: a `;` inside single/double quotes does not
 //!   split, and node-label bracket closers inside quotes do not close the
 //!   label. A backslash escapes the next character only inside double
-//!   quotes (mermaid labels normally use no escapes).
+//!   quotes (mermaid labels normally use no escapes). A single quote
+//!   opens a quoted span only at a label-start position (previous
+//!   significant char `[({=` or start of statement), so an apostrophe
+//!   inside a word (`A[don't]`) does not swallow the closer/edge.
 //! - Input with more than 2000 lines yields `Unsupported { kind: "too-large" }`
 //!   to bound work on pathological input. Empty input yields
 //!   `Unsupported { kind: "empty" }`.
@@ -284,6 +287,18 @@ fn clean_label(s: &str) -> String {
     t.to_string()
 }
 
+/// Whether a `'` at this position opens a quoted span: only at a
+/// label-start position (previous significant character is one of
+/// `[({=` or there is none — start of statement/line, skipping
+/// spaces). An apostrophe inside a word (`don't`) must not enter
+/// quote state, or the label closer and everything after it is lost.
+fn single_quote_opens(prev_significant: Option<char>) -> bool {
+    match prev_significant {
+        None => true,
+        Some(c) => matches!(c, '[' | '(' | '{' | '='),
+    }
+}
+
 /// Strip `%%` comments per line, then split statements on newlines and
 /// `;`. Quote-aware: `;` inside single/double quotes does not split; a
 /// backslash escapes the next char only inside double quotes.
@@ -297,9 +312,14 @@ fn split_statements(src: &str) -> Vec<String> {
         let mut cur = String::new();
         let mut quote: Option<char> = None;
         let mut escaped = false;
+        // Last non-space character pushed into `cur` (reset at `;`).
+        let mut prev_significant: Option<char> = None;
         for c in line.chars() {
             if escaped {
                 cur.push(c);
+                if !c.is_whitespace() {
+                    prev_significant = Some(c);
+                }
                 escaped = false;
                 continue;
             }
@@ -311,22 +331,30 @@ fn split_statements(src: &str) -> Vec<String> {
             match quote {
                 Some(q) => {
                     cur.push(c);
+                    if !c.is_whitespace() {
+                        prev_significant = Some(c);
+                    }
                     if c == q {
                         quote = None;
                     }
                 }
                 None => {
-                    if c == '"' || c == '\'' {
+                    if c == '"' || (c == '\'' && single_quote_opens(prev_significant)) {
                         quote = Some(c);
                         cur.push(c);
+                        prev_significant = Some(c);
                     } else if c == ';' {
                         let part = cur.trim();
                         if !part.is_empty() {
                             out.push(part.to_string());
                         }
                         cur.clear();
+                        prev_significant = None;
                     } else {
                         cur.push(c);
+                        if !c.is_whitespace() {
+                            prev_significant = Some(c);
+                        }
                     }
                 }
             }
@@ -344,11 +372,17 @@ fn split_statements(src: &str) -> Vec<String> {
 fn find_unquoted(haystack: &str, needle: &str) -> Option<usize> {
     let mut quote: Option<char> = None;
     let mut escaped = false;
+    // Last non-space character seen; gates `'` entry exactly like
+    // `split_statements` (label-start positions only).
+    let mut prev_significant: Option<char> = None;
     let mut i = 0;
     while i < haystack.len() {
         let c = haystack[i..].chars().next()?;
         if escaped {
             escaped = false;
+            if !c.is_whitespace() {
+                prev_significant = Some(c);
+            }
             i += c.len_utf8();
             continue;
         }
@@ -364,12 +398,15 @@ fn find_unquoted(haystack: &str, needle: &str) -> Option<usize> {
                 }
             }
             None => {
-                if c == '"' || c == '\'' {
+                if c == '"' || (c == '\'' && single_quote_opens(prev_significant)) {
                     quote = Some(c);
                 } else if haystack[i..].starts_with(needle) {
                     return Some(i);
                 }
             }
+        }
+        if !c.is_whitespace() {
+            prev_significant = Some(c);
         }
         i += c.len_utf8();
     }
@@ -1534,6 +1571,37 @@ Note LEFT OF Alice: yo
             Diagram::Unsupported {
                 kind: "too-large".to_string()
             }
+        );
+    }
+
+    #[test]
+    fn flowchart_apostrophe_in_label_does_not_swallow_closer_or_edge() {
+        // `don't`: the `'` follows a word character, so it must not
+        // open a quoted span (previously `]` + `--> B` were lost).
+        let Diagram::Flowchart(g) = parse_mermaid("flowchart LR\nA[don't] --> B\n") else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(node(&g, "A").label, "don't");
+        assert!(g.nodes.iter().any(|n| n.id == "B"));
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(
+            (g.edges[0].from.as_str(), g.edges[0].to.as_str()),
+            ("A", "B")
+        );
+    }
+
+    #[test]
+    fn flowchart_single_quoted_semicolon_label_still_quoted() {
+        // `'` right after `[` still opens a span: the `;` inside is
+        // not a statement split and the label+edge survive.
+        let Diagram::Flowchart(g) = parse_mermaid("flowchart LR\nA['a;b'] --> B\n") else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(node(&g, "A").label, "a;b");
+        assert_eq!(g.edges.len(), 1);
+        assert_eq!(
+            (g.edges[0].from.as_str(), g.edges[0].to.as_str()),
+            ("A", "B")
         );
     }
 }
