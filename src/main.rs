@@ -6,6 +6,7 @@ mod csv_model;
 mod docx;
 mod fs_ops;
 mod reader;
+mod runner;
 mod search;
 mod ui;
 mod xlsx;
