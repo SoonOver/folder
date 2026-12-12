@@ -53,7 +53,43 @@ pub struct XlsxDocument {
 /// path; this never panics on bad input.
 pub fn load_xlsx(path: &Path) -> Result<XlsxDocument, String> {
     let book = load_workbook(path)?;
-    Ok(workbook_to_document(&book))
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| workbook_to_document(&book))) {
+        Ok(doc) => Ok(doc),
+        Err(_) => Err(format!(
+            "failed to read xlsx workbook {}: conversion panicked on corrupt input",
+            path.display()
+        )),
+    }
+}
+
+/// Validate one edited sheet name for saving (Excel rules): non-empty with
+/// no leading/trailing whitespace (conservative: `name` must equal its own
+/// trim and the trimmed form must be non-empty, so all-whitespace names are
+/// rejected too), at most 31 *characters*, and none of `[]:*?/\`.
+///
+/// Save-side only by design: loading deliberately does not reject existing
+/// files whose sheet names are odd but readable.
+fn validate_sheet_name(path: &Path, name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || name != trimmed {
+        return Err(format!(
+            "failed to save xlsx workbook {}: invalid sheet name {name:?}: must be non-empty and have no leading/trailing whitespace",
+            path.display()
+        ));
+    }
+    if name.chars().count() > 31 {
+        return Err(format!(
+            "failed to save xlsx workbook {}: invalid sheet name {name:?}: longer than 31 characters",
+            path.display()
+        ));
+    }
+    if name.contains(['[', ']', ':', '*', '?', '/', '\\']) {
+        return Err(format!(
+            "failed to save xlsx workbook {}: invalid sheet name {name:?}: contains one of []:*?/\\",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Save `doc` back to `path` *in place*.
@@ -76,13 +112,21 @@ pub fn load_xlsx(path: &Path) -> Result<XlsxDocument, String> {
 /// defaults); a sheet on disk missing from `doc` is removed. Consequently
 /// "renaming" a sheet in the model is expressed as remove + add: the new
 /// sheet carries the edited cell contents but not the old sheet's styles.
-/// Existing sheets are never reordered. An empty `doc`, duplicate sheet
-/// names, or a missing/corrupt `path` file is an `Err` before anything is
-/// written.
+/// Existing sheets are never reordered. An empty `doc`, an invalid or
+/// case-insensitively duplicate sheet name (see `validate_sheet_name`), or
+/// a missing/corrupt `path` file is an `Err` before anything is written —
+/// validation happens before any file access.
+///
+/// If nothing differs from the on-disk baseline (no sheets added/removed
+/// and no cell changed), the save is a no-op: it returns `Ok(())` without
+/// rewriting the file, so the original bytes are untouched.
 ///
 /// Output goes to a temp file in the same directory, renamed over the
 /// original; any failure deletes the temp file and leaves the original
-/// intact.
+/// intact. The load conversion and the whole mutation phase are wrapped
+/// in `catch_unwind`: a panic there becomes an `Err` and, because the
+/// rename only happens after successful serialization, the original file
+/// is still untouched.
 pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
     if doc.sheets.is_empty() {
         return Err(format!(
@@ -90,54 +134,88 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
             path.display()
         ));
     }
+    // Pre-validation, before any file access: Excel sheet-name rules plus
+    // case-insensitive uniqueness within the edited doc.
     let mut doc_names: HashSet<&str> = HashSet::new();
+    let mut doc_names_lower: HashSet<String> = HashSet::new();
     for sheet in &doc.sheets {
-        if !doc_names.insert(sheet.name.as_str()) {
+        validate_sheet_name(path, &sheet.name)?;
+        if !doc_names_lower.insert(sheet.name.to_lowercase()) {
             return Err(format!(
                 "failed to save xlsx workbook {}: duplicate sheet name {:?}",
                 path.display(),
                 sheet.name
             ));
         }
+        doc_names.insert(sheet.name.as_str());
     }
 
     let mut book = load_workbook(path)?;
-    let baseline = workbook_to_document(&book);
+    let baseline = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        workbook_to_document(&book)
+    })) {
+        Ok(doc_model) => doc_model,
+        Err(_) => {
+            return Err(format!(
+                "failed to save xlsx workbook {}: baseline conversion panicked on corrupt input",
+                path.display()
+            ));
+        }
+    };
 
-    // Remove sheets that are on disk but missing from the document.
+    // Sheets on disk but missing from the document are removed.
     let to_remove: Vec<String> = baseline
         .sheets
         .iter()
         .filter(|s| !doc_names.contains(s.name.as_str()))
         .map(|s| s.name.clone())
         .collect();
-    for name in &to_remove {
-        book.remove_sheet_by_name(name)
-            .map_err(|e| format!("failed to save xlsx workbook {}: {e}", path.display()))?;
-    }
 
-    // Apply cell diffs to common sheets; create sheets missing on disk.
-    for edited in &doc.sheets {
-        match baseline.sheets.iter().find(|s| s.name == edited.name) {
-            Some(base) => {
-                let worksheet = book
-                    .sheet_by_name_mut(&edited.name)
-                    .map_err(|e| format!("failed to save xlsx workbook {}: {e}", path.display()))?;
-                apply_sheet_diff(worksheet, edited, base);
-            }
-            None => {
-                let worksheet = book
-                    .new_sheet(edited.name.clone())
-                    .map_err(|e| format!("failed to save xlsx workbook {}: {e}", path.display()))?;
-                let empty = XlsxSheet {
-                    name: edited.name.clone(),
-                    rows: Vec::new(),
-                };
-                apply_sheet_diff(worksheet, edited, &empty);
+    // Mutation phase: removes, sheet creations and cell diffs. Wrapped so
+    // a library panic becomes a contextual Err; nothing has been written
+    // yet at this point, so the original file remains untouched.
+    let display = path.display().to_string();
+    let mutation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ctx =
+            |e: umya_spreadsheet::XlsxError| format!("failed to save xlsx workbook {display}: {e}");
+        let mut changed = !to_remove.is_empty();
+        for name in &to_remove {
+            book.remove_sheet_by_name(name).map_err(ctx)?;
+        }
+        // Apply cell diffs to common sheets; create sheets missing on disk.
+        for edited in &doc.sheets {
+            match baseline.sheets.iter().find(|s| s.name == edited.name) {
+                Some(base) => {
+                    let worksheet = book.sheet_by_name_mut(&edited.name).map_err(ctx)?;
+                    changed |= apply_sheet_diff(worksheet, edited, base);
+                }
+                None => {
+                    let worksheet = book.new_sheet(edited.name.clone()).map_err(ctx)?;
+                    changed = true;
+                    let empty = XlsxSheet {
+                        name: edited.name.clone(),
+                        rows: Vec::new(),
+                    };
+                    apply_sheet_diff(worksheet, edited, &empty);
+                }
             }
         }
-    }
+        Ok::<bool, String>(changed)
+    }));
+    let changed = match mutation {
+        Ok(Ok(changed)) => changed,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => {
+            return Err(format!(
+                "failed to save xlsx workbook {}: applying changes panicked; original file untouched",
+                path.display()
+            ));
+        }
+    };
 
+    if !changed {
+        return Ok(());
+    }
     write_via_temp(path, &book)
 }
 
@@ -198,7 +276,9 @@ fn workbook_to_document(book: &Workbook) -> XlsxDocument {
 }
 
 /// Write only the cells that differ between `edited` and `baseline`.
-fn apply_sheet_diff(worksheet: &mut Worksheet, edited: &XlsxSheet, baseline: &XlsxSheet) {
+/// Returns whether any cell was changed.
+fn apply_sheet_diff(worksheet: &mut Worksheet, edited: &XlsxSheet, baseline: &XlsxSheet) -> bool {
+    let mut changed = false;
     let cell_at = |sheet: &XlsxSheet, row: usize, col: usize| -> XlsxCell {
         sheet
             .rows
@@ -218,6 +298,7 @@ fn apply_sheet_diff(worksheet: &mut Worksheet, edited: &XlsxSheet, baseline: &Xl
             if edited_cell == baseline_cell {
                 continue;
             }
+            changed = true;
             let cell = worksheet.cell_mut((col as u32 + 1, row as u32 + 1));
             match &edited_cell.formula {
                 Some(formula) => {
@@ -233,6 +314,7 @@ fn apply_sheet_diff(worksheet: &mut Worksheet, edited: &XlsxSheet, baseline: &Xl
             }
         }
     }
+    changed
 }
 
 fn write_via_temp(path: &Path, book: &Workbook) -> Result<(), String> {
@@ -403,6 +485,83 @@ mod tests {
         assert_eq!(reloaded.sheets[1].rows[0][0].value, "new");
         // surviving sheet untouched
         assert_eq!(reloaded.sheets[0].rows[0][1].value, "hello");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_sheet_names_rejected_and_file_unchanged() {
+        let dir = temp_dir("badnames");
+        let path = dir.join("sample.xlsx");
+        build_sample(&path);
+        let original_bytes = fs::read(&path).expect("read sample bytes");
+
+        // Each case renames the second sheet to an invalid name; save must
+        // Err before touching disk and leave the file byte-identical.
+        let bad_names: Vec<String> = vec![
+            String::new(),            // empty
+            "   ".to_string(),        // all-whitespace
+            format!(" {}", "Second"), // leading space (name != trim)
+            "a".repeat(32),           // 32 chars > Excel's 31-char limit
+            "Bad/Name".to_string(),   // illegal '/'
+            "Bad:Name".to_string(),   // illegal ':'
+            "Bad[Name".to_string(),   // illegal '['
+        ];
+        for bad in &bad_names {
+            let mut doc = load_xlsx(&path).expect("load_xlsx");
+            doc.sheets[1].name.clone_from(bad);
+            assert!(
+                save_xlsx(&path, &doc).is_err(),
+                "sheet name {bad:?} must be rejected"
+            );
+            assert_eq!(
+                fs::read(&path).expect("re-read sample bytes"),
+                original_bytes,
+                "file must be unchanged after rejecting sheet name {bad:?}"
+            );
+        }
+
+        // Case-variant duplicate of an existing sheet name.
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        doc.sheets[1].name = doc.sheets[0].name.to_uppercase();
+        assert!(save_xlsx(&path, &doc).is_err());
+        assert_eq!(
+            fs::read(&path).expect("re-read sample bytes"),
+            original_bytes
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn noop_save_leaves_file_bytes_unchanged() {
+        let dir = temp_dir("noop");
+        let path = dir.join("sample.xlsx");
+        build_sample(&path);
+        let before = fs::read(&path).expect("read sample bytes");
+
+        let doc = load_xlsx(&path).expect("load_xlsx");
+        save_xlsx(&path, &doc).expect("save unchanged doc");
+
+        assert_eq!(fs::read(&path).expect("re-read sample bytes"), before);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_workbook_does_not_panic() {
+        let dir = temp_dir("truncated");
+        let path = dir.join("sample.xlsx");
+        build_sample(&path);
+        let bytes = fs::read(&path).expect("read sample bytes");
+        let truncated = dir.join("truncated.xlsx");
+        fs::write(&truncated, &bytes[..bytes.len() / 2]).expect("write truncated xlsx");
+
+        // Must return (Ok or Err), never panic. If it happened to load,
+        // a save attempt must likewise not panic.
+        if let Ok(doc) = load_xlsx(&truncated) {
+            let _ = save_xlsx(&truncated, &doc);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
