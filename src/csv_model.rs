@@ -24,10 +24,15 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Pick a delimiter by counting `,`, `;`, `\t`, `|` outside double quotes on
 /// the first non-empty line of `sample` (up to the first `\n`, trailing `\r`
-/// stripped). Highest count wins; ties resolve `,` > `;` > `\t` > `|`; no
-/// candidate at all (including empty input) falls back to `b','`.
+/// stripped; a leading UTF-8 BOM is stripped first). Highest count wins;
+/// ties resolve `,` > `;` > `\t` > `|`; no candidate at all (including empty
+/// input) falls back to `b','`.
+///
+/// A quote only opens a quoted field at field start (line start or right
+/// after a candidate delimiter); a mid-field quote is literal, matching the
+/// csv crate. Inside quotes, `""` is an escaped quote and a lone `"` closes.
 pub fn detect_delimiter(sample: &[u8]) -> u8 {
-    let mut line: &[u8] = sample;
+    let mut line: &[u8] = strip_bom(sample);
     loop {
         let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
         let candidate = strip_cr(&line[..end]);
@@ -43,16 +48,28 @@ pub fn detect_delimiter(sample: &[u8]) -> u8 {
 
     let mut counts = [0usize; CANDIDATES.len()];
     let mut in_quotes = false;
-    for &byte in line {
-        match byte {
-            b'"' => in_quotes = !in_quotes,
-            _ if !in_quotes => {
-                if let Some(pos) = CANDIDATES.iter().position(|&c| c == byte) {
-                    counts[pos] += 1;
+    let mut at_field_start = true;
+    let mut i = 0;
+    while i < line.len() {
+        let byte = line[i];
+        if in_quotes {
+            if byte == b'"' {
+                if line.get(i + 1) == Some(&b'"') {
+                    i += 1; // escaped quote: consume the pair, stay in quotes
+                } else {
+                    in_quotes = false;
                 }
             }
-            _ => {}
+        } else if at_field_start && byte == b'"' {
+            in_quotes = true;
+            at_field_start = false;
+        } else if let Some(pos) = CANDIDATES.iter().position(|&c| c == byte) {
+            counts[pos] += 1;
+            at_field_start = true;
+        } else {
+            at_field_start = false;
         }
+        i += 1;
     }
 
     // Strict `>` keeps the earliest (highest-priority) candidate on ties.
@@ -79,8 +96,8 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 /// yields `rows: vec![]` with delimiter `b','`. Shorter rows are padded
 /// with empty strings up to the widest row.
 pub fn load_csv(path: &Path) -> Result<CsvDocument, String> {
-    let bytes = std::fs::read(path)
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    let bytes =
+        std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     let bytes = strip_bom(&bytes);
     let text = std::str::from_utf8(bytes)
         .map_err(|err| format!("{}: file bukan teks UTF-8: {err}", path.display()))?;
@@ -94,8 +111,7 @@ pub fn load_csv(path: &Path) -> Result<CsvDocument, String> {
 
     let mut rows: Vec<Vec<String>> = Vec::new();
     for record in reader.records() {
-        let record = record
-            .map_err(|err| format!("{}: parse CSV gagal: {err}", path.display()))?;
+        let record = record.map_err(|err| format!("{}: parse CSV gagal: {err}", path.display()))?;
         rows.push(record.iter().map(str::to_string).collect());
     }
 
@@ -127,12 +143,48 @@ pub fn save_csv(path: &Path, doc: &CsvDocument) -> Result<(), String> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let temp_path = temp_path_in(parent, path);
-    let result = write_then_rename(&temp_path, path, doc);
+    // Only a temp this call created is ever removed (below); creation
+    // failures (incl. a missing target directory) create nothing.
+    let (temp_path, file) = create_temp_file(parent, path)?;
+    let result = write_to_file(file, path, doc).and_then(|()| {
+        std::fs::rename(&temp_path, path)
+            .map_err(|err| format!("cannot save {}: {err}", path.display()))
+    });
     if result.is_err() {
         let _ = std::fs::remove_file(&temp_path);
     }
     result
+}
+
+/// Create a fresh temp file next to the target, retrying with the next
+/// counter value if the name collides with a stale temp from another run.
+/// Errors name the TARGET path, not the temp path.
+fn create_temp_file(
+    parent: &Path,
+    target: &Path,
+) -> Result<(std::path::PathBuf, std::fs::File), String> {
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let temp_path = temp_path_in(parent, target);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => {
+                return Err(format!("cannot create {}: {err}", target.display()));
+            }
+        }
+    }
+    Err(format!(
+        "cannot create {}: {}",
+        target.display(),
+        last_err.expect("at least one attempt ran")
+    ))
 }
 
 fn validate_delimiter(path: &Path, delimiter: u8) -> Result<(), String> {
@@ -151,23 +203,10 @@ fn temp_path_in(parent: &Path, target: &Path) -> std::path::PathBuf {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "csv".to_string());
-    parent.join(format!(
-        ".{stem}.tmp-{}-{counter}",
-        std::process::id()
-    ))
+    parent.join(format!(".{stem}.tmp-{}-{counter}", std::process::id()))
 }
 
-fn write_then_rename(
-    temp_path: &Path,
-    path: &Path,
-    doc: &CsvDocument,
-) -> Result<(), String> {
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(temp_path)
-        .map_err(|err| format!("cannot create {}: {err}", temp_path.display()))?;
-
+fn write_to_file(file: std::fs::File, path: &Path, doc: &CsvDocument) -> Result<(), String> {
     let mut writer = csv::WriterBuilder::new()
         .delimiter(doc.delimiter)
         .quote_style(csv::QuoteStyle::Necessary)
@@ -185,11 +224,8 @@ fn write_then_rename(
         .into_inner()
         .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     drop(file);
-
-    std::fs::rename(temp_path, path)
-        .map_err(|err| format!("cannot save {}: {err}", path.display()))
+    Ok(())
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -203,8 +239,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("system time before epoch")
             .as_nanos();
-        let dir = std::env::temp_dir()
-            .join(format!("folder-csv-{tag}-{}-{unique}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("folder-csv-{tag}-{}-{unique}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp test dir");
         dir
     }
@@ -256,6 +292,42 @@ mod tests {
         assert_eq!(detect_delimiter(b"\r\na|b\r\n"), b'|');
         // Only the first non-empty line is examined.
         assert_eq!(detect_delimiter(b"a,b\nc;d;e"), b',');
+    }
+
+    #[test]
+    fn detect_delimiter_field_start_quotes_only() {
+        // A mid-field quote is literal (the csv crate parses this cleanly
+        // with ';'): counts are ';'=2 > ','=1.
+        assert_eq!(detect_delimiter(b"a\"b;c;d,e"), b';');
+        // Doubled quote inside a quoted field is an escaped quote and does
+        // not end the quoted field: the ';' after `""` is still in quotes,
+        // only the ';' after the closing quote counts.
+        assert_eq!(detect_delimiter(b"\"a\"\";b\";c"), b';');
+        // A quote right after a delimiter starts a quoted field.
+        assert_eq!(detect_delimiter(b"a;\"b,c\";d"), b';');
+        assert_eq!(detect_delimiter(b"a,\"b;c\",d"), b',');
+    }
+
+    #[test]
+    fn load_stray_midfield_quote_uses_detected_delimiter() {
+        let dir = temp_dir("strayquote");
+        let path = write_file(&dir, "in.csv", b"a\"b;c;d,e\n");
+        let loaded = load_csv(&path).expect("load stray-quote csv");
+        assert_eq!(loaded.delimiter, b';');
+        assert_eq!(
+            loaded.rows,
+            vec![vec!["a\"b".to_string(), "c".to_string(), "d,e".to_string()]]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_delimiter_strips_bom_itself() {
+        // BOM + blank first line: without stripping, the BOM bytes make the
+        // first line "non-empty" and detection falls back to ','.
+        assert_eq!(detect_delimiter(b"\xef\xbb\xbf\na;b\n"), b';');
+        assert_eq!(detect_delimiter(b"\xef\xbb\xbfa;b;c"), b';');
+        assert_eq!(detect_delimiter(b"\xef\xbb\xbf"), b',');
     }
 
     #[test]
@@ -423,10 +495,7 @@ mod tests {
         let dir = temp_dir("saveragged");
         let path = dir.join("out.csv");
         save_csv(&path, &doc(&[&["a", "b", "c"], &["x"]], b',')).expect("save ragged");
-        assert_eq!(
-            fs::read(&path).expect("read ragged save"),
-            b"a,b,c\nx\n"
-        );
+        assert_eq!(fs::read(&path).expect("read ragged save"), b"a,b,c\nx\n");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -452,9 +521,32 @@ mod tests {
         let missing_dir = dir.join("nope");
         let path = missing_dir.join("out.csv");
         let err = save_csv(&path, &doc(&[&["a"]], b',')).expect_err("missing dir must fail");
-        assert!(err.contains("out.csv"), "unexpected error: {err}");
+        // The error names the TARGET path, not the temp path.
+        assert!(
+            err.contains(&path.display().to_string()),
+            "unexpected error: {err}"
+        );
         assert!(!path.exists());
         assert!(!missing_dir.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_retries_past_stale_temp_and_preserves_it() {
+        let dir = temp_dir("stalecollision");
+        let path = dir.join("out.csv");
+        // Plant a stale temp at the next counter value this process will try.
+        let counter = 4_000_000_000u64;
+        TEMP_COUNTER.store(counter, Ordering::SeqCst);
+        let stale = dir.join(format!(".out.csv.tmp-{}-{counter}", std::process::id()));
+        fs::write(&stale, b"stale-sentinel").expect("plant stale temp");
+        save_csv(&path, &doc(&[&["a", "b"]], b',')).expect("save retries past collision");
+        assert_eq!(fs::read(&path).expect("read saved"), b"a,b\n");
+        // The stale file is not ours: it must survive untouched.
+        assert_eq!(
+            fs::read(&stale).expect("stale temp preserved"),
+            b"stale-sentinel"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -463,17 +555,23 @@ mod tests {
         let dir = temp_dir("baddelim");
         for bad in *b"\"\n\r" {
             let path = dir.join("out.csv");
-            let err = save_csv(&path, &doc(&[&["a"]], bad))
-                .expect_err("invalid delimiter must fail");
+            let err =
+                save_csv(&path, &doc(&[&["a"]], bad)).expect_err("invalid delimiter must fail");
             assert!(!err.is_empty());
-            assert!(!path.exists(), "no file may be created for delimiter {bad:?}");
+            assert!(
+                !path.exists(),
+                "no file may be created for delimiter {bad:?}"
+            );
         }
         // No temp files left behind either.
         let leftovers: Vec<_> = fs::read_dir(&dir)
             .expect("read dir")
             .filter_map(|e| e.ok())
             .collect();
-        assert!(leftovers.is_empty(), "temp files left behind: {leftovers:?}");
+        assert!(
+            leftovers.is_empty(),
+            "temp files left behind: {leftovers:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
