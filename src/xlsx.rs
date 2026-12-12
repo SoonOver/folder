@@ -14,9 +14,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use umya_spreadsheet::{Workbook, Worksheet};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct XlsxCell {
@@ -318,12 +321,25 @@ fn apply_sheet_diff(worksheet: &mut Worksheet, edited: &XlsxSheet, baseline: &Xl
 }
 
 fn write_via_temp(path: &Path, book: &Workbook) -> Result<(), String> {
-    let tmp = temp_path_for(path);
+    // create_new refuses to follow a pre-planted symlink/file at the temp
+    // path; if creation fails we created nothing, so nothing is removed.
+    // Only a temp this call created is ever removed (below).
+    let (tmp, mut file) = create_temp_file(path)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let file = std::fs::File::create(&tmp)
-            .map_err(|e| format!("failed to write xlsx workbook {}: {e}", tmp.display()))?;
-        umya_spreadsheet::writer::xlsx::write_writer(book, file)
+        umya_spreadsheet::writer::xlsx::write_writer(book, &mut file)
             .map_err(|e| format!("failed to write xlsx workbook {}: {e}", path.display()))?;
+        file.sync_all().map_err(|e| {
+            format!("failed to write xlsx workbook {}: {e}", tmp.display())
+        })?;
+        // Copy the original file's permissions onto the temp before rename
+        // (mirrors `save_docx`: unreadable metadata is an Err).
+        let permissions = std::fs::metadata(path)
+            .map(|m| m.permissions())
+            .map_err(|e| {
+                format!("failed to save xlsx workbook {}: {e}", path.display())
+            })?;
+        std::fs::set_permissions(&tmp, permissions)
+            .map_err(|e| format!("failed to save xlsx workbook {}: {e}", path.display()))?;
         std::fs::rename(&tmp, path)
             .map_err(|e| format!("failed to save xlsx workbook {}: {e}", path.display()))?;
         Ok::<(), String>(())
@@ -336,12 +352,45 @@ fn write_via_temp(path: &Path, book: &Workbook) -> Result<(), String> {
         )),
     };
     if result.is_err() {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
     }
     result
 }
 
+/// Create a fresh temp file next to the target, retrying with the next
+/// counter value if the name collides with a stale temp from another run
+/// (mirrors `csv_model::create_temp_file`).
+fn create_temp_file(path: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let tmp = temp_path_for(path);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "failed to write xlsx workbook {}: {err}",
+                    tmp.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "failed to write xlsx workbook {}: {}",
+        path.display(),
+        last_err.expect("at least one attempt ran")
+    ))
+}
+
 fn temp_path_for(path: &Path) -> PathBuf {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -354,7 +403,7 @@ fn temp_path_for(path: &Path) -> PathBuf {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     dir.join(format!(
-        ".{file_name}.folder-tmp-{}-{unique}",
+        ".{file_name}.folder-tmp-{}-{unique}-{counter}",
         std::process::id()
     ))
 }
@@ -545,6 +594,24 @@ mod tests {
 
         assert_eq!(fs::read(&path).expect("re-read sample bytes"), before);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_original_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let path = dir.join("sample.xlsx");
+        build_sample(&path);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).expect("chmod 640");
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        doc.sheets[0].rows[0][1].value = "changed".to_string();
+        save_xlsx(&path, &doc).expect("save_xlsx");
+        let reloaded = load_xlsx(&path).expect("reload");
+        assert_eq!(reloaded.sheets[0].rows[0][1].value, "changed");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
         let _ = fs::remove_dir_all(&dir);
     }
 
