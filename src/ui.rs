@@ -114,8 +114,8 @@ enum CreateKind {
 
 #[derive(Debug, Clone)]
 enum NamePromptMode {
-    NewFolder,
-    NewFile,
+    NewFolder { dest_dir: PathBuf },
+    NewFile { dest_dir: PathBuf },
     Rename { from: PathBuf },
 }
 
@@ -330,7 +330,11 @@ impl FileManagerApp {
             self.show_hidden = !self.show_hidden;
             self.refresh();
         }
-        if backspace && !self.path_has_focus && !self.search_has_focus {
+        if backspace
+            && !self.path_has_focus
+            && !self.search_has_focus
+            && !matches!(self.pending_op, Some(PendingOp::NamePrompt { .. }))
+        {
             if self.navigator.current.parent().is_some() {
                 if self.navigator.go_up() {
                     self.selected = None;
@@ -393,14 +397,18 @@ impl FileManagerApp {
             if ui.button("New Folder").clicked() {
                 self.name_prompt_error = None;
                 self.pending_op = Some(PendingOp::NamePrompt {
-                    mode: NamePromptMode::NewFolder,
+                    mode: NamePromptMode::NewFolder {
+                        dest_dir: self.navigator.current.clone(),
+                    },
                     text: String::new(),
                 });
             }
             if ui.button("New File").clicked() {
                 self.name_prompt_error = None;
                 self.pending_op = Some(PendingOp::NamePrompt {
-                    mode: NamePromptMode::NewFile,
+                    mode: NamePromptMode::NewFile {
+                        dest_dir: self.navigator.current.clone(),
+                    },
                     text: String::new(),
                 });
             }
@@ -691,6 +699,36 @@ impl FileManagerApp {
         }
     }
 
+    /// Right-click menu for empty central-panel area (works in an empty
+    /// folder too, where there is no entry to right-click). Paste reuses
+    /// the normal `paste`/`execute_paste` collision routing.
+    fn show_central_context_menu(&mut self, ui: &mut egui::Ui) {
+        if self.clipboard.is_some() && ui.button("Paste").clicked() {
+            ui.close();
+            self.paste();
+        }
+        if ui.button("New Folder").clicked() {
+            ui.close();
+            self.name_prompt_error = None;
+            self.pending_op = Some(PendingOp::NamePrompt {
+                mode: NamePromptMode::NewFolder {
+                    dest_dir: self.navigator.current.clone(),
+                },
+                text: String::new(),
+            });
+        }
+        if ui.button("New File").clicked() {
+            ui.close();
+            self.name_prompt_error = None;
+            self.pending_op = Some(PendingOp::NamePrompt {
+                mode: NamePromptMode::NewFile {
+                    dest_dir: self.navigator.current.clone(),
+                },
+                text: String::new(),
+            });
+        }
+    }
+
     fn trash_path(&mut self, path: &Path) {
         let result = trash_entry(path);
         self.refresh();
@@ -717,8 +755,11 @@ impl FileManagerApp {
         }
     }
 
-    /// Removes `collisions` first (overwrite), then copies/moves each
-    /// source into `dest_dir`. Stops at the first error.
+    /// Copies/moves each source into `dest_dir`, removing that item's
+    /// colliding destination immediately before replacing it (never all
+    /// destinations up front, so a later failure cannot leave the user
+    /// with neither old nor new for not-yet-reached items). Stops at the
+    /// first error.
     fn execute_paste(
         &mut self,
         sources: &[PathBuf],
@@ -727,30 +768,28 @@ impl FileManagerApp {
         collisions: &[PathBuf],
     ) {
         let mut result: Result<(), String> = Ok(());
-        for collision in collisions {
-            if let Err(err) = delete_permanent(collision) {
-                result = Err(err);
-                break;
+        for source in sources {
+            let Some(file_name) = source.file_name() else {
+                continue;
+            };
+            let dst = dest_dir.join(file_name);
+            if source == &dst {
+                continue;
             }
-        }
-        if result.is_ok() {
-            for source in sources {
-                let Some(file_name) = source.file_name() else {
-                    continue;
-                };
-                let dst = dest_dir.join(file_name);
-                if source == &dst {
-                    continue;
-                }
-                let op_result = if cut {
-                    move_entry(source, &dst)
-                } else {
-                    copy_entry(source, &dst)
-                };
-                if let Err(err) = op_result {
+            if collisions.contains(&dst) {
+                if let Err(err) = delete_permanent(&dst) {
                     result = Err(err);
                     break;
                 }
+            }
+            let op_result = if cut {
+                move_entry(source, &dst)
+            } else {
+                copy_entry(source, &dst)
+            };
+            if let Err(err) = op_result {
+                result = Err(err);
+                break;
             }
         }
         self.refresh();
@@ -777,15 +816,19 @@ impl FileManagerApp {
         }
         self.name_prompt_error = None;
         match mode {
-            NamePromptMode::NewFolder => self.create_named(CreateKind::Folder, name),
-            NamePromptMode::NewFile => self.create_named(CreateKind::File, name),
+            NamePromptMode::NewFolder { dest_dir } => {
+                self.create_named(CreateKind::Folder, dest_dir, name)
+            }
+            NamePromptMode::NewFile { dest_dir } => {
+                self.create_named(CreateKind::File, dest_dir, name)
+            }
             NamePromptMode::Rename { from } => self.rename_named(from, name),
         }
         true
     }
 
-    fn create_named(&mut self, kind: CreateKind, name: &str) {
-        let dest = self.navigator.current.join(name);
+    fn create_named(&mut self, kind: CreateKind, dest_dir: &Path, name: &str) {
+        let dest = dest_dir.join(name);
         if path_exists(&dest) {
             self.pending_op = Some(PendingOp::ConfirmOverwriteNamed {
                 from: None,
@@ -850,13 +893,21 @@ impl FileManagerApp {
             (None, Some(CreateKind::File)) => "gagal membuat file",
             (None, None) => "gagal menimpa",
         };
+        if matches!((&from, create_kind), (None, None)) {
+            // Unreachable today; refuse before touching `to` so a future
+            // construction cannot silently destroy the destination.
+            self.error = Some(
+                "gagal menimpa: tidak ada sumber untuk ditimpa, ya.".to_string(),
+            );
+            return;
+        }
         let mut result = delete_permanent(&to);
         if result.is_ok() {
             result = match (&from, create_kind) {
                 (Some(from), _) => rename_entry(from, &to),
                 (None, Some(CreateKind::Folder)) => create_dir(&to),
                 (None, Some(CreateKind::File)) => create_empty_file(&to),
-                (None, None) => Ok(()),
+                (None, None) => Err("tidak ada sumber untuk ditimpa, ya.".to_string()),
             };
         }
         if result.is_ok() {
@@ -899,23 +950,23 @@ impl FileManagerApp {
                 cut,
                 dest_dir,
                 collisions,
-            } => self.show_confirm_overwrite(ctx, &sources, cut, &dest_dir, &collisions),
+            } => self.show_confirm_overwrite(ctx, sources, cut, dest_dir, collisions),
             PendingOp::ConfirmOverwriteNamed {
                 from,
                 to,
                 create_kind,
             } => self.show_confirm_overwrite_named(ctx, from, to, create_kind),
             PendingOp::ConfirmPermanentDelete { targets } => {
-                self.show_confirm_permanent_delete(ctx, &targets)
+                self.show_confirm_permanent_delete(ctx, targets)
             }
-            PendingOp::Properties { entry } => self.show_properties(ctx, &entry),
+            PendingOp::Properties { entry } => self.show_properties(ctx, entry),
         }
     }
 
     fn show_name_prompt(&mut self, ctx: &egui::Context, mode: NamePromptMode, mut text: String) {
         let title = match &mode {
-            NamePromptMode::NewFolder => "New Folder",
-            NamePromptMode::NewFile => "New File",
+            NamePromptMode::NewFolder { .. } => "New Folder",
+            NamePromptMode::NewFile { .. } => "New File",
             NamePromptMode::Rename { .. } => "Rename",
         };
         let prompt_error = self.name_prompt_error.clone();
@@ -973,33 +1024,52 @@ impl FileManagerApp {
     fn show_confirm_overwrite(
         &mut self,
         ctx: &egui::Context,
-        sources: &[PathBuf],
+        sources: Vec<PathBuf>,
         cut: bool,
-        dest_dir: &Path,
-        collisions: &[PathBuf],
+        dest_dir: PathBuf,
+        collisions: Vec<PathBuf>,
     ) {
+        #[derive(PartialEq)]
+        enum Outcome {
+            Stay,
+            Confirm,
+            Cancel,
+        }
+        let mut outcome = Outcome::Stay;
         let mut open = true;
-        let mut confirmed = false;
         egui::Window::new("Timpa?")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label("Item berikut sudah ada di folder tujuan dan akan ditimpa:");
-                for collision in collisions {
+                for collision in &collisions {
                     ui.label(collision.display().to_string());
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Batal").clicked() {
-                        // Dismiss: `pending_op` was taken, so it is not shown again.
+                        outcome = Outcome::Cancel;
                     }
                     if ui.button("Timpa").clicked() {
-                        confirmed = true;
+                        outcome = Outcome::Confirm;
                     }
                 });
             });
-        if confirmed {
-            self.execute_paste(sources, cut, dest_dir, collisions);
+        match outcome {
+            Outcome::Confirm => {
+                self.execute_paste(&sources, cut, &dest_dir, &collisions);
+            }
+            Outcome::Cancel => {}
+            Outcome::Stay => {
+                if open {
+                    self.pending_op = Some(PendingOp::ConfirmOverwrite {
+                        sources,
+                        cut,
+                        dest_dir,
+                        collisions,
+                    });
+                }
+            }
         }
     }
 
@@ -1010,8 +1080,14 @@ impl FileManagerApp {
         to: PathBuf,
         create_kind: Option<CreateKind>,
     ) {
+        #[derive(PartialEq)]
+        enum Outcome {
+            Stay,
+            Confirm,
+            Cancel,
+        }
+        let mut outcome = Outcome::Stay;
         let mut open = true;
-        let mut confirmed = false;
         egui::Window::new("Timpa?")
             .collapsible(false)
             .resizable(false)
@@ -1021,49 +1097,76 @@ impl FileManagerApp {
                 ui.label(to.display().to_string());
                 ui.horizontal(|ui| {
                     if ui.button("Batal").clicked() {
-                        // Dismiss: `pending_op` was taken, so it is not shown again.
+                        outcome = Outcome::Cancel;
                     }
                     if ui.button("Timpa").clicked() {
-                        confirmed = true;
+                        outcome = Outcome::Confirm;
                     }
                 });
             });
-        if confirmed {
-            self.execute_overwrite_named(from, to, create_kind);
+        match outcome {
+            Outcome::Confirm => {
+                self.execute_overwrite_named(from, to, create_kind);
+            }
+            Outcome::Cancel => {}
+            Outcome::Stay => {
+                if open {
+                    self.pending_op = Some(PendingOp::ConfirmOverwriteNamed {
+                        from,
+                        to,
+                        create_kind,
+                    });
+                }
+            }
         }
     }
 
-    fn show_confirm_permanent_delete(&mut self, ctx: &egui::Context, targets: &[PathBuf]) {
+    fn show_confirm_permanent_delete(&mut self, ctx: &egui::Context, targets: Vec<PathBuf>) {
+        #[derive(PartialEq)]
+        enum Outcome {
+            Stay,
+            Confirm,
+            Cancel,
+        }
+        let mut outcome = Outcome::Stay;
         let mut open = true;
-        let mut confirmed = false;
         egui::Window::new("Hapus Permanen")
             .collapsible(false)
             .resizable(false)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label("Item berikut akan dihapus permanen dan tidak bisa dikembalikan:");
-                for target in targets {
+                for target in &targets {
                     ui.label(target.display().to_string());
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Batal").clicked() {
-                        // Dismiss: `pending_op` was taken, so it is not shown again.
+                        outcome = Outcome::Cancel;
                     }
                     if ui
                         .button(egui::RichText::new("Hapus Permanen").color(egui::Color32::RED))
                         .clicked()
                     {
-                        confirmed = true;
+                        outcome = Outcome::Confirm;
                     }
                 });
             });
-        if confirmed {
-            self.execute_permanent_delete(targets);
+        match outcome {
+            Outcome::Confirm => {
+                self.execute_permanent_delete(&targets);
+            }
+            Outcome::Cancel => {}
+            Outcome::Stay => {
+                if open {
+                    self.pending_op = Some(PendingOp::ConfirmPermanentDelete { targets });
+                }
+            }
         }
     }
 
-    fn show_properties(&mut self, ctx: &egui::Context, entry: &Entry) {
+    fn show_properties(&mut self, ctx: &egui::Context, entry: Entry) {
         let mut open = true;
+        let mut close_clicked = false;
         egui::Window::new("Properties")
             .collapsible(false)
             .resizable(false)
@@ -1074,7 +1177,7 @@ impl FileManagerApp {
                     ui.label(&entry.name);
                     ui.end_row();
                     ui.label("Type");
-                    ui.label(entry_type_label(entry));
+                    ui.label(entry_type_label(&entry));
                     ui.end_row();
                     ui.label(if entry.is_dir { "Contents" } else { "Size" });
                     if entry.is_dir {
@@ -1104,9 +1207,12 @@ impl FileManagerApp {
                     ui.end_row();
                 });
                 if ui.button("Close").clicked() {
-                    // Dismiss: `pending_op` was taken, so it is not shown again.
+                    close_clicked = true;
                 }
             });
+        if open && !close_clicked {
+            self.pending_op = Some(PendingOp::Properties { entry });
+        }
     }
 
     /// Opens the Reader for `path`: success sets `reader`, failure sets an
@@ -1366,6 +1472,16 @@ impl eframe::App for FileManagerApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // Registered before the content below, so entry widgets drawn
+            // afterwards stay on top for their own right-clicks, while
+            // right-clicks on empty panel area get this menu. The empty
+            // state's ASCII art is non-interactive and does not claim it.
+            let bg_rect = ui.available_rect_before_wrap();
+            let bg_response =
+                ui.interact(bg_rect, egui::Id::new("central-context"), egui::Sense::click());
+            bg_response.context_menu(|ui| {
+                self.show_central_context_menu(ui);
+            });
             if self.entries.is_empty() && self.error.is_none() {
                 self.show_empty_state_art(ui);
             } else {
