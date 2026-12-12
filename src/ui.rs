@@ -3,7 +3,10 @@ use crate::fs_ops::{
     copy_entry, create_dir, create_empty_file, delete_permanent, filter_entries, find_collisions,
     format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
 };
-use crate::reader::{classify, ReaderKind};
+use crate::reader::{
+    classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
+    TextPreview,
+};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -145,6 +148,33 @@ enum PendingOp {
     },
 }
 
+/// State of the built-in Reader window. `Error` carries the display-time
+/// (relaxed Indonesian) message for a file that could not be opened, so
+/// binary-text / corrupt-PDF / missing-poppler failures are shown inside
+/// the Reader window instead of closing it.
+pub enum ReaderState {
+    Text {
+        path: PathBuf,
+        preview: TextPreview,
+    },
+    Image {
+        path: PathBuf,
+        texture: egui::TextureHandle,
+        size: egui::Vec2,
+        zoom: f32,
+    },
+    Pdf {
+        path: PathBuf,
+        page: u32,
+        pages: u32,
+        texture: Option<egui::TextureHandle>,
+    },
+    Error {
+        path: PathBuf,
+        message: String,
+    },
+}
+
 pub struct FileManagerApp {
     navigator: Navigator,
     entries: Vec<Entry>,
@@ -173,6 +203,11 @@ pub struct FileManagerApp {
     name_prompt_error: Option<String>,
     /// Task 7: consumed by opening the Reader window for this path.
     reader_request: Option<PathBuf>,
+    /// Open Reader content, if any.
+    reader: Option<ReaderState>,
+    /// Last PDF page-change render failure, shown as a banner inside the
+    /// Reader window (the previous page stays visible).
+    reader_page_error: Option<String>,
 }
 
 impl Default for FileManagerApp {
@@ -198,6 +233,8 @@ impl Default for FileManagerApp {
             pending_op: None,
             name_prompt_error: None,
             reader_request: None,
+            reader: None,
+            reader_page_error: None,
         };
         app.refresh();
         app
@@ -593,7 +630,6 @@ impl FileManagerApp {
         });
     }
 
-    // Task 7 owns the Reader window behind `reader_request`.
     fn show_context_menu(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         if ui.button("Open").clicked() {
             ui.close();
@@ -1073,6 +1109,217 @@ impl FileManagerApp {
             });
     }
 
+    /// Opens the Reader for `path`: success sets `reader`, failure sets an
+    /// `Error` state shown inside the Reader window (message already in
+    /// relaxed Indonesian via [`wrap_reader_error`]).
+    fn open_reader(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.reader_page_error = None;
+        self.reader = Some(match classify(&path) {
+            ReaderKind::Text => match load_text(&path) {
+                Ok(preview) => ReaderState::Text { path, preview },
+                Err(err) => ReaderState::Error {
+                    message: wrap_reader_error(ReaderKind::Text, &err),
+                    path,
+                },
+            },
+            ReaderKind::Image => match load_image_rgba(&path) {
+                Ok((rgba, width, height)) if width > 0 && height > 0 => {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    );
+                    let texture = ctx.load_texture(
+                        format!("reader-image-{}", path.display()),
+                        image,
+                        egui::TextureOptions::default(),
+                    );
+                    ReaderState::Image {
+                        path,
+                        texture,
+                        size: egui::vec2(width as f32, height as f32),
+                        zoom: 1.0,
+                    }
+                }
+                Ok(_) => ReaderState::Error {
+                    message:
+                        "Gambarnya kosong atau rusak, jadi nggak bisa ditampilkan, ya."
+                            .to_string(),
+                    path,
+                },
+                Err(err) => ReaderState::Error {
+                    message: wrap_reader_error(ReaderKind::Image, &err),
+                    path,
+                },
+            },
+            ReaderKind::Pdf => match pdf_page_count(&path) {
+                Ok(0) => ReaderState::Error {
+                    message: "PDF-nya nggak punya halaman, ya.".to_string(),
+                    path,
+                },
+                Ok(pages) => match render_pdf_texture(ctx, &path, 1) {
+                    Ok(texture) => ReaderState::Pdf {
+                        path,
+                        page: 1,
+                        pages,
+                        texture: Some(texture),
+                    },
+                    Err(err) => ReaderState::Error {
+                        message: wrap_reader_error(ReaderKind::Pdf, &err),
+                        path,
+                    },
+                },
+                Err(err) => ReaderState::Error {
+                    message: wrap_reader_error(ReaderKind::Pdf, &err),
+                    path,
+                },
+            },
+            ReaderKind::Unsupported => ReaderState::Error {
+                message: wrap_reader_error(ReaderKind::Unsupported, ""),
+                path,
+            },
+        });
+    }
+
+    fn show_reader(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.reader_request.take() {
+            self.open_reader(ctx, path);
+        }
+        let Some(mut state) = self.reader.take() else {
+            return;
+        };
+        let state_path = match &state {
+            ReaderState::Text { path, .. }
+            | ReaderState::Image { path, .. }
+            | ReaderState::Pdf { path, .. }
+            | ReaderState::Error { path, .. } => path.clone(),
+        };
+        let title = format!(
+            "Reader — {}",
+            state_path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| state_path.display().to_string())
+        );
+        let page_error = self.reader_page_error.clone();
+        let mut open = true;
+        let mut close_clicked = false;
+        let mut pending_page: Option<u32> = None;
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_size([760.0, 560.0])
+            .show(ctx, |ui| match &mut state {
+                ReaderState::Text { preview, .. } => {
+                    if preview.truncated {
+                        ui.label(
+                            "File-nya kepanjangan, jadi yang ditampilkan baru 2 MB pertama, ya.",
+                        );
+                        ui.separator();
+                    }
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        if preview.text.is_empty() {
+                            ui.label("(file kosong)");
+                        } else {
+                            ui.label(egui::RichText::new(&preview.text).monospace());
+                        }
+                    });
+                }
+                ReaderState::Image { texture, size, zoom, .. } => {
+                    ui.horizontal(|ui| {
+                        if ui.button("Zoom -").clicked() {
+                            *zoom = (*zoom / 1.25).clamp(0.1, 8.0);
+                        }
+                        ui.label(format!("{}%", (*zoom * 100.0).round() as i32));
+                        if ui.button("Zoom +").clicked() {
+                            *zoom = (*zoom * 1.25).clamp(0.1, 8.0);
+                        }
+                        if ui.button("Fit").clicked() {
+                            *zoom = 1.0;
+                        }
+                    });
+                    egui::ScrollArea::both().show(ui, |ui| {
+                        let fitted = fit_size(*size, ui.available_size());
+                        ui.image((texture.id(), fitted * *zoom));
+                    });
+                }
+                ReaderState::Pdf {
+                    page,
+                    pages,
+                    texture,
+                    ..
+                } => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(*page > 1, egui::Button::new("Prev"))
+                            .clicked()
+                        {
+                            pending_page = Some(*page - 1);
+                        }
+                        ui.label(format!("Page {} of {}", page, pages));
+                        if ui
+                            .add_enabled(*page < *pages, egui::Button::new("Next"))
+                            .clicked()
+                        {
+                            pending_page = Some(*page + 1);
+                        }
+                    });
+                    if let Some(err) = &page_error {
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
+                    match texture {
+                        Some(texture) => {
+                            let fitted =
+                                fit_size(texture.size_vec2(), ui.available_size());
+                            ui.image((texture.id(), fitted));
+                        }
+                        None => {
+                            ui.label("Halaman PDF-nya belum bisa ditampilkan, ya.");
+                        }
+                    }
+                }
+                ReaderState::Error { message, .. } => {
+                    ui.label(egui::RichText::new(message.as_str()).color(egui::Color32::RED));
+                    if ui.button("Close").clicked() {
+                        close_clicked = true;
+                    }
+                }
+            });
+        if !open || close_clicked {
+            self.reader_page_error = None;
+            return;
+        }
+        if let Some(target) = pending_page {
+            let request = match &state {
+                ReaderState::Pdf { path, page, pages, .. }
+                    if target >= 1 && target <= *pages =>
+                {
+                    Some((path.clone(), *page))
+                }
+                _ => None,
+            };
+            if let Some((path, _current)) = request {
+                match render_pdf_texture(ctx, &path, target) {
+                    Ok(texture) => {
+                        if let ReaderState::Pdf {
+                            page, texture: slot, ..
+                        } = &mut state
+                        {
+                            *page = target;
+                            *slot = Some(texture);
+                        }
+                        self.reader_page_error = None;
+                    }
+                    Err(err) => {
+                        // Keep the previous page/texture; show the failure
+                        // inside the window instead of closing it.
+                        self.reader_page_error =
+                            Some(wrap_reader_error(ReaderKind::Pdf, &err));
+                    }
+                }
+            }
+        }
+        self.reader = Some(state);
+    }
+
     fn show_error_window(&mut self, ctx: &egui::Context) {
         let Some(error) = self.error.clone() else {
             return;
@@ -1131,9 +1378,68 @@ impl eframe::App for FileManagerApp {
 
         self.show_error_window(ctx);
         self.show_pending_op(ctx);
-
-        // Task 7: when `reader_request` is Some(path), open the Reader window.
+        self.show_reader(ctx);
     }
+}
+
+/// Presents a `reader::*` error in relaxed Indonesian at display time.
+/// The raw error stays in `reader.rs` (test-pinned); it is only echoed
+/// after `Detail:` so nothing diagnostic is lost.
+fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
+    match kind {
+        ReaderKind::Text if err.contains("UTF-8") => {
+            "File ini bukan teks UTF-8 (binary), jadi nggak bisa ditampilkan sebagai teks, ya."
+                .to_string()
+        }
+        ReaderKind::Pdf if err.contains("poppler") => format!(
+            "PDF-nya nggak bisa dibuka karena poppler-utils belum terpasang. Pasang dulu paket poppler-utils, ya.\nDetail: {err}"
+        ),
+        ReaderKind::Pdf => format!(
+            "PDF-nya nggak bisa dibaca, mungkin file-nya rusak atau bukan PDF yang valid.\nDetail: {err}"
+        ),
+        ReaderKind::Image => format!(
+            "Gambarnya nggak bisa dibaca, mungkin file-nya rusak atau formatnya nggak didukung.\nDetail: {err}"
+        ),
+        ReaderKind::Text => format!("Teksnya nggak bisa dibuka.\nDetail: {err}"),
+        ReaderKind::Unsupported => {
+            "Jenis file ini belum didukung Reader, ya.".to_string()
+        }
+    }
+}
+
+/// Renders one PDF page at 150 DPI (via `render_pdf_page_png`) and loads
+/// it as a texture. Only the current page is kept by the caller.
+fn render_pdf_texture(
+    ctx: &egui::Context,
+    path: &Path,
+    page: u32,
+) -> Result<egui::TextureHandle, String> {
+    let png = render_pdf_page_png(path, page, 150)?;
+    let decoded = image::load_from_memory(&png).map_err(|err| err.to_string())?;
+    let (width, height) = (decoded.width(), decoded.height());
+    if width == 0 || height == 0 {
+        return Err("halaman PDF kosong".to_string());
+    }
+    let rgba = decoded.to_rgba8().into_raw();
+    let color = egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        &rgba,
+    );
+    Ok(ctx.load_texture(
+        format!("reader-pdf-{}-p{}", path.display(), page),
+        color,
+        egui::TextureOptions::default(),
+    ))
+}
+
+/// `original` scaled to fit inside `available`, preserving aspect ratio.
+fn fit_size(original: egui::Vec2, available: egui::Vec2) -> egui::Vec2 {
+    if original.x <= 0.0 || original.y <= 0.0 {
+        return egui::Vec2::ZERO;
+    }
+    let available = egui::vec2(available.x.max(1.0), available.y.max(1.0));
+    let scale = (available.x / original.x).min(available.y / original.y);
+    original * scale
 }
 
 fn path_exists(path: &Path) -> bool {
@@ -1260,5 +1566,38 @@ mod tests {
         assert_eq!(count_dir_entries(&dir.join("missing")), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_errors_are_displayed_in_relaxed_indonesian() {
+        let binary = wrap_reader_error(ReaderKind::Text, "file bukan teks UTF-8 (binary)");
+        assert!(binary.contains("bukan teks UTF-8"), "unexpected: {binary}");
+        assert!(binary.contains("binary"), "unexpected: {binary}");
+
+        let poppler = wrap_reader_error(
+            ReaderKind::Pdf,
+            "gagal menjalankan pdftoppm (poppler-utils): No such file or directory",
+        );
+        assert!(poppler.contains("poppler-utils"), "unexpected: {poppler}");
+        assert!(poppler.contains("belum terpasang"), "unexpected: {poppler}");
+
+        let corrupt = wrap_reader_error(ReaderKind::Pdf, "Syntax Error: Invalid PDF");
+        assert!(corrupt.contains("rusak"), "unexpected: {corrupt}");
+        assert!(corrupt.contains("Syntax Error"), "detail kept: {corrupt}");
+
+        let image = wrap_reader_error(ReaderKind::Image, "The image format could not be determined");
+        assert!(image.contains("Gambarnya"), "unexpected: {image}");
+    }
+
+    #[test]
+    fn fit_size_preserves_aspect_and_fits() {
+        let fitted = fit_size(egui::vec2(200.0, 100.0), egui::vec2(100.0, 100.0));
+        assert_eq!(fitted, egui::vec2(100.0, 50.0));
+        let fitted = fit_size(egui::vec2(100.0, 200.0), egui::vec2(100.0, 100.0));
+        assert_eq!(fitted, egui::vec2(50.0, 100.0));
+        assert_eq!(
+            fit_size(egui::Vec2::ZERO, egui::vec2(100.0, 100.0)),
+            egui::Vec2::ZERO
+        );
     }
 }
