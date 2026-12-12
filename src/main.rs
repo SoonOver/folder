@@ -5,6 +5,7 @@ mod app;
 mod csv_model;
 mod docx;
 mod fs_ops;
+mod mermaid;
 mod reader;
 mod runner;
 mod search;
