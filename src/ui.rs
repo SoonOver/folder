@@ -63,6 +63,10 @@ const IMAGE_MAX_DIMENSION: u32 = 2048;
 /// Cap on stored run-output lines in the Reader's output panel; past
 /// the cap the oldest lines are dropped (see `push_output_line`).
 const RUN_OUTPUT_MAX_LINES: usize = 5_000;
+/// Trailing lines actually rendered per frame in the output panel
+/// (storage cap above unchanged); a chatty program must not make
+/// the panel lay out thousands of labels every frame.
+const RUN_OUTPUT_DISPLAY_MAX_LINES: usize = 300;
 /// Height (px) reserved below the editor for the run output panel
 /// (header + note + the scrolling line area itself).
 const RUN_OUTPUT_PANEL_HEIGHT: f32 = 200.0;
@@ -1450,8 +1454,20 @@ impl FileManagerApp {
             return;
         }
         let result = rename_entry(from, &to);
-        if result.is_ok() && self.selected.as_deref() == Some(from) {
-            self.selected = Some(to.clone());
+        if result.is_ok() {
+            if self.selected.as_deref() == Some(from) {
+                self.selected = Some(to.clone());
+            }
+            // Retarget an open reader of the renamed file (and a held
+            // open request for it), or a later save would recreate
+            // the old path. Cached RunPlan: same-dir rename keeps
+            // extension/cwd, so no recompute (see helper).
+            if let Some(reader) = self.reader.as_mut() {
+                retarget_reader_path(reader, from, &to);
+            }
+            if self.pending_reader_request.as_deref() == Some(from) {
+                self.pending_reader_request = Some(to.clone());
+            }
         }
         self.refresh();
         if let Err(err) = result {
@@ -1490,6 +1506,14 @@ impl FileManagerApp {
             if let Some(from) = &from {
                 if self.selected.as_deref() == Some(from.as_path()) {
                     self.selected = Some(to.clone());
+                }
+                // Same rename retarget as `rename_named` (overwrite-
+                // confirmed rename of the open file).
+                if let Some(reader) = self.reader.as_mut() {
+                    retarget_reader_path(reader, from, &to);
+                }
+                if self.pending_reader_request.as_deref() == Some(from.as_path()) {
+                    self.pending_reader_request = Some(to.clone());
                 }
             } else {
                 self.selected = Some(to.clone());
@@ -2047,21 +2071,16 @@ impl FileManagerApp {
                 rx,
             } => {
                 let mut results: Vec<PdfResult> = Vec::new();
-                let mut disconnected = false;
                 if let Some(receiver) = rx.as_ref() {
-                    loop {
-                        match receiver.try_recv() {
-                            Ok(result) => results.push(result),
-                            Err(mpsc::TryRecvError::Empty) => break,
-                            Err(mpsc::TryRecvError::Disconnected) => {
-                                disconnected = true;
-                                break;
-                            }
-                        }
+                    // Disconnected is unreachable while this state is
+                    // alive: it retains a `tx` clone (set at
+                    // construction; spawns only happen through it),
+                    // and workers now send an Err result on panic
+                    // instead of dying. `while let` ends identically
+                    // on Empty/Disconnected.
+                    while let Ok(result) = receiver.try_recv() {
+                        results.push(result);
                     }
-                }
-                if disconnected {
-                    *rx = None;
                 }
                 for result in results {
                     pending.remove(&result.page);
@@ -2111,9 +2130,6 @@ impl FileManagerApp {
                             }
                         }
                     }
-                }
-                if disconnected {
-                    pending.clear();
                 }
                 if !pending.is_empty() {
                     ctx.request_repaint_after(Duration::from_millis(50));
@@ -2420,7 +2436,20 @@ impl FileManagerApp {
                         .show(ui, |ui| {
                             let mut last_response = None;
                             if let Some(run) = run_ui.as_ref() {
-                                for (stream, text) in &run.lines {
+                                // Display window only: render the
+                                // trailing lines, note the hidden rest.
+                                let hidden =
+                                    run.lines.len().saturating_sub(RUN_OUTPUT_DISPLAY_MAX_LINES);
+                                if hidden > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "… {hidden} earlier lines hidden"
+                                        ))
+                                        .small()
+                                        .color(egui::Color32::GRAY),
+                                    );
+                                }
+                                for (stream, text) in &run.lines[hidden..] {
                                     let color = match stream {
                                         None => egui::Color32::GRAY,
                                         Some(OutStream::Stdout) => egui::Color32::LIGHT_GRAY,
@@ -3037,6 +3066,7 @@ impl FileManagerApp {
                         );
                         *active_sheet = idx;
                         reset_grid_editing(grid);
+                        clear_selection_on_sheet_change(grid);
                         *formula_bar_for = None;
                     }
                 }
@@ -3064,6 +3094,7 @@ impl FileManagerApp {
                     *dirty = true;
                     *active_sheet = doc.sheets.len() - 1;
                     reset_grid_editing(grid);
+                    clear_selection_on_sheet_change(grid);
                     *formula_bar_for = None;
                 }
                 if delete_sheet_clicked && doc.sheets.len() > 1 {
@@ -3093,6 +3124,7 @@ impl FileManagerApp {
                         *active_sheet = doc.sheets.len() - 1;
                     }
                     reset_grid_editing(grid);
+                    clear_selection_on_sheet_change(grid);
                     *formula_bar_for = None;
                 }
                 if let Some(op) = render_grid_ops(ui, grid) {
@@ -3262,7 +3294,12 @@ impl FileManagerApp {
                             .cloned()
                     });
                     ui.horizontal_wrapped(|ui| {
-                        let has_sel = rect.is_some();
+                        // Defensive: a rect outside the sheet bounds
+                        // (stale selection after a shrink that bypassed
+                        // `apply_grid_op`'s clamp) must not enable the
+                        // toolbar and pad the model.
+                        let has_sel =
+                            rect.is_some_and(|(_, _, r2, c2)| r2 < row_count && c2 < col_count);
                         let (bold, italic, underline, wrap) = seed
                             .as_ref()
                             .map(|c| (c.bold, c.italic, c.underline, c.wrap_text))
@@ -3651,59 +3688,71 @@ impl FileManagerApp {
                 _ => None,
             };
             if let Some((path, truncated, dirty, plan)) = target {
-                // Dirty non-truncated buffer: save first via the same
-                // write + snapshot refresh as the Save button; on
-                // failure show the save error and do not run.
-                // Truncated previews run the on-disk file as-is.
-                let mut may_run = true;
-                if !truncated && dirty {
-                    may_run = match &mut state {
-                        ReaderState::Text {
-                            path: save_path,
-                            buffer,
-                            original,
-                            save_error,
-                            ..
-                        } => match save_text_file(save_path, buffer) {
-                            Ok(()) => {
-                                *original = buffer.clone();
-                                *save_error = None;
-                                true
-                            }
-                            Err(err) => {
-                                *save_error =
-                                    Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                                false
-                            }
-                        },
-                        _ => false,
-                    };
-                }
-                if may_run {
-                    match plan {
-                        None => {}
-                        Some(plan) if !plan.missing.is_empty() => {
-                            self.show_missing_tools = true;
-                        }
-                        Some(plan) => {
-                            match crate::runner::start(&plan, &absolutize(&path)) {
-                                Ok(handle) => {
-                                    stop_run_ui(&mut run_ui);
-                                    run_ui = Some(RunUiState {
-                                        handle: Some(handle),
-                                        lines: Vec::new(),
-                                        running: true,
-                                        status: None,
-                                        failed: false,
-                                        output_changed: false,
-                                    });
+                // Missing-toolchain check FIRST (the plan is cached at
+                // open, so this is free): saving before it would write
+                // the dirty buffer to disk and then run nothing, after
+                // which Discard could no longer protect the on-disk
+                // file. Missing tools => dialog only, no save, no run.
+                if matches!(&plan, Some(plan) if !plan.missing.is_empty()) {
+                    self.show_missing_tools = true;
+                } else if plan.is_some() {
+                    // Dirty non-truncated buffer: save first via the same
+                    // write + snapshot refresh as the Save button; on
+                    // failure show the save error and do not run.
+                    // Truncated previews run the on-disk file as-is.
+                    let mut may_run = true;
+                    if !truncated && dirty {
+                        may_run = match &mut state {
+                            ReaderState::Text {
+                                path: save_path,
+                                buffer,
+                                original,
+                                save_error,
+                                ..
+                            } => match save_text_file(save_path, buffer) {
+                                Ok(()) => {
+                                    *original = buffer.clone();
+                                    *save_error = None;
+                                    true
                                 }
                                 Err(err) => {
-                                    stop_run_ui(&mut run_ui);
-                                    run_ui = Some(failed_run_ui(&format_run_start_error(&err)));
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                    false
                                 }
+                            },
+                            _ => false,
+                        };
+                    }
+                    if may_run {
+                        match plan {
+                            None => {}
+                            // Unreachable (missing handled above, before
+                            // any save); kept as a defensive arm.
+                            Some(plan) if !plan.missing.is_empty() => {
+                                self.show_missing_tools = true;
                             }
-                            ctx.request_repaint();
+                            Some(plan) => {
+                                match crate::runner::start(&plan, &absolutize(&path)) {
+                                    Ok(handle) => {
+                                        stop_run_ui(&mut run_ui);
+                                        run_ui = Some(RunUiState {
+                                            handle: Some(handle),
+                                            lines: Vec::new(),
+                                            running: true,
+                                            status: None,
+                                            failed: false,
+                                            output_changed: false,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        stop_run_ui(&mut run_ui);
+                                        run_ui = Some(failed_run_ui(&format_run_start_error(&err)));
+                                    }
+                                }
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 }
@@ -4372,6 +4421,19 @@ fn reset_grid_editing(grid: &mut GridState) {
     grid.draft.clear();
     grid.edit_focus_requested = false;
     grid.scroll_to_cell = None;
+}
+
+/// Clear the selection itself (unlike `reset_grid_editing`, which
+/// only clears the in-progress edit). Called on XLSX sheet switch/
+///add/delete alongside `reset_grid_editing`: a selection made on
+/// another sheet may fall outside this sheet's bounds, and a stale
+/// invisible rect would otherwise enable the style toolbar, whose
+/// `apply_xlsx_style` pads the model and marks dirty for a cell
+/// that does not exist on screen.
+fn clear_selection_on_sheet_change(grid: &mut GridState) {
+    grid.selected = None;
+    grid.anchor = None;
+    grid.range_active = false;
 }
 
 fn start_grid_edit(grid: &mut GridState, row: usize, col: usize, display: String) {
@@ -5212,7 +5274,48 @@ fn poll_run_ui(state: &mut RunUiState, ctx: &egui::Context) {
         state.status = Some(finished_status_text(None));
     }
     if state.running {
-        ctx.request_repaint();
+        // Throttled like the search/PDF pollers: a chatty program
+        // must not peg a core repainting every frame. Terminal
+        // events repaint immediately via the normal frame flow.
+        ctx.request_repaint_after(SEARCH_REPAINT_INTERVAL);
+    }
+}
+
+/// The path an open Reader state refers to (every variant carries
+/// one, including `Error`).
+fn reader_path(state: &ReaderState) -> &Path {
+    match state {
+        ReaderState::Text { path, .. }
+        | ReaderState::Image { path, .. }
+        | ReaderState::Pdf { path, .. }
+        | ReaderState::Docx { path, .. }
+        | ReaderState::Csv { path, .. }
+        | ReaderState::Xlsx { path, .. }
+        | ReaderState::Error { path, .. } => path,
+    }
+}
+
+/// Retarget an open Reader state from `old` to `new` after a
+/// successful main-window rename, returning whether it matched.
+/// Without this, saving the open (edited) reader would recreate
+/// the OLD path while the renamed file keeps pre-edit content.
+/// The cached `RunPlan` needs no recompute: a same-directory
+/// rename changes neither extension nor cwd.
+fn retarget_reader_path(state: &mut ReaderState, old: &Path, new: &Path) -> bool {
+    let path = match state {
+        ReaderState::Text { path, .. }
+        | ReaderState::Image { path, .. }
+        | ReaderState::Pdf { path, .. }
+        | ReaderState::Docx { path, .. }
+        | ReaderState::Csv { path, .. }
+        | ReaderState::Xlsx { path, .. }
+        | ReaderState::Error { path, .. } => path,
+    };
+    if path == old {
+        *path = new.to_path_buf();
+        true
+    } else {
+        false
     }
 }
 
@@ -5483,8 +5586,16 @@ fn downscale_image_rgba(
 fn spawn_pdf_render(path: &Path, page: u32, tx: mpsc::Sender<PdfResult>) {
     let path = path.to_path_buf();
     std::thread::spawn(move || {
-        let result =
-            render_pdf_page_png(&path, page, 150).and_then(|png| decode_pdf_page_rgba(&png));
+        // catch_unwind: the Reader state retains a `tx` clone, so a
+        // panicking worker would never disconnect the channel and
+        // `pending` would never clear ("Rendering…" forever). On
+        // panic, report through the normal Err result instead.
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            render_pdf_page_png(&path, page, 150).and_then(|png| decode_pdf_page_rgba(&png))
+        })) {
+            Ok(result) => result,
+            Err(_) => Err("halamannya gagal ditampilkan (render error)".to_string()),
+        };
         let _ = tx.send(PdfResult { page, result });
     });
 }
@@ -5493,8 +5604,12 @@ fn spawn_pdf_render(path: &Path, page: u32, tx: mpsc::Sender<PdfResult>) {
 fn spawn_image_load(path: &Path, tx: mpsc::Sender<ImageResult>) {
     let path = path.to_path_buf();
     std::thread::spawn(move || {
-        let result =
-            load_image_rgba(&path).and_then(|(rgba, w, h)| downscale_image_rgba(rgba, w, h));
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load_image_rgba(&path).and_then(|(rgba, w, h)| downscale_image_rgba(rgba, w, h))
+        })) {
+            Ok(result) => result,
+            Err(_) => Err("gambarnya gagal dimuat (decode error)".to_string()),
+        };
         let _ = tx.send(result);
     });
 }
@@ -5527,6 +5642,9 @@ fn pdf_cache_insert(
 
 /// Prefetch the pages neighbouring `center` (next first, then
 /// previous) when in range and neither cached nor already pending.
+/// Bounded: at most 3 renders in flight (this is opportunistic
+/// prefetch only; a skipped neighbour becomes the target itself
+/// when the user turns to it).
 fn pdf_prefetch_neighbors(
     path: &Path,
     pages: u32,
@@ -5535,7 +5653,13 @@ fn pdf_prefetch_neighbors(
     cache: &HashMap<u32, egui::TextureHandle>,
     pending: &mut HashSet<u32>,
 ) {
+    if pending.len() >= 3 {
+        return;
+    }
     for neighbor in [center.saturating_add(1), center.saturating_sub(1)] {
+        if pending.len() >= 3 {
+            break;
+        }
         if neighbor >= 1
             && neighbor <= pages
             && !cache.contains_key(&neighbor)
@@ -6397,6 +6521,63 @@ mod tests {
         doc.sheets.remove(0);
         assert_eq!(doc.sheets.len(), 1);
         assert_eq!(doc.sheets[0].name, "Survivor Renamed");
+    }
+
+    #[test]
+    fn clear_selection_on_sheet_change_clears_selection_only() {
+        let mut grid = GridState {
+            selected: Some((5, 5)),
+            editing: Some((5, 5)),
+            draft: "x".to_string(),
+            edit_focus_requested: false,
+            scroll_to_cell: None,
+            anchor: Some((1, 1)),
+            range_active: true,
+        };
+        clear_selection_on_sheet_change(&mut grid);
+        assert_eq!(grid.selected, None);
+        assert_eq!(grid.anchor, None);
+        assert!(!grid.range_active);
+        // Editing state is reset_grid_editing's job, untouched here.
+        assert_eq!(grid.editing, Some((5, 5)));
+    }
+
+    #[test]
+    fn retarget_reader_path_only_on_match() {
+        let mut error = ReaderState::Error {
+            path: PathBuf::from("/tmp/old.bin"),
+            message: "x".to_string(),
+        };
+        assert!(!retarget_reader_path(
+            &mut error,
+            Path::new("/tmp/other.bin"),
+            Path::new("/tmp/new.bin")
+        ));
+        assert_eq!(reader_path(&error), Path::new("/tmp/old.bin"));
+        assert!(retarget_reader_path(
+            &mut error,
+            Path::new("/tmp/old.bin"),
+            Path::new("/tmp/new.bin")
+        ));
+        assert_eq!(reader_path(&error), Path::new("/tmp/new.bin"));
+
+        let mut pdf = ReaderState::Pdf {
+            path: PathBuf::from("/tmp/old.pdf"),
+            page: 1,
+            pages: 3,
+            displayed_page: None,
+            cache: HashMap::new(),
+            cache_order: VecDeque::new(),
+            pending: HashSet::new(),
+            tx: None,
+            rx: None,
+        };
+        assert!(retarget_reader_path(
+            &mut pdf,
+            Path::new("/tmp/old.pdf"),
+            Path::new("/tmp/new.pdf")
+        ));
+        assert_eq!(reader_path(&pdf), Path::new("/tmp/new.pdf"));
     }
 
     #[test]

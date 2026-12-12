@@ -147,6 +147,13 @@ pub fn save_csv(path: &Path, doc: &CsvDocument) -> Result<(), String> {
     // failures (incl. a missing target directory) create nothing.
     let (temp_path, file) = create_temp_file(parent, path)?;
     let result = write_to_file(file, path, doc).and_then(|()| {
+        // Mirror docx/xlsx save: copy the original file's permissions
+        // onto the temp before rename, so a fresh temp does not
+        // silently widen e.g. 0600 to the umask default (~0644).
+        if let Ok(metadata) = std::fs::metadata(path) {
+            std::fs::set_permissions(&temp_path, metadata.permissions())
+                .map_err(|err| format!("cannot save {}: {err}", path.display()))?;
+        }
         std::fs::rename(&temp_path, path)
             .map_err(|err| format!("cannot save {}: {err}", path.display()))
     });
@@ -222,6 +229,8 @@ fn write_to_file(file: std::fs::File, path: &Path, doc: &CsvDocument) -> Result<
         .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     let file = writer
         .into_inner()
+        .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
+    file.sync_all()
         .map_err(|err| format!("cannot write {}: {err}", path.display()))?;
     drop(file);
     Ok(())
@@ -547,6 +556,20 @@ mod tests {
             fs::read(&stale).expect("stale temp preserved"),
             b"stale-sentinel"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_preserves_original_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("perms");
+        let path = write_file(&dir, "in.csv", b"a,b\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        save_csv(&path, &doc(&[&["x", "y"]], b',')).expect("save csv");
+        assert_eq!(fs::read(&path).expect("read saved"), b"x,y\n");
+        let mode = fs::metadata(&path).expect("metadata").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 

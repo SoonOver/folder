@@ -418,7 +418,17 @@ fn solid_fill_color(style: &Style, theme: &umya_spreadsheet::drawing::Theme) -> 
     // Resolves indexed and theme (+tint) colours against the workbook
     // theme; the result is AARRGGBB (or RRGGBB for a raw theme entry).
     let hex = foreground.argb_with_theme(theme).into_owned();
-    let hex = hex.trim().trim_start_matches('#');
+    fill_color_from_hex(hex.trim().trim_start_matches('#'))
+}
+
+/// Normalise an AARRGGBB/RRGGBB hex colour to `"#RRGGBB"` (alpha
+/// dropped), or `None` when invalid. Non-ASCII input is rejected
+/// before slicing: a multibyte string of byte-length 6/8 would
+/// otherwise panic on a non-char-boundary at `hex[2..]`.
+fn fill_color_from_hex(hex: &str) -> Option<String> {
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         8 if hex != "00000000" => Some(format!("#{}", hex[2..].to_ascii_uppercase())),
         6 if hex != "000000" => Some(format!("#{}", hex.to_ascii_uppercase())),
@@ -708,6 +718,18 @@ mod tests {
         assert_eq!(s2.rows[0][0].value, "other sheet");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fill_color_from_hex_rejects_multibyte() {
+        // Byte-length 8 with a multibyte char: slicing at [2..] would
+        // panic on a non-char-boundary without the ASCII guard.
+        assert_eq!(fill_color_from_hex("Fé12345"), None);
+        assert_eq!(fill_color_from_hex("FFé1234"), None);
+        assert_eq!(fill_color_from_hex("FFFF0000").as_deref(), Some("#FF0000"));
+        assert_eq!(fill_color_from_hex("ff0000").as_deref(), Some("#FF0000"));
+        assert_eq!(fill_color_from_hex("00000000"), None);
+        assert_eq!(fill_color_from_hex("12345"), None);
     }
 
     #[test]
