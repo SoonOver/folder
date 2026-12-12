@@ -7,24 +7,79 @@
 //!
 //! `save_xlsx` is an *in-place diff application*: it reloads the workbook
 //! from disk as the baseline, then applies only cells whose edited
-//! value/formula differ from the baseline, and writes the workbook back via
-//! a temp file + rename. Untouched cells are never rewritten by us, so their
-//! styles, formulas and cached results survive as much as the underlying
-//! library (umya-spreadsheet 3.1) preserves them through a read/write cycle.
+//! value/formula or style fields differ from the baseline, and writes the
+//! workbook back via a temp file + rename. Untouched cells are never
+//! rewritten by us, so their styles, formulas and cached results survive as
+//! much as the underlying library (umya-spreadsheet 3.1) preserves them
+//! through a read/write cycle.
+//!
+//! Cell styles (umya 3.1.1 `Style`/`Font`/`Fill`/`Alignment`/
+//! `NumberingFormat`): `bold`/`italic` come from `Font::bold/italic`;
+//! `underline` from `Font::font_underline().val()` (not `Font::underline()`:
+//! the latter reports `"single"` for an unset underline because
+//! `EnumValue`'s default is `Single`, while `Underline::val()` returns
+//! `None` when unset). `font_name`/`font_size_pt` are the library-reported
+//! values when a font is present (`Some("Calibri")`/`Some(11.0)` for a
+//! cell whose style was created from the library default font); a missing
+//! font, an empty name, or a zero size maps to `None`. `fill_color` is set
+//! only for a solid pattern fill with a resolvable foreground colour
+//! (ARGB via the workbook theme, alpha dropped, `"#RRGGBB"` uppercase);
+//! gradient and non-solid pattern fills map to `None`. `alignment` maps
+//! the library horizontal alignment, with `fill`/`justify`/
+//! `centerContinuous`/`distributed` collapsing to `General`; `wrap_text`
+//! is the alignment wrap flag. `number_format` is the library's format
+//! code (`NumberingFormat::format_code`, built-in codes included, e.g.
+//! `"General"` for id 0 when the library reports one); no code is ever
+//! invented. Style aspects the model does not carry (font colour/strike,
+//! borders, vertical alignment, rotation, indent, protection) are not
+//! touched on load and are preserved on save for cells we edit.
+//!
+//! Limitations: the bounding box is still defined by non-empty cells, so a
+//! completely empty cell carrying only a style is not represented in the
+//! model (it survives untouched on disk as long as the save is a no-op for
+//! it). When a *style-edited* cell has `font_name`/`font_size_pt` = `None`,
+//! save resets them to the library default font (`Calibri`, 11pt), so a
+//! reload reports `Some(..)` for those fields; likewise clearing
+//! `number_format` reloads as `Some("General")` because umya's reader
+//! treats an unset `applyNumberFormat` as applying format id 0.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use umya_spreadsheet::{Workbook, Worksheet};
+use umya_spreadsheet::{
+    HorizontalAlignmentValues, PatternValues, Style, UnderlineValues, Workbook, Worksheet,
+};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Horizontal alignment of a cell's text (see module docs for how the
+/// library's other horizontal values collapse to `General`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum XlsxAlign {
+    #[default]
+    General,
+    Left,
+    Center,
+    Right,
+}
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct XlsxCell {
     pub value: String,
     pub formula: Option<String>,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub font_name: Option<String>,
+    pub font_size_pt: Option<f32>,
+    /// Solid fill colour as `"#RRGGBB"` (uppercase, no alpha).
+    pub fill_color: Option<String>,
+    pub alignment: XlsxAlign,
+    pub wrap_text: bool,
+    /// Number-format code, e.g. `"0.00"`, `"0%"`, `"yyyy-mm-dd"`.
+    pub number_format: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -50,7 +105,9 @@ pub struct XlsxDocument {
 /// `"2.5"`), booleans as `TRUE`/`FALSE`, dates as their underlying serial
 /// number string (no date formatting is invented). `formula` is
 /// `Some("=SUM(A1:A2)")` (leading `=` added) when the cell holds a formula,
-/// else `None`; `value` is then the formula's cached result.
+/// else `None`; `value` is then the formula's cached result. Style fields
+/// are derived per cell from the umya style (see module docs for the exact
+/// mapping and its limits).
 ///
 /// Errors (missing file, corrupt/not-xlsx content) return `Err` with the
 /// path; this never panics on bad input.
@@ -98,9 +155,15 @@ fn validate_sheet_name(path: &Path, name: &str) -> Result<(), String> {
 /// Save `doc` back to `path` *in place*.
 ///
 /// The workbook is reloaded from `path` as the baseline; only cells whose
-/// edited value/formula differ from the baseline are written into the
-/// workbook object, so untouched sheets, cells, formulas and styles survive
-/// as much as the library's read/write cycle preserves them. Cells cleared
+/// edited value/formula or style fields differ from the baseline are
+/// written into the workbook object, so untouched sheets, cells, formulas
+/// and styles survive as much as the library's read/write cycle preserves
+/// them. When a cell's style fields differ, the model's style is applied
+/// wholesale to that cell (font bold/italic/underline/name/size, solid
+/// fill or none, horizontal alignment + wrap, number-format code or none;
+/// `font_name`/`font_size_pt` = `None` resets to the library default font)
+/// while unmodelled style aspects are left in place; a value/formula-only
+/// edit does not touch the cell's style. Cells cleared
 /// in the model (empty value, no formula) are cleared on disk. Writing a
 /// literal follows umya's `set_value` type guessing: `""` clears the cell,
 /// an `f64`-parseable string becomes a number, `TRUE`/`FALSE` become a
@@ -151,6 +214,25 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
             ));
         }
         doc_names.insert(sheet.name.as_str());
+    }
+    // Fill colours must be "#RRGGBB" (the library's colour parser would
+    // otherwise panic inside the mutation phase on a malformed value).
+    for sheet in &doc.sheets {
+        for row in &sheet.rows {
+            for cell in row {
+                if let Some(color) = &cell.fill_color {
+                    let valid = color.len() == 7
+                        && color.starts_with('#')
+                        && color[1..].chars().all(|c| c.is_ascii_hexdigit());
+                    if !valid {
+                        return Err(format!(
+                            "failed to save xlsx workbook {}: invalid fill_color {color:?}: expected \"#RRGGBB\"",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     let mut book = load_workbook(path)?;
@@ -259,7 +341,13 @@ fn workbook_to_document(book: &Workbook) -> XlsxDocument {
             }
             max_row = max_row.max(row);
             max_col = max_col.max(col);
-            cells.insert((row, col), XlsxCell { value, formula });
+            let mut model = XlsxCell {
+                value,
+                formula,
+                ..Default::default()
+            };
+            apply_style_to_model(cell.style(), book.theme(), &mut model);
+            cells.insert((row, col), model);
         }
 
         let mut rows: Vec<Vec<XlsxCell>> = Vec::new();
@@ -276,6 +364,140 @@ fn workbook_to_document(book: &Workbook) -> XlsxDocument {
         });
     }
     XlsxDocument { sheets }
+}
+
+/// Derive the model's style fields from a library cell style. See the
+/// module docs for the exact mapping (including the underline quirk).
+fn apply_style_to_model(
+    style: &Style,
+    theme: &umya_spreadsheet::drawing::Theme,
+    model: &mut XlsxCell,
+) {
+    if let Some(font) = style.font() {
+        model.bold = font.bold();
+        model.italic = font.italic();
+        // `Font::underline()` reports "single" when unset (EnumValue
+        // default); `Underline::val()` returns the `None` variant then.
+        model.underline = *font.font_underline().val() != UnderlineValues::None;
+        if !font.name().is_empty() {
+            model.font_name = Some(font.name().to_string());
+        }
+        let size = font.size();
+        if size > 0.0 && size.is_finite() {
+            model.font_size_pt = Some(size as f32);
+        }
+    }
+    model.fill_color = solid_fill_color(style, theme);
+    if let Some(alignment) = style.alignment() {
+        model.alignment = match alignment.horizontal() {
+            HorizontalAlignmentValues::Left => XlsxAlign::Left,
+            HorizontalAlignmentValues::Center => XlsxAlign::Center,
+            HorizontalAlignmentValues::Right => XlsxAlign::Right,
+            _ => XlsxAlign::General,
+        };
+        model.wrap_text = alignment.wrap_text();
+    }
+    if let Some(format) = style.number_format() {
+        let code = format.format_code();
+        if !code.is_empty() {
+            model.number_format = Some(code.to_string());
+        }
+    }
+}
+
+/// The solid-fill foreground colour as `"#RRGGBB"` (alpha dropped), or
+/// `None` for a gradient/non-solid pattern fill, a missing foreground
+/// colour, or an all-zero (unset/transparent) colour.
+fn solid_fill_color(style: &Style, theme: &umya_spreadsheet::drawing::Theme) -> Option<String> {
+    let fill = style.fill()?;
+    let pattern = fill.pattern_fill()?;
+    if *pattern.pattern_type() != PatternValues::Solid {
+        return None;
+    }
+    let foreground = pattern.foreground_color()?;
+    // Resolves indexed and theme (+tint) colours against the workbook
+    // theme; the result is AARRGGBB (or RRGGBB for a raw theme entry).
+    let hex = foreground.argb_with_theme(theme).into_owned();
+    let hex = hex.trim().trim_start_matches('#');
+    match hex.len() {
+        8 if hex != "00000000" => Some(format!("#{}", hex[2..].to_ascii_uppercase())),
+        6 if hex != "000000" => Some(format!("#{}", hex.to_ascii_uppercase())),
+        _ => None,
+    }
+}
+
+/// Whether any style field of `edited` differs from `baseline`.
+fn style_differs(edited: &XlsxCell, baseline: &XlsxCell) -> bool {
+    edited.bold != baseline.bold
+        || edited.italic != baseline.italic
+        || edited.underline != baseline.underline
+        || edited.font_name != baseline.font_name
+        || edited.font_size_pt != baseline.font_size_pt
+        || edited.fill_color != baseline.fill_color
+        || edited.alignment != baseline.alignment
+        || edited.wrap_text != baseline.wrap_text
+        || edited.number_format != baseline.number_format
+}
+
+/// Apply the model's style wholesale to a library style (edited cells
+/// only). `font_name`/`font_size_pt` = `None` (or empty/non-positive)
+/// resets to the library default font, taken from
+/// `Style::default_value()`; `fill_color`/`number_format` = `None` clears
+/// the fill / number format. Unmodelled aspects already on the style
+/// (borders, protection, font colour, vertical alignment, ...) are kept.
+fn apply_model_style(style: &mut Style, cell: &XlsxCell) {
+    let default_font = Style::default_value();
+    let (default_name, default_size) = default_font.font().map_or_else(
+        || (String::new(), 11.0),
+        |f| (f.name().to_string(), f.size()),
+    );
+    let font = style.font_mut();
+    font.set_bold(cell.bold);
+    font.set_italic(cell.italic);
+    font.font_underline_mut().set_val(if cell.underline {
+        UnderlineValues::Single
+    } else {
+        UnderlineValues::None
+    });
+    let name = cell
+        .font_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&default_name);
+    font.font_name_mut().set_val(name);
+    let size = cell
+        .font_size_pt
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .map_or(default_size, f64::from);
+    font.font_size_mut().set_val(size);
+
+    match &cell.fill_color {
+        // Validated as "#RRGGBB" before any file access in `save_xlsx`.
+        Some(color) => {
+            style.set_background_color_solid(format!("FF{}", &color[1..]));
+        }
+        None => {
+            style.remove_fill();
+        }
+    }
+
+    let horizontal = match cell.alignment {
+        XlsxAlign::General => HorizontalAlignmentValues::General,
+        XlsxAlign::Left => HorizontalAlignmentValues::Left,
+        XlsxAlign::Center => HorizontalAlignmentValues::Center,
+        XlsxAlign::Right => HorizontalAlignmentValues::Right,
+    };
+    style.alignment_mut().set_horizontal(horizontal);
+    style.alignment_mut().set_wrap_text(cell.wrap_text);
+
+    match &cell.number_format {
+        Some(code) => {
+            style.number_format_mut().set_format_code(code.clone());
+        }
+        None => {
+            style.remove_number_format();
+        }
+    }
 }
 
 /// Write only the cells that differ between `edited` and `baseline`.
@@ -303,17 +525,24 @@ fn apply_sheet_diff(worksheet: &mut Worksheet, edited: &XlsxSheet, baseline: &Xl
             }
             changed = true;
             let cell = worksheet.cell_mut((col as u32 + 1, row as u32 + 1));
-            match &edited_cell.formula {
-                Some(formula) => {
-                    let text = formula.strip_prefix('=').unwrap_or(formula.as_str());
-                    cell.set_formula(text);
-                    if edited_cell.value != baseline_cell.value {
-                        cell.set_formula_result_default(edited_cell.value.clone());
+            if edited_cell.value != baseline_cell.value
+                || edited_cell.formula != baseline_cell.formula
+            {
+                match &edited_cell.formula {
+                    Some(formula) => {
+                        let text = formula.strip_prefix('=').unwrap_or(formula.as_str());
+                        cell.set_formula(text);
+                        if edited_cell.value != baseline_cell.value {
+                            cell.set_formula_result_default(edited_cell.value.clone());
+                        }
+                    }
+                    None => {
+                        cell.set_value(edited_cell.value.clone());
                     }
                 }
-                None => {
-                    cell.set_value(edited_cell.value.clone());
-                }
+            }
+            if style_differs(&edited_cell, &baseline_cell) {
+                apply_model_style(cell.style_mut(), &edited_cell);
             }
         }
     }
@@ -523,6 +752,7 @@ mod tests {
             rows: vec![vec![XlsxCell {
                 value: "new".to_string(),
                 formula: None,
+                ..Default::default()
             }]],
         });
         doc.sheets.retain(|s| s.name != "Second");
@@ -650,6 +880,140 @@ mod tests {
         assert!(save_xlsx(&missing_dir_path, &doc).is_err());
         // and the original file is untouched by that failed save
         assert!(load_xlsx(&path).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Build a workbook with a fully styled numeric cell:
+    /// Sheet1!A1 = 2.5, Arial 14pt bold+italic+underline, solid yellow fill,
+    /// centered + wrap, number format `0.00`. Sheet1!B1 = "plain" (unstyled).
+    /// Second!A1 = "other" with bold only (default font otherwise).
+    fn build_styled_sample(path: &Path) {
+        let mut book = umya_spreadsheet::new_file();
+        {
+            let sheet = book.sheet_by_name_mut("Sheet1").unwrap();
+            sheet.cell_mut("A1").set_value_number(2.5);
+            let style = sheet.style_mut("A1");
+            style
+                .font_mut()
+                .set_bold(true)
+                .set_italic(true)
+                .set_underline("single")
+                .set_name("Arial")
+                .set_size(14.0);
+            style.set_background_color("#FFFF00");
+            style
+                .alignment_mut()
+                .set_horizontal(umya_spreadsheet::HorizontalAlignmentValues::Center);
+            style.alignment_mut().set_wrap_text(true);
+            style
+                .number_format_mut()
+                .set_format_code(umya_spreadsheet::NumberingFormat::FORMAT_NUMBER_00);
+            sheet.cell_mut("B1").set_value("plain");
+        }
+        book.new_sheet("Second").unwrap();
+        {
+            let sheet = book.sheet_by_name_mut("Second").unwrap();
+            sheet.cell_mut("A1").set_value("other");
+            sheet.style_mut("A1").font_mut().set_bold(true);
+        }
+        umya_spreadsheet::writer::xlsx::write(&book, path).expect("write styled sample xlsx");
+    }
+
+    #[test]
+    fn style_round_trip_load() {
+        let dir = temp_dir("styleload");
+        let path = dir.join("styled.xlsx");
+        build_styled_sample(&path);
+
+        let doc = load_xlsx(&path).expect("load_xlsx");
+        let a1 = &doc.sheets[0].rows[0][0];
+        assert_eq!(a1.value, "2.5");
+        assert!(a1.bold);
+        assert!(a1.italic);
+        assert!(a1.underline);
+        assert_eq!(a1.font_name.as_deref(), Some("Arial"));
+        assert_eq!(a1.font_size_pt, Some(14.0));
+        assert_eq!(a1.fill_color.as_deref(), Some("#FFFF00"));
+        assert_eq!(a1.alignment, XlsxAlign::Center);
+        assert!(a1.wrap_text);
+        assert_eq!(a1.number_format.as_deref(), Some("0.00"));
+
+        // Unstyled cell: style fields are the model defaults.
+        let b1 = &doc.sheets[0].rows[0][1];
+        assert_eq!(b1.value, "plain");
+        assert!(!b1.bold && !b1.italic && !b1.underline);
+        assert_eq!(b1.font_name, None);
+        assert_eq!(b1.font_size_pt, None);
+        assert_eq!(b1.fill_color, None);
+        assert_eq!(b1.alignment, XlsxAlign::General);
+        assert!(!b1.wrap_text);
+        assert_eq!(b1.number_format, None);
+
+        // Bold-only cell: library default font name/size are reported.
+        let other = &doc.sheets[1].rows[0][0];
+        assert!(other.bold);
+        assert_eq!(other.font_name.as_deref(), Some("Calibri"));
+        assert_eq!(other.font_size_pt, Some(11.0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn style_only_edit() {
+        let dir = temp_dir("styleedit");
+        let path = dir.join("styled.xlsx");
+        build_styled_sample(&path);
+
+        // Style-identical save is still a no-op (bytes untouched).
+        let before = fs::read(&path).expect("read styled bytes");
+        let doc = load_xlsx(&path).expect("load_xlsx");
+        save_xlsx(&path, &doc).expect("noop save");
+        assert_eq!(fs::read(&path).expect("re-read styled bytes"), before);
+
+        // Change only style fields on A1.
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        let a1 = &mut doc.sheets[0].rows[0][0];
+        a1.bold = false;
+        a1.underline = false;
+        a1.fill_color = Some("#00FF00".to_string());
+        a1.alignment = XlsxAlign::Right;
+        a1.wrap_text = false;
+        a1.number_format = Some("0%".to_string());
+        save_xlsx(&path, &doc).expect("save_xlsx");
+
+        let reloaded = load_xlsx(&path).expect("reload");
+        let a1 = &reloaded.sheets[0].rows[0][0];
+        assert_eq!(a1.value, "2.5");
+        assert!(!a1.bold);
+        assert!(a1.italic);
+        assert!(!a1.underline);
+        assert_eq!(a1.font_name.as_deref(), Some("Arial"));
+        assert_eq!(a1.font_size_pt, Some(14.0));
+        assert_eq!(a1.fill_color.as_deref(), Some("#00FF00"));
+        assert_eq!(a1.alignment, XlsxAlign::Right);
+        assert!(!a1.wrap_text);
+        assert_eq!(a1.number_format.as_deref(), Some("0%"));
+
+        // Untouched cells/sheets keep their styles.
+        let b1 = &reloaded.sheets[0].rows[0][1];
+        assert_eq!(b1.value, "plain");
+        assert_eq!(b1.font_name, None);
+        assert_eq!(b1.number_format, None);
+        let other = &reloaded.sheets[1].rows[0][0];
+        assert!(other.bold);
+        assert_eq!(other.font_name.as_deref(), Some("Calibri"));
+
+        // Clearing the fill round-trips back to None.
+        let mut doc = load_xlsx(&path).expect("load_xlsx 2");
+        doc.sheets[0].rows[0][0].fill_color = None;
+        save_xlsx(&path, &doc).expect("save_xlsx 2");
+        let reloaded = load_xlsx(&path).expect("reload 2");
+        let a1 = &reloaded.sheets[0].rows[0][0];
+        assert_eq!(a1.fill_color, None);
+        assert_eq!(a1.value, "2.5");
+        assert!(a1.italic);
+        assert_eq!(a1.number_format.as_deref(), Some("0%"));
 
         let _ = fs::remove_dir_all(&dir);
     }
