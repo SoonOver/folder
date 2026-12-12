@@ -2,10 +2,13 @@
 #![allow(dead_code)]
 
 mod app;
+mod csv_model;
+mod docx;
 mod fs_ops;
 mod reader;
 mod search;
 mod ui;
+mod xlsx;
 
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions::default();
