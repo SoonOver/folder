@@ -11,6 +11,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Folder",
         options,
-        Box::new(|_cc| Ok(Box::new(ui::FileManagerApp::default()))),
+        Box::new(|cc| {
+            ui::setup_fonts(&cc.egui_ctx);
+            Ok(Box::new(ui::FileManagerApp::default()))
+        }),
     )
 }
