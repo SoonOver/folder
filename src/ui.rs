@@ -245,6 +245,11 @@ pub struct FileManagerApp {
     name_prompt_error: Option<String>,
     /// Task 7: consumed by opening the Reader window for this path.
     reader_request: Option<PathBuf>,
+    /// A `reader_request` held back because the current Reader is a dirty
+    /// text buffer: opening it now would silently discard the edits, so
+    /// it waits behind the dirty confirmation (Save & Open / Discard /
+    /// Batal) and is consumed exactly once by that choice.
+    pending_reader_request: Option<PathBuf>,
     /// Open Reader content, if any.
     reader: Option<ReaderState>,
     /// Last PDF page-change render failure, shown as a banner inside the
@@ -291,6 +296,7 @@ impl Default for FileManagerApp {
             pending_op: None,
             name_prompt_error: None,
             reader_request: None,
+            pending_reader_request: None,
             reader: None,
             reader_page_error: None,
             global_search: false,
@@ -1497,6 +1503,9 @@ impl FileManagerApp {
     /// `Error` state shown inside the Reader window (message already in
     /// relaxed Indonesian via [`wrap_reader_error`]).
     fn open_reader(&mut self, ctx: &egui::Context, path: PathBuf) {
+        // Opening any reader supersedes a held open request (callers that
+        // consume the held request take it before calling this).
+        self.pending_reader_request = None;
         self.reader_page_error = None;
         self.reader = Some(match classify(&path) {
             ReaderKind::Text => match load_text(&path) {
@@ -1577,10 +1586,33 @@ impl FileManagerApp {
     }
 
     fn show_reader(&mut self, ctx: &egui::Context) {
+        // Whether the dirty confirmation was already showing before this
+        // frame's routing (an open requested this frame does not count).
+        let confirm_was_showing = matches!(
+            self.reader,
+            Some(ReaderState::Text {
+                confirm_close: true,
+                ..
+            })
+        );
         if let Some(path) = self.reader_request.take() {
-            self.open_reader(ctx, path);
+            if reader_needs_open_confirm(self.reader.as_ref()) {
+                // Opening the requested file now would silently discard
+                // the dirty buffer, so hold the request and ask first
+                // (Save & Open / Discard / Batal), like a dirty close.
+                // A newer request replaces a still-held one.
+                self.pending_reader_request = Some(path);
+                if let Some(ReaderState::Text { confirm_close, .. }) = &mut self.reader {
+                    *confirm_close = true;
+                }
+            } else {
+                self.open_reader(ctx, path);
+            }
         }
         let Some(mut state) = self.reader.take() else {
+            // No reader to show: a held request has nothing to confirm
+            // against, so drop it rather than leak it into a later open.
+            self.pending_reader_request = None;
             return;
         };
         let state_path = match &state {
@@ -1604,10 +1636,12 @@ impl FileManagerApp {
         enum ConfirmAction {
             None,
             SaveAndClose,
+            SaveAndOpen,
             Discard,
             Cancel,
         }
         let mut confirm_action = ConfirmAction::None;
+        let mut dirty_close_attempted = false;
         let mut reader_editor_focus = false;
         egui::Window::new(title)
             .open(&mut open)
@@ -1668,6 +1702,7 @@ impl FileManagerApp {
                         if ui.button("Close").clicked() {
                             if dirty {
                                 *confirm_close = true;
+                                dirty_close_attempted = true;
                             } else {
                                 close_clicked = true;
                             }
@@ -1844,7 +1879,15 @@ impl FileManagerApp {
         } = &mut state
         {
             text_dirty_now = !preview.truncated && text_dirty(buffer, original);
-            if (!open || close_clicked) && text_dirty_now {
+            if (!open || close_clicked || dirty_close_attempted) && text_dirty_now {
+                // Closing the reader window itself while an open
+                // confirmation is showing counts as Batal for the held
+                // request: the request is dropped and the edits stay.
+                // The confirmation remains armed, now as a plain
+                // dirty-close confirmation for this close attempt.
+                if confirm_was_showing && self.pending_reader_request.is_some() {
+                    self.pending_reader_request = None;
+                }
                 *confirm_close = true;
             }
         }
@@ -1860,19 +1903,40 @@ impl FileManagerApp {
                 ReaderState::Text { save_error, .. } => save_error.clone(),
                 _ => None,
             };
+            // Same confirmation as a dirty close, but with a held open
+            // request it asks about opening that file instead.
+            let has_pending_open = self.pending_reader_request.is_some();
+            let pending_open_name = self.pending_reader_request.as_ref().map(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string())
+            });
             let mut confirm_open = true;
             egui::Window::new("Perubahan belum disimpan")
                 .collapsible(false)
                 .resizable(false)
                 .open(&mut confirm_open)
                 .show(ctx, |ui| {
-                    ui.label("Ada perubahan yang belum disimpan. Simpan dulu sebelum ditutup, ya?");
+                    match &pending_open_name {
+                        Some(name) => ui.label(format!(
+                            "Ada perubahan yang belum disimpan. Simpan dulu sebelum membuka {name}, ya?"
+                        )),
+                        None => ui.label(
+                            "Ada perubahan yang belum disimpan. Simpan dulu sebelum ditutup, ya?",
+                        ),
+                    };
                     if let Some(err) = &confirm_error {
                         ui.label(egui::RichText::new(err).color(egui::Color32::RED));
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Save & Close").clicked() {
-                            confirm_action = ConfirmAction::SaveAndClose;
+                        let primary_label =
+                            if has_pending_open { "Save & Open" } else { "Save & Close" };
+                        if ui.button(primary_label).clicked() {
+                            confirm_action = if has_pending_open {
+                                ConfirmAction::SaveAndOpen
+                            } else {
+                                ConfirmAction::SaveAndClose
+                            };
                         }
                         if ui.button("Discard").clicked() {
                             confirm_action = ConfirmAction::Discard;
@@ -1890,7 +1954,63 @@ impl FileManagerApp {
         match confirm_action {
             ConfirmAction::Discard => {
                 self.reader_page_error = None;
+                // Discard drops the buffer; a held open request is
+                // consumed by actually opening that file now.
+                if let Some(path) = self.pending_reader_request.take() {
+                    self.open_reader(ctx, path);
+                }
                 return;
+            }
+            ConfirmAction::SaveAndOpen => {
+                let save_target = match &state {
+                    ReaderState::Text {
+                        path,
+                        buffer,
+                        original,
+                        preview,
+                        ..
+                    } => Some((
+                        path.clone(),
+                        buffer.clone(),
+                        !preview.truncated && text_dirty(buffer, original),
+                    )),
+                    _ => None,
+                };
+                match save_target {
+                    Some((path, buffer, true)) => {
+                        match save_text_file(&path, &buffer) {
+                            Ok(()) => {
+                                self.reader_page_error = None;
+                                if let Some(next) = self.pending_reader_request.take() {
+                                    self.open_reader(ctx, next);
+                                }
+                                return;
+                            }
+                            Err(err) => {
+                                // Stay on the current file: the pending
+                                // request is kept and the error is shown
+                                // in both windows via `save_error`.
+                                if let ReaderState::Text { save_error, .. } = &mut state {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    // Reverted to clean while asking: nothing to write,
+                    // just open the pending file.
+                    Some(_) => {
+                        self.reader_page_error = None;
+                        if let Some(next) = self.pending_reader_request.take() {
+                            self.open_reader(ctx, next);
+                        }
+                        return;
+                    }
+                    None => {}
+                }
+                open = true;
+                close_clicked = false;
             }
             ConfirmAction::SaveAndClose => {
                 let save_target = match &state {
@@ -1912,6 +2032,7 @@ impl FileManagerApp {
                         match save_text_file(&path, &buffer) {
                             Ok(()) => {
                                 self.reader_page_error = None;
+                                self.pending_reader_request = None;
                                 return;
                             }
                             Err(err) => {
@@ -1927,6 +2048,7 @@ impl FileManagerApp {
                     // nothing to write, just close.
                     Some(_) => {
                         self.reader_page_error = None;
+                        self.pending_reader_request = None;
                         return;
                     }
                     None => {}
@@ -1935,6 +2057,9 @@ impl FileManagerApp {
                 close_clicked = false;
             }
             ConfirmAction::Cancel => {
+                // Batal drops a held open request; the current reader
+                // and its buffer stay untouched.
+                self.pending_reader_request = None;
                 if let ReaderState::Text { confirm_close, .. } = &mut state {
                     *confirm_close = false;
                 }
@@ -1947,6 +2072,9 @@ impl FileManagerApp {
         // the confirmation (armed above) is shown and the reader window
         // reopens next frame.
         if (!open || close_clicked) && !text_dirty_now {
+            // Closing the reader supersedes a held open request (the
+            // buffer was saved or reverted clean, so nothing is lost).
+            self.pending_reader_request = None;
             self.reader_page_error = None;
             return;
         }
@@ -2087,6 +2215,22 @@ fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
 
 fn text_dirty(buffer: &str, original: &str) -> bool {
     buffer != original
+}
+
+/// `true` only for a dirty, non-truncated text reader — the one state
+/// where opening another file must be held behind the dirty
+/// confirmation instead of silently discarding the buffer. Truncated
+/// previews are never dirty; every other state opens immediately.
+fn reader_needs_open_confirm(reader: Option<&ReaderState>) -> bool {
+    matches!(
+        reader,
+        Some(ReaderState::Text {
+            buffer,
+            original,
+            preview,
+            ..
+        }) if !preview.truncated && text_dirty(buffer, original)
+    )
 }
 
 /// Writes exactly `text` to `path` (the only write path for Reader edit
@@ -2447,6 +2591,45 @@ mod tests {
 
         let empty = build_highlighted_layout_job("", Path::new("a.txt"), &font);
         assert!(empty.sections.is_empty());
+    }
+
+    #[test]
+    fn open_confirm_only_for_dirty_non_truncated_text_reader() {
+        let text_state = |buffer: &str, original: &str, truncated: bool| {
+            Some(ReaderState::Text {
+                path: PathBuf::from("/tmp/a.txt"),
+                preview: TextPreview {
+                    text: original.to_string(),
+                    truncated,
+                },
+                buffer: buffer.to_string(),
+                original: original.to_string(),
+                editing: true,
+                save_error: None,
+                confirm_close: false,
+                highlight_cache: Arc::new(Mutex::new(None)),
+            })
+        };
+        // Dirty (edited, or edited then toggled back to view): hold the
+        // incoming open request behind a confirmation.
+        assert!(reader_needs_open_confirm(text_state("edited", "orig", false).as_ref()));
+        // Clean text, no reader, and non-text readers open immediately.
+        assert!(!reader_needs_open_confirm(text_state("orig", "orig", false).as_ref()));
+        assert!(!reader_needs_open_confirm(None));
+        let pdf = ReaderState::Pdf {
+            path: PathBuf::from("/tmp/a.pdf"),
+            page: 1,
+            pages: 3,
+            texture: None,
+        };
+        assert!(!reader_needs_open_confirm(Some(&pdf)));
+        let error = ReaderState::Error {
+            path: PathBuf::from("/tmp/a.bin"),
+            message: "x".to_string(),
+        };
+        assert!(!reader_needs_open_confirm(Some(&error)));
+        // Truncated previews can never be dirty and must never be held.
+        assert!(!reader_needs_open_confirm(text_state("edited", "orig", true).as_ref()));
     }
 
     #[test]
