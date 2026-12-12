@@ -7,13 +7,13 @@ use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
     TextPreview,
 };
-use crate::search::{start_search, SearchBatch, SearchHit};
+use crate::search::{start_search, SearchBatch, SearchHit, MAX_RESULTS};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// ASCII art for the empty-folder state (Candidate A "Folder tab" from
 /// `.superpowers/sdd/2026-12-12-folder/research-ascii.md`, verbatim).
@@ -25,6 +25,17 @@ const EMPTY_STATE_ART: &str = r"  +------------+
   |                              |
   +------------------------------+";
 
+/// While a global scan runs, poll/repaint at most ~20 fps: a delayed
+/// repaint keeps results streaming without the UI loop saturating a
+/// core (and starving the scan thread / making Stop laggy), while
+/// input events still repaint immediately so Stop stays responsive.
+const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// How many global-result rows are built per frame. Hits themselves
+/// stay capped at `MAX_RESULTS` in the core; only rendering is
+/// bounded (rows wrap to variable heights, so uniform-height
+/// `show_rows` virtualisation would clip/mis-scroll long paths).
+const MAX_RENDERED_SEARCH_ROWS: usize = 500;
 
 /// Loads JetBrains Mono from a system font path and points both the
 /// proportional and monospace families at it, so the whole UI (including
@@ -417,7 +428,12 @@ impl FileManagerApp {
             self.search_cancel = None;
         }
         if self.search_scanning {
-            ctx.request_repaint();
+            // Throttled, not immediate: an unconditional repaint here
+            // would spin the frame loop (rebuilding every result row
+            // each frame) and compete with the scan thread. Input
+            // events still cause immediate repaints, so Stop stays
+            // responsive during long scans.
+            ctx.request_repaint_after(SEARCH_REPAINT_INTERVAL);
         }
     }
 
@@ -622,6 +638,12 @@ impl FileManagerApp {
                     self.stop_global_search();
                 }
             }
+            if self.search_scanning {
+                // Kick off (and keep throttling) the poll loop; without
+                // this the frame that started the search could be the
+                // last one until the next input event.
+                ui.ctx().request_repaint_after(SEARCH_REPAINT_INTERVAL);
+            }
 
             let hidden_response = ui.checkbox(&mut self.show_hidden, "Hidden");
             if hidden_response.changed() {
@@ -685,7 +707,7 @@ impl FileManagerApp {
                     ui.label("Scanning\u{2026}");
                 }
                 if self.search_truncated {
-                    ui.label("Results capped at 5,000");
+                    ui.label(format!("Results capped at {MAX_RESULTS}"));
                 }
                 ui.separator();
                 ui.label(self.navigator.current.display().to_string());
@@ -729,6 +751,9 @@ impl FileManagerApp {
     /// Global results rows: badge, file name, full path in dim text.
     /// Results stream in via `poll_search`; they are already capped by
     /// the search core, and this never re-sorts or rebuilds the vec.
+    /// Only the first `MAX_RENDERED_SEARCH_ROWS` rows are built per
+    /// frame (the rest are summarised by an indicator row), so frame
+    /// cost stays bounded at the 5,000-hit cap while scanning.
     fn show_global_results(&mut self, ui: &mut egui::Ui) {
         if self.search_results.is_empty() {
             if self.search_scanning {
@@ -738,8 +763,9 @@ impl FileManagerApp {
             }
             return;
         }
+        let rendered = self.search_results.len().min(MAX_RENDERED_SEARCH_ROWS);
         let mut pending_open: Option<SearchHit> = None;
-        for hit in &self.search_results {
+        for hit in self.search_results.iter().take(rendered) {
             let badge_text = badge_for_path(&hit.path, hit.is_dir);
             let name = hit
                 .path
@@ -758,6 +784,10 @@ impl FileManagerApp {
             if pending_open.is_some() {
                 break;
             }
+        }
+        let unrendered = self.search_results.len() - rendered;
+        if unrendered > 0 && pending_open.is_none() {
+            ui.label(format!("+{unrendered} more \u{2014} refine your query"));
         }
         if let Some(hit) = pending_open {
             self.open_hit(&hit);
