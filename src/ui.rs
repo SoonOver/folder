@@ -561,6 +561,12 @@ impl FileManagerApp {
         if !ctx.input(|input| input.viewport().close_requested()) {
             return;
         }
+        // Commit any pending spreadsheet drafts first, so a
+        // draft-only edit counts as dirty for the quit guard below
+        // instead of being silently discarded on exit.
+        if let Some(state) = &mut self.reader {
+            commit_reader_draft(state);
+        }
         if reader_blocks_app_close(self.reader.as_ref()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_after_reader_confirm = true;
@@ -1735,6 +1741,12 @@ impl FileManagerApp {
         // frame's routing (an open requested this frame does not count).
         let confirm_was_showing = reader_confirm_showing(self.reader.as_ref());
         if let Some(path) = self.reader_request.take() {
+            // Commit pending spreadsheet drafts before the dirty
+            // check, so opening another file cannot silently drop a
+            // draft-only edit.
+            if let Some(state) = &mut self.reader {
+                commit_reader_draft(state);
+            }
             if reader_needs_open_confirm(self.reader.as_ref()) {
                 // Opening the requested file now would silently discard
                 // the dirty buffer, so hold the request and ask first
@@ -1863,7 +1875,7 @@ impl FileManagerApp {
                     }
                     // Ctrl+S saves only from edit mode on a non-truncated
                     // text file; opening/viewing/toggling never writes.
-                    if *editing && !truncated && dirty {
+                    if *editing && !truncated && dirty && no_dialog_open {
                         let ctrl_s = ui.input(|i| {
                             i.modifiers.ctrl && i.key_pressed(egui::Key::S)
                         });
@@ -2012,7 +2024,7 @@ impl FileManagerApp {
                     }
                     // Ctrl+S mirrors Text mode: checked before the
                     // editors render below, only in edit mode + dirty.
-                    if *editing && dirty {
+                    if *editing && dirty && no_dialog_open {
                         let ctrl_s = ui.input(|i| {
                             i.modifiers.ctrl && i.key_pressed(egui::Key::S)
                         });
@@ -2161,7 +2173,7 @@ impl FileManagerApp {
                         }
                     }
                     let mut adapter = CsvGridAdapter { doc };
-                    if render_grid(ui, &mut adapter, grid, true) {
+                    if render_grid(ui, &mut adapter, grid, true, false) {
                         reader_editor_focus = true;
                     }
                 }
@@ -2193,7 +2205,13 @@ impl FileManagerApp {
                             sheet: &mut doc.sheets[*active_sheet],
                         },
                     );
-                    let toolbar_dirty = dirty || draft_dirty;
+                    let rename_dirty = match *renaming_sheet {
+                        Some(idx) if idx < doc.sheets.len() => {
+                            rename_draft.as_str() != doc.sheets[idx].name.as_str()
+                        }
+                        _ => false,
+                    };
+                    let toolbar_dirty = dirty || draft_dirty || rename_dirty;
                     let mut save_clicked = false;
                     let mut close_button_clicked = false;
                     ui.horizontal(|ui| {
@@ -2206,11 +2224,12 @@ impl FileManagerApp {
                         close_button_clicked = ui.button("Close").clicked();
                     });
                     if save_clicked || close_button_clicked {
-                        commit_grid_draft(
+                        commit_xlsx_drafts(
+                            doc,
+                            *active_sheet,
                             grid,
-                            &mut XlsxGridAdapter {
-                                sheet: &mut doc.sheets[*active_sheet],
-                            },
+                            renaming_sheet,
+                            rename_draft,
                         );
                         dirty = *doc != *original;
                     }
@@ -2238,6 +2257,11 @@ impl FileManagerApp {
                     if let Some(err) = save_error.clone() {
                         ui.label(egui::RichText::new(err).color(egui::Color32::RED));
                     }
+                    // Captured before the tab loop below can clear it
+                    // (Enter/Esc commit/cancel the rename in the same
+                    // frame the grid renders): grid keys stay
+                    // suppressed for the whole rename frame.
+                    let grid_keys_suppressed_at_frame_start = renaming_sheet.is_some();
                     // Sheet tabs: click selects, double-click renames
                     // inline (validation surfaces on save).
                     let only_sheet = doc.sheets.len() <= 1;
@@ -2262,10 +2286,16 @@ impl FileManagerApp {
                                     )
                                 });
                                 if enter {
-                                    doc.sheets[idx].name = rename_draft.clone();
+                                    // Whitespace-only draft = cancel,
+                                    // matching `commit_xlsx_drafts`.
+                                    if !rename_draft.trim().is_empty() {
+                                        doc.sheets[idx].name = rename_draft.clone();
+                                    }
                                     *renaming_sheet = None;
+                                    rename_draft.clear();
                                 } else if esc {
                                     *renaming_sheet = None;
+                                    rename_draft.clear();
                                 }
                             } else {
                                 let btn = egui::Button::new(label)
@@ -2291,11 +2321,28 @@ impl FileManagerApp {
                     });
                     if let Some(idx) = switch_to {
                         if idx != *active_sheet {
+                            // Commit drafts into the OLD sheet's model
+                            // before switching/resetting, so a cell or
+                            // rename draft typed against it is kept.
+                            commit_xlsx_drafts(
+                                doc,
+                                *active_sheet,
+                                grid,
+                                renaming_sheet,
+                                rename_draft,
+                            );
                             *active_sheet = idx;
                             reset_grid_editing(grid);
                         }
                     }
                     if add_sheet_clicked {
+                        commit_xlsx_drafts(
+                            doc,
+                            *active_sheet,
+                            grid,
+                            renaming_sheet,
+                            rename_draft,
+                        );
                         let name = unique_sheet_name(doc);
                         doc.sheets.push(XlsxSheet {
                             name,
@@ -2326,11 +2373,12 @@ impl FileManagerApp {
                         let ctrl_s =
                             ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
                         if ctrl_s {
-                            commit_grid_draft(
+                            commit_xlsx_drafts(
+                                doc,
+                                *active_sheet,
                                 grid,
-                                &mut XlsxGridAdapter {
-                                    sheet: &mut doc.sheets[*active_sheet],
-                                },
+                                renaming_sheet,
+                                rename_draft,
                             );
                             match save_xlsx(path, doc) {
                                 Ok(()) => {
@@ -2348,7 +2396,13 @@ impl FileManagerApp {
                     let mut adapter = XlsxGridAdapter {
                         sheet: &mut doc.sheets[*active_sheet],
                     };
-                    if render_grid(ui, &mut adapter, grid, false) {
+                    if render_grid(
+                        ui,
+                        &mut adapter,
+                        grid,
+                        false,
+                        grid_keys_suppressed_at_frame_start || renaming_sheet.is_some(),
+                    ) {
                         reader_editor_focus = true;
                     }
                 }
@@ -2524,6 +2578,11 @@ impl FileManagerApp {
                 return;
             }
             ConfirmAction::SaveAndOpen => {
+                // Commit drafts before the dirty test so the clean
+                // branch below cannot discard a draft the user just
+                // asked to save (`save_reader` re-commits as a
+                // belt-and-suspenders no-op).
+                commit_reader_draft(&mut state);
                 if reader_is_dirty(&state) {
                     match save_reader(&mut state) {
                         Ok(()) => {
@@ -2556,6 +2615,7 @@ impl FileManagerApp {
                 close_clicked = false;
             }
             ConfirmAction::SaveAndClose => {
+                commit_reader_draft(&mut state);
                 if reader_is_dirty(&state) {
                     match save_reader(&mut state) {
                         Ok(()) => {
@@ -2939,9 +2999,16 @@ fn grid_has_dirty_draft(grid: &GridState, model: &dyn GridModel) -> bool {
     }
 }
 
-/// Commit any spreadsheet cell draft held in a Reader state into its
-/// model (close attempts and confirm-dialog saves go through here so
-/// an uncommitted draft is never silently lost).
+/// Commit every pending spreadsheet draft held in a Reader state
+/// into its model: the cell-edit draft (CSV string; XLSX `=` →
+/// formula with cached value preserved, else plain value) and, for
+/// XLSX, the sheet-rename draft. Quit/open/save consumers call this
+/// BEFORE evaluating `reader_is_dirty`, so a draft-only edit is
+/// never silently discarded without the dirty confirmation firing.
+/// Rename choice: a whitespace-only rename draft is treated as
+/// cancelling the rename (no model change); a non-empty-after-trim
+/// draft is applied verbatim (core validation surfaces on save).
+/// Either way the rename state is cleared.
 fn commit_reader_draft(state: &mut ReaderState) {
     match state {
         ReaderState::Csv { doc, grid, .. } => {
@@ -2951,12 +3018,39 @@ fn commit_reader_draft(state: &mut ReaderState) {
             doc,
             active_sheet,
             grid,
+            renaming_sheet,
+            rename_draft,
             ..
-        } if *active_sheet < doc.sheets.len() => {
-            let sheet = &mut doc.sheets[*active_sheet];
-            commit_grid_draft(grid, &mut XlsxGridAdapter { sheet });
+        } => {
+            commit_xlsx_drafts(doc, *active_sheet, grid, renaming_sheet, rename_draft);
         }
         _ => {}
+    }
+}
+
+/// Commit the grid draft into the *active* sheet's model, then the
+/// rename draft into its sheet's name (see `commit_reader_draft`
+/// for the whitespace-only-is-cancel choice). Sheet switches call
+/// this while the old sheet is still active, so the draft lands in
+/// the sheet it was typed against.
+fn commit_xlsx_drafts(
+    doc: &mut XlsxDocument,
+    active_sheet: usize,
+    grid: &mut GridState,
+    renaming_sheet: &mut Option<usize>,
+    rename_draft: &mut String,
+) {
+    if active_sheet < doc.sheets.len() {
+        let sheet = &mut doc.sheets[active_sheet];
+        commit_grid_draft(grid, &mut XlsxGridAdapter { sheet });
+    }
+    if let Some(idx) = *renaming_sheet {
+        let valid = idx < doc.sheets.len() && !rename_draft.trim().is_empty();
+        if valid {
+            doc.sheets[idx].name = rename_draft.clone();
+        }
+        *renaming_sheet = None;
+        rename_draft.clear();
     }
 }
 
@@ -3002,11 +3096,10 @@ fn apply_grid_op(op: GridOp, grid: &mut GridState, model: &mut dyn GridModel) {
             }
         }
     }
-    // Keep the selection inside the (possibly shrunk) model.
+    // Keep the selection inside the (possibly shrunk) model; an
+    // empty axis (no rows or no columns) clears it entirely.
     if model.row_count() == 0 || model.col_count() == 0 {
-        if model.row_count() == 0 {
-            grid.selected = None;
-        }
+        grid.selected = None;
     } else if let Some((row, col)) = grid.selected {
         grid.selected = Some((
             row.min(model.row_count() - 1),
@@ -3045,18 +3138,23 @@ fn column_label(col: usize) -> String {
 }
 
 /// Shared spreadsheet grid. Rows are capped at
-/// [`MAX_RENDERED_GRID_ROWS`] with a notice beyond that (inside a
-/// both-directions scroll area, so columns beyond the window scroll
-/// horizontally): `ScrollArea::show_rows` virtualisation does not
-/// compose here, because a vertically virtualised viewport cannot
-/// also scroll horizontally per aligned column while keeping the
-/// editing TextEdit mounted for the edited row. Returns whether a
-/// cell editor had focus this frame.
+/// [`MAX_RENDERED_GRID_ROWS`] rendered rows, with a notice pinned
+/// above the grid when the model has more (inside a both-directions
+/// scroll area, so columns beyond the window scroll horizontally):
+/// `ScrollArea::show_rows` virtualisation does not compose here,
+/// because a vertically virtualised viewport cannot also scroll
+/// horizontally per aligned column while keeping the editing
+/// TextEdit mounted for the edited row. `keys_suppressed` (an XLSX
+/// sheet rename is in progress) makes all grid key handling inert
+/// this frame, so a rename Enter/Esc cannot leak into a cell edit —
+/// egui `key_pressed` lasts the whole frame. Returns whether a cell
+/// editor had focus this frame.
 fn render_grid(
     ui: &mut egui::Ui,
     model: &mut dyn GridModel,
     grid: &mut GridState,
     bold_first_row: bool,
+    keys_suppressed: bool,
 ) -> bool {
     const CELL_WIDTH: f32 = 110.0;
     const CELL_HEIGHT: f32 = 20.0;
@@ -3065,8 +3163,15 @@ fn render_grid(
     let row_count = model.row_count();
     let col_count = model.col_count();
 
+    let rendered_rows = row_count.min(MAX_RENDERED_GRID_ROWS);
+    if row_count > MAX_RENDERED_GRID_ROWS {
+        ui.label(format!(
+            "Baris yang ditampilkan baru {MAX_RENDERED_GRID_ROWS} pertama dari {row_count} baris, ya."
+        ));
+    }
+
     // Enter/F2 on the selected cell starts editing it.
-    if grid.editing.is_none() {
+    if grid.editing.is_none() && !keys_suppressed {
         if let Some((row, col)) = grid.selected {
             if row < row_count && col < col_count {
                 let (enter, f2) = ui.input(|input| {
@@ -3101,7 +3206,6 @@ fn render_grid(
                 );
             }
         });
-        let rendered_rows = row_count.min(MAX_RENDERED_GRID_ROWS);
         for row in 0..rendered_rows {
             ui.horizontal(|ui| {
                 ui.add_sized(
@@ -3113,13 +3217,17 @@ fn render_grid(
                         // Keys are read before the TextEdit renders so
                         // Enter/Tab/Esc commit here, not into egui's
                         // focus traversal or single-line activation.
-                        let (enter, esc, tab) = ui.input(|input| {
-                            (
-                                input.key_pressed(egui::Key::Enter),
-                                input.key_pressed(egui::Key::Escape),
-                                input.key_pressed(egui::Key::Tab),
-                            )
-                        });
+                        let (enter, esc, tab) = if keys_suppressed {
+                            (false, false, false)
+                        } else {
+                            ui.input(|input| {
+                                (
+                                    input.key_pressed(egui::Key::Enter),
+                                    input.key_pressed(egui::Key::Escape),
+                                    input.key_pressed(egui::Key::Tab),
+                                )
+                            })
+                        };
                         let resp = ui.add(
                             egui::TextEdit::singleline(&mut grid.draft)
                                 .desired_width(CELL_WIDTH),
@@ -3139,7 +3247,10 @@ fn render_grid(
                             grid.editing = None;
                             grid.edit_focus_requested = false;
                             grid.selected = Some(if enter {
-                                ((row + 1).min(row_count - 1), col)
+                                // Clamp to rendered rows: moving to an
+                                // unrendered row would leave an invisible
+                                // selection/editing state past the cap.
+                                ((row + 1).min(rendered_rows - 1), col)
                             } else {
                                 (row, (col + 1).min(col_count - 1))
                             });
@@ -3165,11 +3276,6 @@ fn render_grid(
                     }
                 }
             });
-        }
-        if row_count > MAX_RENDERED_GRID_ROWS {
-            ui.label(format!(
-                "Baris yang ditampilkan baru {MAX_RENDERED_GRID_ROWS} pertama dari {row_count} baris, ya."
-            ));
         }
     });
     editor_focused
@@ -3855,6 +3961,160 @@ mod tests {
         }
         assert!(!reader_is_dirty(&state));
         assert!(!reader_blocks_app_close(Some(&state)));
+    }
+
+    #[test]
+    fn commit_reader_draft_commits_grid_and_rename_drafts() {
+        // CSV: a draft-only edit is model-clean until the commit step
+        // runs, then the cell changes and the predicate flips dirty.
+        let mut csv = ReaderState::Csv {
+            path: PathBuf::from("/tmp/a.csv"),
+            doc: CsvDocument {
+                rows: vec![vec!["orig".to_string()]],
+                delimiter: b',',
+            },
+            original_rows: vec![vec!["orig".to_string()]],
+            original_delimiter: b',',
+            save_error: None,
+            confirm_close: false,
+            grid: GridState {
+                selected: Some((0, 0)),
+                editing: Some((0, 0)),
+                draft: "edited".to_string(),
+                edit_focus_requested: true,
+            },
+        };
+        assert!(!reader_is_dirty(&csv));
+        commit_reader_draft(&mut csv);
+        match &csv {
+            ReaderState::Csv { doc, grid, .. } => {
+                assert_eq!(doc.rows[0][0], "edited");
+                assert_eq!(grid.editing, None);
+                assert!(grid.draft.is_empty());
+            }
+            _ => unreachable!(),
+        }
+        assert!(reader_is_dirty(&csv));
+
+        // XLSX: a `=` draft commits as formula, preserving the cached
+        // baseline value; dirty flips only after commit.
+        let sheet = XlsxSheet {
+            name: "Sheet1".to_string(),
+            rows: vec![vec![XlsxCell {
+                value: "3.5".to_string(),
+                formula: Some("=SUM(A1:A1)".to_string()),
+            }]],
+        };
+        let base = XlsxDocument {
+            sheets: vec![sheet],
+        };
+        let mut xlsx = ReaderState::Xlsx {
+            path: PathBuf::from("/tmp/a.xlsx"),
+            doc: base.clone(),
+            original: base,
+            active_sheet: 0,
+            save_error: None,
+            confirm_close: false,
+            grid: GridState {
+                selected: Some((0, 0)),
+                editing: Some((0, 0)),
+                draft: "=SUM(B1:B1)".to_string(),
+                edit_focus_requested: false,
+            },
+            renaming_sheet: None,
+            rename_draft: String::new(),
+        };
+        assert!(!reader_is_dirty(&xlsx));
+        commit_reader_draft(&mut xlsx);
+        match &xlsx {
+            ReaderState::Xlsx { doc, grid, .. } => {
+                assert_eq!(doc.sheets[0].rows[0][0].formula.as_deref(), Some("=SUM(B1:B1)"));
+                assert_eq!(doc.sheets[0].rows[0][0].value, "3.5");
+                assert_eq!(grid.editing, None);
+            }
+            _ => unreachable!(),
+        }
+        assert!(reader_is_dirty(&xlsx));
+
+        // XLSX rename draft: whitespace-only cancels (no model change,
+        // still clean, rename state cleared); a real name applies and
+        // flips dirty. The grid draft is committed against the sheet
+        // that was active when it was typed.
+        if let ReaderState::Xlsx {
+            renaming_sheet,
+            rename_draft,
+            ..
+        } = &mut xlsx
+        {
+            *renaming_sheet = Some(0);
+            *rename_draft = "   ".to_string();
+        }
+        // Restore a clean model first so the rename assertions below
+        // isolate the rename draft.
+        if let ReaderState::Xlsx { doc, original, .. } = &mut xlsx {
+            *doc = original.clone();
+        }
+        commit_reader_draft(&mut xlsx);
+        match &xlsx {
+            ReaderState::Xlsx {
+                doc,
+                renaming_sheet,
+                rename_draft,
+                ..
+            } => {
+                assert_eq!(doc.sheets[0].name, "Sheet1");
+                assert_eq!(*renaming_sheet, None);
+                assert!(rename_draft.is_empty());
+            }
+            _ => unreachable!(),
+        }
+        assert!(!reader_is_dirty(&xlsx));
+        if let ReaderState::Xlsx {
+            renaming_sheet,
+            rename_draft,
+            ..
+        } = &mut xlsx
+        {
+            *renaming_sheet = Some(0);
+            *rename_draft = "Data".to_string();
+        }
+        commit_reader_draft(&mut xlsx);
+        match &xlsx {
+            ReaderState::Xlsx { doc, .. } => assert_eq!(doc.sheets[0].name, "Data"),
+            _ => unreachable!(),
+        }
+        assert!(reader_is_dirty(&xlsx));
+    }
+
+    #[test]
+    fn apply_grid_op_clears_selection_at_zero_columns_or_rows() {
+        let mut doc = CsvDocument {
+            rows: vec![vec!["a".to_string()]],
+            delimiter: b',',
+        };
+        let mut grid = GridState {
+            selected: Some((0, 0)),
+            editing: None,
+            draft: String::new(),
+            edit_focus_requested: false,
+        };
+        apply_grid_op(GridOp::DeleteColumn, &mut grid, &mut CsvGridAdapter { doc: &mut doc });
+        assert_eq!(doc.rows[0].len(), 0);
+        assert_eq!(grid.selected, None);
+
+        let mut doc = CsvDocument {
+            rows: vec![vec!["a".to_string()]],
+            delimiter: b',',
+        };
+        let mut grid = GridState {
+            selected: Some((0, 0)),
+            editing: None,
+            draft: String::new(),
+            edit_focus_requested: false,
+        };
+        apply_grid_op(GridOp::DeleteRow, &mut grid, &mut CsvGridAdapter { doc: &mut doc });
+        assert!(doc.rows.is_empty());
+        assert_eq!(grid.selected, None);
     }
 
     #[test]
