@@ -13,6 +13,16 @@
 //! paragraph may collapse the textbox structure (same fidelity class as the
 //! hyperlink-wrapper drop above). `heading_level` and `in_table` are
 //! load-derived only; saving preserves the original structure.
+//!
+//! Formatting (`bold`/`italic`/`underline`/`font_name`/`font_size_pt`) is
+//! derived on load from the FIRST `w:r` descendant of the paragraph in
+//! document order (including runs inside hyperlink/nested content — first
+//! encountered wins, even if that run sits inside a nested textbox
+//! paragraph of the outermost paragraph). On save, a paragraph counts as
+//! changed if its text or any formatting field differs from the parsed
+//! original; for changed paragraphs the five run properties are applied
+//! wholesale from the model (a model `None`/false removes the corresponding
+//! original markup), while other `w:rPr` children are preserved.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -22,13 +32,35 @@ use quick_xml::reader::Reader;
 use quick_xml::writer::Writer;
 use quick_xml::XmlVersion;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum DocxAlignment {
+    #[default]
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
 /// One outermost `w:p` paragraph. Paragraphs nested inside another
 /// paragraph (e.g. textbox content) are folded into the enclosing
 /// paragraph's `text` and never appear as separate entries.
+#[derive(Clone, PartialEq, Debug)]
 pub struct DocxParagraph {
     pub text: String,
     pub heading_level: Option<u8>,
     pub in_table: bool,
+    /// Raw `w:pStyle/@w:val`, e.g. `"Heading1"`, `"Normal"`.
+    pub style_id: Option<String>,
+    /// From the first run's `w:rPr`.
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    /// First run `w:rFonts` `@w:ascii` (first non-empty of ascii/hAnsi).
+    pub font_name: Option<String>,
+    /// First run `w:sz/@w:val` half-points / 2.0.
+    pub font_size_pt: Option<f32>,
+    /// `w:pPr/w:jc`: both maps to Justify; absent/other maps to Left.
+    pub alignment: DocxAlignment,
 }
 
 pub struct DocxDocument {
@@ -44,8 +76,9 @@ pub fn load_docx(path: &Path) -> Result<DocxDocument, String> {
     Ok(DocxDocument { paragraphs })
 }
 
-/// Save edited paragraph texts in place. `heading_level`/`in_table` are
-/// ignored on save (the original structure is preserved). `\r` and `\r\n`
+/// Save edited paragraphs in place. `heading_level`/`in_table` are
+/// ignored on save (the original structure is preserved); the formatting
+/// fields are applied to changed paragraphs (see module docs). `\r` and `\r\n`
 /// in edited text are normalized to a single `\n` on reload. Edited text
 /// containing XML-1.0-invalid characters is rejected before anything is
 /// written.
@@ -226,11 +259,132 @@ fn style_attr(e: &BytesStart) -> Option<String> {
     }
 }
 
+fn attr_val(e: &BytesStart, name: &str) -> Option<String> {
+    match e.try_get_attribute(name) {
+        Ok(Some(attr)) => match attr.normalized_value(XmlVersion::Implicit1_0) {
+            Ok(v) => Some(v.into_owned()),
+            Err(_) => Some(attr.value.into_owned()),
+        },
+        _ => None,
+    }
+}
+
+fn alignment_from_val(val: &str) -> DocxAlignment {
+    match val {
+        "center" => DocxAlignment::Center,
+        "right" => DocxAlignment::Right,
+        "both" => DocxAlignment::Justify,
+        _ => DocxAlignment::Left,
+    }
+}
+
+fn alignment_to_val(alignment: DocxAlignment) -> &'static str {
+    match alignment {
+        DocxAlignment::Left => "left",
+        DocxAlignment::Center => "center",
+        DocxAlignment::Right => "right",
+        DocxAlignment::Justify => "both",
+    }
+}
+
+/// `w:b`/`w:i` toggle: absent `@w:val` is true; false-ish values are off.
+fn toggle_is_on(e: &BytesStart) -> bool {
+    match style_attr(e) {
+        None => true,
+        Some(v) => !matches!(v.as_str(), "false" | "0" | "off" | "none"),
+    }
+}
+
+fn underline_is_on(e: &BytesStart) -> bool {
+    match style_attr(e) {
+        None => true,
+        Some(v) => v != "none",
+    }
+}
+
+fn font_name_from_rfonts(e: &BytesStart) -> Option<String> {
+    for name in ["w:ascii", "w:hAnsi"] {
+        if let Some(v) = attr_val(e, name) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn font_size_from_sz(e: &BytesStart) -> Option<f32> {
+    style_attr(e)?.parse::<f32>().ok().map(|hp| hp / 2.0)
+}
+
 struct ParaBuilder {
     text: String,
     heading_level: Option<u8>,
     in_table: bool,
     in_text: usize,
+    style_id: Option<String>,
+    alignment: DocxAlignment,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    font_name: Option<String>,
+    font_size_pt: Option<f32>,
+    first_run_seen: bool,
+    in_first_run: bool,
+    /// `w:r` nesting depth inside the first run (textbox runs can nest).
+    first_run_r_depth: usize,
+    first_rpr_seen: bool,
+    in_first_rpr: bool,
+}
+
+impl ParaBuilder {
+    fn new(in_table: bool) -> Self {
+        Self {
+            text: String::new(),
+            heading_level: None,
+            in_table,
+            in_text: 0,
+            style_id: None,
+            alignment: DocxAlignment::Left,
+            bold: false,
+            italic: false,
+            underline: false,
+            font_name: None,
+            font_size_pt: None,
+            first_run_seen: false,
+            in_first_run: false,
+            first_run_r_depth: 0,
+            first_rpr_seen: false,
+            in_first_rpr: false,
+        }
+    }
+
+    fn into_paragraph(self) -> DocxParagraph {
+        DocxParagraph {
+            text: self.text,
+            heading_level: self.heading_level,
+            in_table: self.in_table,
+            style_id: self.style_id,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            font_name: self.font_name,
+            font_size_pt: self.font_size_pt,
+            alignment: self.alignment,
+        }
+    }
+
+    /// Record a direct child of the first run's `w:rPr`.
+    fn apply_rpr_child(&mut self, name: &str, e: &BytesStart) {
+        match name {
+            "w:b" => self.bold = toggle_is_on(e),
+            "w:i" => self.italic = toggle_is_on(e),
+            "w:u" => self.underline = underline_is_on(e),
+            "w:rFonts" => self.font_name = font_name_from_rfonts(e),
+            "w:sz" => self.font_size_pt = font_size_from_sz(e),
+            _ => {}
+        }
+    }
 }
 
 fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, String> {
@@ -259,12 +413,7 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
                     "w:tbl" => table_depth += 1,
                     "w:p" => {
                         if p_depth == 0 {
-                            stack.push(ParaBuilder {
-                                text: String::new(),
-                                heading_level: None,
-                                in_table: table_depth > 0,
-                                in_text: 0,
-                            });
+                            stack.push(ParaBuilder::new(table_depth > 0));
                         }
                         p_depth += 1;
                     }
@@ -276,8 +425,51 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
                                 {
                                     if let Some(val) = style_attr(&e) {
                                         para.heading_level = heading_level_from_style(&val);
+                                        para.style_id = Some(val);
                                     }
                                 }
+                            }
+                        }
+                    }
+                    "w:jc" => {
+                        if p_depth == 1 {
+                            if let Some(para) = stack.last_mut() {
+                                let n = elements.len();
+                                if n >= 2 && elements[n - 1] == "w:pPr" && elements[n - 2] == "w:p"
+                                {
+                                    if let Some(val) = style_attr(&e) {
+                                        para.alignment = alignment_from_val(&val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "w:r" => {
+                        if let Some(para) = stack.last_mut() {
+                            if !para.first_run_seen {
+                                para.first_run_seen = true;
+                                para.in_first_run = true;
+                                para.first_run_r_depth = 1;
+                            } else if para.in_first_run {
+                                para.first_run_r_depth += 1;
+                            }
+                        }
+                    }
+                    "w:rPr" => {
+                        if let Some(para) = stack.last_mut() {
+                            if para.in_first_run
+                                && para.first_run_r_depth == 1
+                                && !para.first_rpr_seen
+                            {
+                                para.first_rpr_seen = true;
+                                para.in_first_rpr = true;
+                            }
+                        }
+                    }
+                    "w:b" | "w:i" | "w:u" | "w:rFonts" | "w:sz" => {
+                        if let Some(para) = stack.last_mut() {
+                            if para.in_first_rpr {
+                                para.apply_rpr_child(&name, &e);
                             }
                         }
                     }
@@ -305,11 +497,7 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
                 match name.as_str() {
                     "w:p" => {
                         if p_depth == 0 {
-                            paragraphs.push(DocxParagraph {
-                                text: String::new(),
-                                heading_level: None,
-                                in_table: table_depth > 0,
-                            });
+                            paragraphs.push(ParaBuilder::new(table_depth > 0).into_paragraph());
                         }
                     }
                     "w:pStyle" => {
@@ -320,8 +508,43 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
                                 {
                                     if let Some(val) = style_attr(&e) {
                                         para.heading_level = heading_level_from_style(&val);
+                                        para.style_id = Some(val);
                                     }
                                 }
+                            }
+                        }
+                    }
+                    "w:jc" => {
+                        if p_depth == 1 {
+                            if let Some(para) = stack.last_mut() {
+                                let n = elements.len();
+                                if n >= 2 && elements[n - 1] == "w:pPr" && elements[n - 2] == "w:p"
+                                {
+                                    if let Some(val) = style_attr(&e) {
+                                        para.alignment = alignment_from_val(&val);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "w:r" => {
+                        if let Some(para) = stack.last_mut() {
+                            if !para.first_run_seen {
+                                para.first_run_seen = true;
+                            }
+                        }
+                    }
+                    "w:rPr" => {
+                        if let Some(para) = stack.last_mut() {
+                            if para.in_first_run && para.first_run_r_depth == 1 {
+                                para.first_rpr_seen = true;
+                            }
+                        }
+                    }
+                    "w:b" | "w:i" | "w:u" | "w:rFonts" | "w:sz" => {
+                        if let Some(para) = stack.last_mut() {
+                            if para.in_first_rpr {
+                                para.apply_rpr_child(&name, &e);
                             }
                         }
                     }
@@ -387,6 +610,22 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
             Event::End(e) => {
                 let name = e.name().as_ref().to_string();
                 match name.as_str() {
+                    "w:rPr" => {
+                        if let Some(para) = stack.last_mut() {
+                            para.in_first_rpr = false;
+                        }
+                    }
+                    "w:r" => {
+                        if let Some(para) = stack.last_mut() {
+                            if para.in_first_run {
+                                para.first_run_r_depth = para.first_run_r_depth.saturating_sub(1);
+                                if para.first_run_r_depth == 0 {
+                                    para.in_first_run = false;
+                                    para.in_first_rpr = false;
+                                }
+                            }
+                        }
+                    }
                     "w:tbl" => table_depth = table_depth.saturating_sub(1),
                     "w:t" => {
                         if let Some(para) = stack.last_mut() {
@@ -408,11 +647,7 @@ fn parse_document_xml(xml: &str, path: &Path) -> Result<Vec<DocxParagraph>, Stri
                                     path.display()
                                 ));
                             };
-                            paragraphs.push(DocxParagraph {
-                                text: para.text,
-                                heading_level: para.heading_level,
-                                in_table: para.in_table,
-                            });
+                            paragraphs.push(para.into_paragraph());
                         }
                     }
                     _ => {}
@@ -501,10 +736,20 @@ enum CopyState {
     /// until the outermost `w:p` ends. `nested_p` counts nested `w:p`
     /// starts (e.g. textbox paragraphs) still open inside it.
     Verbatim { nested_p: usize },
-    /// Copying a preserved subtree (w:pPr or first run's w:rPr) verbatim.
-    Copying { depth: usize },
+    /// Copying `w:pPr` with style/jc adjustments. `skip_depth` > 0 while
+    /// dropping a removed `w:pStyle` subtree; `jc_seen` records whether a
+    /// `w:jc` was already written (insert one on close if needed).
+    CopyingPPr {
+        depth: usize,
+        skip_depth: usize,
+        jc_seen: bool,
+    },
+    /// Copying the first run's `w:rPr`, dropping the five modelled
+    /// properties (re-inserted from the model on close); other children
+    /// pass through untouched.
+    CopyingRPr { depth: usize, skip_depth: usize },
     /// Inside a paragraph, before its first `<w:r>`.
-    BeforeFirstRun,
+    BeforeFirstRun { ppr_seen: bool },
     /// Inside the first `<w:r>`, looking for its w:rPr.
     InFirstRun { depth: usize },
     /// First run located; skipping everything until the paragraph ends.
@@ -512,19 +757,135 @@ enum CopyState {
     SkippingRest { nested_p: usize, run_open: bool },
 }
 
+fn para_changed(edited: &DocxParagraph, orig: &DocxParagraph) -> bool {
+    edited.text != orig.text
+        || edited.bold != orig.bold
+        || edited.italic != orig.italic
+        || edited.underline != orig.underline
+        || edited.font_name != orig.font_name
+        || edited.font_size_pt != orig.font_size_pt
+        || edited.alignment != orig.alignment
+        || edited.style_id != orig.style_id
+}
+
+fn needs_rpr_insert(p: &DocxParagraph) -> bool {
+    p.bold
+        || p.italic
+        || p.underline
+        || p.font_name.as_deref().is_some_and(|s| !s.is_empty())
+        || p.font_size_pt.is_some_and(|pt| pt > 0.0)
+}
+
+fn empty_with_val<'a>(name: &'static str, val: &'a str) -> BytesStart<'a> {
+    let mut e = BytesStart::new(name);
+    e.push_attribute(("w:val", val));
+    e
+}
+
+/// Emit the modelled run-property elements (b/i/u/rFonts/sz/szCs) that
+/// belong inside a `w:rPr`. Callers strip any originals first (wholesale
+/// application for changed paragraphs; see module docs).
+fn emit_rpr_model_elements(
+    writer: &mut Writer<Vec<u8>>,
+    p: &DocxParagraph,
+    path: &Path,
+) -> Result<(), String> {
+    let write_empty = |writer: &mut Writer<Vec<u8>>, e: BytesStart<'_>| {
+        writer
+            .write_event(Event::Empty(e))
+            .map_err(|er| write_io_err(er, path))
+    };
+    if p.bold {
+        write_empty(writer, BytesStart::new("w:b"))?;
+    }
+    if p.italic {
+        write_empty(writer, BytesStart::new("w:i"))?;
+    }
+    if p.underline {
+        write_empty(writer, empty_with_val("w:u", "single"))?;
+    }
+    if let Some(name) = p.font_name.as_deref().filter(|s| !s.is_empty()) {
+        let mut e = BytesStart::new("w:rFonts");
+        e.push_attribute(("w:ascii", name));
+        e.push_attribute(("w:hAnsi", name));
+        write_empty(writer, e)?;
+    }
+    if let Some(pt) = p.font_size_pt.filter(|pt| *pt > 0.0) {
+        let val = format!("{}", (f64::from(pt) * 2.0).round() as i64);
+        write_empty(writer, empty_with_val("w:sz", &val))?;
+        write_empty(writer, empty_with_val("w:szCs", &val))?;
+    }
+    Ok(())
+}
+
+fn emit_rpr_element(
+    writer: &mut Writer<Vec<u8>>,
+    p: &DocxParagraph,
+    path: &Path,
+) -> Result<(), String> {
+    writer
+        .write_event(Event::Start(BytesStart::new("w:rPr")))
+        .map_err(|e| write_io_err(e, path))?;
+    emit_rpr_model_elements(writer, p, path)?;
+    writer
+        .write_event(Event::End(BytesStart::new("w:rPr").to_end()))
+        .map_err(|e| write_io_err(e, path))?;
+    Ok(())
+}
+
+/// A synthesized `<w:r>` carrying the edited text and, when the model
+/// needs any run formatting inserted, a leading `w:rPr`.
 fn emit_replacement_run(
     writer: &mut Writer<Vec<u8>>,
-    text: &str,
+    p: &DocxParagraph,
     path: &Path,
 ) -> Result<(), String> {
     writer
         .write_event(Event::Start(BytesStart::new("w:r")))
         .map_err(|e| write_io_err(e, path))?;
-    emit_text_content(writer, text, path)?;
+    if needs_rpr_insert(p) {
+        emit_rpr_element(writer, p, path)?;
+    }
+    emit_text_content(writer, &p.text, path)?;
     writer
         .write_event(Event::End(BytesStart::new("w:r").to_end()))
         .map_err(|e| write_io_err(e, path))?;
     Ok(())
+}
+
+/// Create a `w:pPr` containing only the changed style/alignment parts.
+fn emit_created_ppr(
+    writer: &mut Writer<Vec<u8>>,
+    edited: &DocxParagraph,
+    orig: &DocxParagraph,
+    path: &Path,
+) -> Result<(), String> {
+    writer
+        .write_event(Event::Start(BytesStart::new("w:pPr")))
+        .map_err(|e| write_io_err(e, path))?;
+    if edited.style_id != orig.style_id {
+        if let Some(s) = edited.style_id.as_deref() {
+            writer
+                .write_event(Event::Empty(empty_with_val("w:pStyle", s)))
+                .map_err(|e| write_io_err(e, path))?;
+        }
+    }
+    if edited.alignment != orig.alignment {
+        writer
+            .write_event(Event::Empty(empty_with_val(
+                "w:jc",
+                alignment_to_val(edited.alignment),
+            )))
+            .map_err(|e| write_io_err(e, path))?;
+    }
+    writer
+        .write_event(Event::End(BytesStart::new("w:pPr").to_end()))
+        .map_err(|e| write_io_err(e, path))?;
+    Ok(())
+}
+
+fn ppr_change_needed(edited: &DocxParagraph, orig: &DocxParagraph) -> bool {
+    edited.style_id != orig.style_id || edited.alignment != orig.alignment
 }
 
 fn transform_document_xml(
@@ -533,16 +894,20 @@ fn transform_document_xml(
     original: &[DocxParagraph],
     path: &Path,
 ) -> Result<Vec<u8>, String> {
-    // A paragraph whose edited text equals its original text is copied
-    // through verbatim (unlike a changed paragraph, which collapses to
-    // its first run). Both vectors were validated to the same length in
-    // `save_docx` against the pre-parsed original.
+    // A paragraph whose edited text AND formatting equal the original is
+    // copied through verbatim (unlike a changed paragraph, which collapses
+    // to its first run with modelled formatting applied). Both vectors
+    // were validated to the same length in `save_docx` against the
+    // pre-parsed original.
     let is_unchanged = |idx: usize| -> bool {
         match (paragraphs.get(idx), original.get(idx)) {
-            (Some(edited), Some(orig)) => edited.text == orig.text,
+            (Some(edited), Some(orig)) => !para_changed(edited, orig),
             _ => false,
         }
     };
+    // Run properties stripped from a changed paragraph's first-run rPr
+    // and re-inserted from the model (other rPr children preserved).
+    const STRIPPED_RPR: [&str; 6] = ["w:b", "w:i", "w:u", "w:rFonts", "w:sz", "w:szCs"];
     let malformed = |detail: &str| {
         format!(
             "malformed XML in {DOCUMENT_ENTRY} of {}: {detail}",
@@ -578,7 +943,7 @@ fn transform_document_xml(
                             state = Some(if is_unchanged(para_index) {
                                 CopyState::Verbatim { nested_p: 0 }
                             } else {
-                                CopyState::BeforeFirstRun
+                                CopyState::BeforeFirstRun { ppr_seen: false }
                             });
                             para_index += 1;
                         } else {
@@ -595,18 +960,104 @@ fn transform_document_xml(
                             .write_event(Event::Start(e))
                             .map_err(|er| write_io_err(er, path))?;
                     }
-                    Some(CopyState::Copying { depth }) => {
-                        writer
-                            .write_event(Event::Start(e))
-                            .map_err(|er| write_io_err(er, path))?;
-                        *depth += 1;
+                    Some(CopyState::CopyingPPr {
+                        depth,
+                        skip_depth,
+                        jc_seen,
+                    }) => {
+                        if *skip_depth > 0 {
+                            *skip_depth += 1;
+                            *depth += 1;
+                        } else if name == "w:pStyle"
+                            && paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| {
+                                    ed.style_id != orig.style_id && ed.style_id.is_none()
+                                })
+                        {
+                            // Style removal: drop the whole pStyle subtree.
+                            *skip_depth = 1;
+                            *depth += 1;
+                        } else {
+                            if name == "w:jc" {
+                                *jc_seen = true;
+                            }
+                            let style_diff = paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| ed.style_id != orig.style_id);
+                            let align_diff = paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| ed.alignment != orig.alignment);
+                            if name == "w:pStyle" && style_diff {
+                                let s = paragraphs
+                                    .get(para_index - 1)
+                                    .and_then(|ed| ed.style_id.as_deref())
+                                    .unwrap_or("");
+                                writer
+                                    .write_event(Event::Start(empty_with_val("w:pStyle", s)))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            } else if name == "w:jc" && align_diff {
+                                let v = paragraphs
+                                    .get(para_index - 1)
+                                    .map(|ed| alignment_to_val(ed.alignment))
+                                    .unwrap_or("left");
+                                writer
+                                    .write_event(Event::Start(empty_with_val("w:jc", v)))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            } else {
+                                writer
+                                    .write_event(Event::Start(e))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            }
+                            *depth += 1;
+                        }
                     }
-                    Some(CopyState::BeforeFirstRun) => {
+                    Some(CopyState::CopyingRPr { depth, skip_depth }) => {
+                        if *skip_depth > 0 {
+                            *skip_depth += 1;
+                            *depth += 1;
+                        } else if STRIPPED_RPR.contains(&name.as_str()) {
+                            *skip_depth = 1;
+                            *depth += 1;
+                        } else {
+                            writer
+                                .write_event(Event::Start(e))
+                                .map_err(|er| write_io_err(er, path))?;
+                            *depth += 1;
+                        }
+                    }
+                    Some(CopyState::BeforeFirstRun { .. }) => {
                         if name == "w:pPr" {
                             writer
                                 .write_event(Event::Start(e))
                                 .map_err(|er| write_io_err(er, path))?;
-                            state = Some(CopyState::Copying { depth: 1 });
+                            // Insert a new pStyle as first child of pPr when
+                            // the original had none (style_id None on load).
+                            let insert_style = paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| {
+                                    ed.style_id != orig.style_id
+                                        && orig.style_id.is_none()
+                                        && ed.style_id.is_some()
+                                });
+                            if insert_style {
+                                let s = paragraphs
+                                    .get(para_index - 1)
+                                    .and_then(|ed| ed.style_id.as_deref())
+                                    .unwrap_or("");
+                                writer
+                                    .write_event(Event::Empty(empty_with_val("w:pStyle", s)))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            }
+                            state = Some(CopyState::CopyingPPr {
+                                depth: 1,
+                                skip_depth: 0,
+                                jc_seen: false,
+                            });
                         } else if name == "w:r" {
                             writer
                                 .write_event(Event::Start(e))
@@ -620,7 +1071,10 @@ fn transform_document_xml(
                             writer
                                 .write_event(Event::Start(e))
                                 .map_err(|er| write_io_err(er, path))?;
-                            state = Some(CopyState::Copying { depth: 1 });
+                            state = Some(CopyState::CopyingRPr {
+                                depth: 1,
+                                skip_depth: 0,
+                            });
                         } else {
                             *depth += 1;
                         }
@@ -643,15 +1097,18 @@ fn transform_document_xml(
                             para_index += 1;
                         } else if name == "w:p" {
                             // Expand <w:p/> so the edited text has a home.
-                            let text = paragraphs
-                                .get(para_index)
-                                .map(|p| p.text.as_str())
-                                .unwrap_or("");
+                            let edited = paragraphs.get(para_index);
+                            let orig = original.get(para_index);
                             writer
                                 .write_event(Event::Start(e.clone()))
                                 .map_err(|er| write_io_err(er, path))?;
-                            if !text.is_empty() {
-                                emit_replacement_run(&mut writer, text, path)?;
+                            if let (Some(ed), Some(orig)) = (edited, orig) {
+                                if ppr_change_needed(ed, orig) {
+                                    emit_created_ppr(&mut writer, ed, orig, path)?;
+                                }
+                                if !ed.text.is_empty() || needs_rpr_insert(ed) {
+                                    emit_replacement_run(&mut writer, ed, path)?;
+                                }
                             }
                             writer
                                 .write_event(Event::End(e.to_end()))
@@ -663,23 +1120,118 @@ fn transform_document_xml(
                                 .map_err(|er| write_io_err(er, path))?;
                         }
                     }
-                    Some(CopyState::Verbatim { .. } | CopyState::Copying { .. }) => {
+                    Some(CopyState::Verbatim { .. }) => {
                         writer
                             .write_event(Event::Empty(e))
                             .map_err(|er| write_io_err(er, path))?;
                     }
-                    Some(CopyState::BeforeFirstRun) => {
-                        if name == "w:pPr" {
+                    Some(CopyState::CopyingPPr {
+                        skip_depth,
+                        jc_seen,
+                        ..
+                    }) => {
+                        if *skip_depth > 0 {
+                            // inside a removed pStyle subtree: drop
+                        } else if name == "w:pStyle"
+                            && paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| {
+                                    ed.style_id != orig.style_id && ed.style_id.is_none()
+                                })
+                        {
+                            // style removal: drop empty pStyle
+                        } else if name == "w:jc" {
+                            *jc_seen = true;
+                            let align_diff = paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| ed.alignment != orig.alignment);
+                            if align_diff {
+                                let v = paragraphs
+                                    .get(para_index - 1)
+                                    .map(|ed| alignment_to_val(ed.alignment))
+                                    .unwrap_or("left");
+                                writer
+                                    .write_event(Event::Empty(empty_with_val("w:jc", v)))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            } else {
+                                writer
+                                    .write_event(Event::Empty(e))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            }
+                        } else if name == "w:pStyle"
+                            && paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| ed.style_id != orig.style_id)
+                        {
+                            let s = paragraphs
+                                .get(para_index - 1)
+                                .and_then(|ed| ed.style_id.as_deref())
+                                .unwrap_or("");
+                            writer
+                                .write_event(Event::Empty(empty_with_val("w:pStyle", s)))
+                                .map_err(|er| write_io_err(er, path))?;
+                        } else {
                             writer
                                 .write_event(Event::Empty(e))
                                 .map_err(|er| write_io_err(er, path))?;
+                        }
+                    }
+                    Some(CopyState::CopyingRPr { skip_depth, .. }) => {
+                        if *skip_depth == 0 && !STRIPPED_RPR.contains(&name.as_str()) {
+                            writer
+                                .write_event(Event::Empty(e))
+                                .map_err(|er| write_io_err(er, path))?;
+                        }
+                    }
+                    Some(CopyState::BeforeFirstRun { ppr_seen }) => {
+                        if name == "w:pPr" {
+                            *ppr_seen = true;
+                            let needs = paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| ppr_change_needed(ed, orig));
+                            if needs {
+                                // Expand <w:pPr/> to hold inserted children.
+                                writer
+                                    .write_event(Event::Start(e.clone()))
+                                    .map_err(|er| write_io_err(er, path))?;
+                                let ed = paragraphs.get(para_index - 1);
+                                let orig = original.get(para_index - 1);
+                                if let (Some(ed), Some(orig)) = (ed, orig) {
+                                    if ed.style_id != orig.style_id {
+                                        if let Some(s) = ed.style_id.as_deref() {
+                                            writer
+                                                .write_event(Event::Empty(empty_with_val(
+                                                    "w:pStyle", s,
+                                                )))
+                                                .map_err(|er| write_io_err(er, path))?;
+                                        }
+                                    }
+                                    if ed.alignment != orig.alignment {
+                                        writer
+                                            .write_event(Event::Empty(empty_with_val(
+                                                "w:jc",
+                                                alignment_to_val(ed.alignment),
+                                            )))
+                                            .map_err(|er| write_io_err(er, path))?;
+                                    }
+                                }
+                                writer
+                                    .write_event(Event::End(e.to_end()))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            } else {
+                                writer
+                                    .write_event(Event::Empty(e))
+                                    .map_err(|er| write_io_err(er, path))?;
+                            }
                         } else if name == "w:r" {
                             // First run is empty: emit the replacement run.
-                            let text = paragraphs
-                                .get(para_index - 1)
-                                .map(|p| p.text.as_str())
-                                .unwrap_or("");
-                            emit_replacement_run(&mut writer, text, path)?;
+                            if let Some(ed) = paragraphs.get(para_index - 1) {
+                                emit_replacement_run(&mut writer, ed, path)?;
+                            }
                             state = Some(CopyState::SkippingRest {
                                 nested_p: 0,
                                 run_open: false,
@@ -688,14 +1240,20 @@ fn transform_document_xml(
                     }
                     Some(CopyState::InFirstRun { .. }) => {
                         if name == "w:rPr" {
+                            // Expand <w:rPr/> so modelled formatting fits.
                             writer
-                                .write_event(Event::Empty(e))
+                                .write_event(Event::Start(e.clone()))
                                 .map_err(|er| write_io_err(er, path))?;
-                            let text = paragraphs
-                                .get(para_index - 1)
-                                .map(|p| p.text.as_str())
-                                .unwrap_or("");
-                            emit_text_content(&mut writer, text, path)?;
+                            if let Some(ed) = paragraphs.get(para_index - 1) {
+                                emit_rpr_model_elements(&mut writer, ed, path)?;
+                            }
+                            writer
+                                .write_event(Event::End(e.to_end()))
+                                .map_err(|er| write_io_err(er, path))?;
+                            if let Some(ed) = paragraphs.get(para_index - 1) {
+                                let text = ed.text.clone();
+                                emit_text_content(&mut writer, &text, path)?;
+                            }
                             state = Some(CopyState::SkippingRest {
                                 nested_p: 0,
                                 run_open: true,
@@ -725,38 +1283,81 @@ fn transform_document_xml(
                             }
                         }
                     }
-                    Some(CopyState::Copying { depth }) => {
-                        writer
-                            .write_event(Event::End(e))
-                            .map_err(|er| write_io_err(er, path))?;
-                        *depth = depth.saturating_sub(1);
-                        if *depth == 0 {
-                            // The copied subtree root tells us what is due:
-                            // w:rPr means the first run's content follows,
-                            // w:pPr means we still await the first run.
-                            state = match name.as_str() {
-                                "w:rPr" => Some(CopyState::SkippingRest {
-                                    nested_p: 0,
-                                    run_open: true,
-                                }),
-                                _ => Some(CopyState::BeforeFirstRun),
-                            };
-                            if name == "w:rPr" {
-                                let text = paragraphs
+                    Some(CopyState::CopyingPPr {
+                        depth,
+                        skip_depth,
+                        jc_seen,
+                    }) => {
+                        if *skip_depth > 0 {
+                            *skip_depth -= 1;
+                            *depth = depth.saturating_sub(1);
+                        } else if name == "w:pPr" && *depth == 1 {
+                            // Append jc as last child of pPr if none seen
+                            // (Word tolerance acceptable; see task notes).
+                            let align_diff = paragraphs
+                                .get(para_index - 1)
+                                .zip(original.get(para_index - 1))
+                                .is_some_and(|(ed, orig)| ed.alignment != orig.alignment);
+                            if align_diff && !*jc_seen {
+                                let v = paragraphs
                                     .get(para_index - 1)
-                                    .map(|p| p.text.as_str())
-                                    .unwrap_or("");
-                                emit_text_content(&mut writer, text, path)?;
+                                    .map(|ed| alignment_to_val(ed.alignment))
+                                    .unwrap_or("left");
+                                writer
+                                    .write_event(Event::Empty(empty_with_val("w:jc", v)))
+                                    .map_err(|er| write_io_err(er, path))?;
                             }
+                            writer
+                                .write_event(Event::End(e))
+                                .map_err(|er| write_io_err(er, path))?;
+                            state = Some(CopyState::BeforeFirstRun { ppr_seen: true });
+                        } else {
+                            writer
+                                .write_event(Event::End(e))
+                                .map_err(|er| write_io_err(er, path))?;
+                            *depth = depth.saturating_sub(1);
                         }
                     }
-                    Some(CopyState::BeforeFirstRun) => {
+                    Some(CopyState::CopyingRPr { depth, skip_depth }) => {
+                        if *skip_depth > 0 {
+                            *skip_depth -= 1;
+                            *depth = depth.saturating_sub(1);
+                        } else if name == "w:rPr" && *depth == 1 {
+                            if let Some(ed) = paragraphs.get(para_index - 1) {
+                                emit_rpr_model_elements(&mut writer, ed, path)?;
+                            }
+                            writer
+                                .write_event(Event::End(e))
+                                .map_err(|er| write_io_err(er, path))?;
+                            state = Some(CopyState::SkippingRest {
+                                nested_p: 0,
+                                run_open: true,
+                            });
+                            if let Some(ed) = paragraphs.get(para_index - 1) {
+                                let text = ed.text.clone();
+                                emit_text_content(&mut writer, &text, path)?;
+                            }
+                        } else {
+                            writer
+                                .write_event(Event::End(e))
+                                .map_err(|er| write_io_err(er, path))?;
+                            *depth = depth.saturating_sub(1);
+                        }
+                    }
+                    Some(CopyState::BeforeFirstRun { ppr_seen }) => {
                         if name == "w:p" {
-                            let text = paragraphs
-                                .get(para_index - 1)
-                                .map(|p| p.text.as_str())
-                                .unwrap_or("");
-                            emit_replacement_run(&mut writer, text, path)?;
+                            let ed = paragraphs.get(para_index - 1);
+                            let orig = original.get(para_index - 1);
+                            if !*ppr_seen {
+                                if let (Some(ed), Some(orig)) = (ed, orig) {
+                                    if ppr_change_needed(ed, orig) {
+                                        emit_created_ppr(&mut writer, ed, orig, path)?;
+                                    }
+                                }
+                            }
+                            if let Some(ed) = ed {
+                                emit_replacement_run(&mut writer, ed, path)?;
+                            }
                             writer
                                 .write_event(Event::End(e))
                                 .map_err(|er| write_io_err(er, path))?;
@@ -767,22 +1368,24 @@ fn transform_document_xml(
                         if name == "w:p" && *depth == 1 {
                             // First run never closed before paragraph end
                             // (malformed nesting): close replacement run.
-                            let text = paragraphs
-                                .get(para_index - 1)
-                                .map(|p| p.text.as_str())
-                                .unwrap_or("");
-                            emit_replacement_run(&mut writer, text, path)?;
+                            if let Some(ed) = paragraphs.get(para_index - 1) {
+                                emit_replacement_run(&mut writer, ed, path)?;
+                            }
                             writer
                                 .write_event(Event::End(e))
                                 .map_err(|er| write_io_err(er, path))?;
                             state = None;
                         } else if name == "w:r" && *depth == 1 {
-                            // First run had no rPr: emit content inside it.
-                            let text = paragraphs
-                                .get(para_index - 1)
-                                .map(|p| p.text.as_str())
-                                .unwrap_or("");
-                            emit_text_content(&mut writer, text, path)?;
+                            // First run had no rPr: create one as its first
+                            // (output) child if formatting needs inserting,
+                            // then emit content inside the run.
+                            if let Some(ed) = paragraphs.get(para_index - 1) {
+                                if needs_rpr_insert(ed) {
+                                    emit_rpr_element(&mut writer, ed, path)?;
+                                }
+                                let text = ed.text.clone();
+                                emit_text_content(&mut writer, &text, path)?;
+                            }
                             writer
                                 .write_event(Event::End(e))
                                 .map_err(|er| write_io_err(er, path))?;
@@ -821,7 +1424,15 @@ fn transform_document_xml(
                             .write_event(other.borrow())
                             .map_err(|er| write_io_err(er, path))?;
                     }
-                    Some(CopyState::Verbatim { .. } | CopyState::Copying { .. }) => {
+                    Some(CopyState::Verbatim { .. }) => {
+                        writer
+                            .write_event(other.borrow())
+                            .map_err(|er| write_io_err(er, path))?;
+                    }
+                    Some(
+                        CopyState::CopyingPPr { skip_depth, .. }
+                        | CopyState::CopyingRPr { skip_depth, .. },
+                    ) if *skip_depth == 0 => {
                         writer
                             .write_event(other.borrow())
                             .map_err(|er| write_io_err(er, path))?;
@@ -1123,6 +1734,123 @@ mod tests {
             xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t>boldtail</w:t></w:r>"),
             "unchanged paragraph's second-run bold markup lost: {xml}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_derives_paragraph_formatting_from_first_run_and_ppr() {
+        let dir = temp_dir("fmtload");
+        let path = dir.join("fmtload.docx");
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/><w:jc w:val=\"center\"/></w:pPr>",
+                "<w:r><w:rPr><w:b/><w:i w:val=\"false\"/><w:u w:val=\"single\"/>",
+                "<w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/>",
+                "<w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr><w:t>Formatted</w:t></w:r>",
+                "<w:r><w:t> tail</w:t></w:r></w:p>",
+                "<w:p><w:r><w:t>Plain</w:t></w:r></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs.len(), 2);
+        let p = &doc.paragraphs[0];
+        assert_eq!(p.style_id.as_deref(), Some("Heading1"));
+        assert_eq!(p.alignment, DocxAlignment::Center);
+        assert!(p.bold);
+        assert!(!p.italic);
+        assert!(p.underline);
+        assert_eq!(p.font_name.as_deref(), Some("Consolas"));
+        assert_eq!(p.font_size_pt, Some(14.0));
+        assert_eq!(p.heading_level, Some(1));
+        // No pPr/rPr: documented defaults.
+        let q = &doc.paragraphs[1];
+        assert_eq!(q.style_id, None);
+        assert_eq!(q.alignment, DocxAlignment::Left);
+        assert!(!q.bold && !q.italic && !q.underline);
+        assert_eq!(q.font_name, None);
+        assert_eq!(q.font_size_pt, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_formatting_round_trip_fmt_only_change_not_verbatim() {
+        let dir = temp_dir("fmtsave");
+        let path = dir.join("fmtsave.docx");
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:r><w:t>Plain </w:t></w:r>",
+                "<w:r><w:rPr><w:b/></w:rPr><w:t>boldtail</w:t></w:r></w:p>",
+                "<w:p><w:pPr><w:pStyle w:val=\"Heading1\"/><w:jc w:val=\"center\"/></w:pPr>",
+                "<w:r><w:rPr><w:b/><w:color w:val=\"FF0000\"/></w:rPr><w:t>To format</w:t></w:r>",
+                "<w:r><w:t> second</w:t></w:r></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs.len(), 2);
+        assert!(doc.paragraphs[1].bold);
+        assert_eq!(doc.paragraphs[1].alignment, DocxAlignment::Center);
+        // Format-only mutation of paragraph 1 (text untouched).
+        doc.paragraphs[1].bold = false;
+        doc.paragraphs[1].italic = true;
+        doc.paragraphs[1].underline = true;
+        doc.paragraphs[1].font_name = Some("Arial".to_string());
+        doc.paragraphs[1].font_size_pt = Some(16.0);
+        doc.paragraphs[1].alignment = DocxAlignment::Right;
+        doc.paragraphs[1].style_id = Some("Heading2".to_string());
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let reloaded = load_docx(&path).unwrap();
+        let p = &reloaded.paragraphs[1];
+        assert_eq!(p.text, "To format second");
+        assert!(!p.bold);
+        assert!(p.italic);
+        assert!(p.underline);
+        assert_eq!(p.font_name.as_deref(), Some("Arial"));
+        assert_eq!(p.font_size_pt, Some(16.0));
+        assert_eq!(p.alignment, DocxAlignment::Right);
+        assert_eq!(p.style_id.as_deref(), Some("Heading2"));
+        assert_eq!(p.heading_level, Some(2));
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        // Unchanged sibling paragraph is verbatim, second-run markup intact.
+        assert!(
+            xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t>boldtail</w:t></w:r>"),
+            "unchanged sibling lost verbatim second-run markup: {xml}"
+        );
+        // Changed paragraph collapsed and its formatting applied; other
+        // rPr children (color) preserved.
+        assert!(
+            !xml.contains("<w:t> second</w:t>"),
+            "changed paragraph was not collapsed (verbatim leak): {xml}"
+        );
+        assert!(
+            xml.contains("<w:color w:val=\"FF0000\"/>"),
+            "color lost: {xml}"
+        );
+        assert!(
+            xml.contains("w:val=\"32\""),
+            "sz 32pt-halfpoints missing: {xml}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_style_removal_clears_heading_on_reload() {
+        let (dir, path) = fixture("stylerm");
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].heading_level, Some(1));
+        doc.paragraphs[0].style_id = None;
+        save_docx(&path, &doc.paragraphs).unwrap();
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "My Title");
+        assert_eq!(reloaded.paragraphs[0].style_id, None);
+        assert_eq!(reloaded.paragraphs[0].heading_level, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
