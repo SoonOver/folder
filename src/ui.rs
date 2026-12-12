@@ -1,10 +1,10 @@
 use crate::app::{bookmarks, Navigator};
+use crate::csv_model::{load_csv, save_csv, CsvDocument};
+use crate::docx::{load_docx, save_docx, DocxAlignment, DocxParagraph};
 use crate::fs_ops::{
     copy_entry, create_dir, create_empty_file, delete_permanent, filter_entries, find_collisions,
     format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
 };
-use crate::csv_model::{load_csv, save_csv, CsvDocument};
-use crate::docx::{load_docx, save_docx, DocxAlignment, DocxParagraph};
 use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
     TextPreview,
@@ -1828,12 +1828,12 @@ impl FileManagerApp {
             },
             ReaderKind::Csv => match load_csv(&path) {
                 Ok(doc) => ReaderState::Csv {
-                        path,
-                        doc,
+                    path,
+                    doc,
                     dirty: false,
-                        save_error: None,
-                        confirm_close: false,
-                        grid: GridState::default(),
+                    save_error: None,
+                    confirm_close: false,
+                    grid: GridState::default(),
                 },
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Csv, &err),
@@ -1842,15 +1842,15 @@ impl FileManagerApp {
             },
             ReaderKind::Xlsx => match load_xlsx(&path) {
                 Ok(doc) => ReaderState::Xlsx {
-                        path,
-                        doc,
+                    path,
+                    doc,
                     dirty: false,
-                        active_sheet: 0,
-                        save_error: None,
-                        confirm_close: false,
-                        grid: GridState::default(),
-                        renaming_sheet: None,
-                        rename_draft: String::new(),
+                    active_sheet: 0,
+                    save_error: None,
+                    confirm_close: false,
+                    grid: GridState::default(),
+                    renaming_sheet: None,
+                    rename_draft: String::new(),
                 },
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Xlsx, &err),
@@ -1884,8 +1884,8 @@ impl FileManagerApp {
                 // The newer open intent supersedes a pending app quit.
                 self.quit_after_reader_confirm = false;
                 if let Some(state) = &mut self.reader {
-                reader_set_confirm_close(state, true);
-            }
+                    reader_set_confirm_close(state, true);
+                }
             } else {
                 self.open_reader(ctx, path);
             }
@@ -2084,168 +2084,169 @@ impl FileManagerApp {
             window = window.min_width(720.0).min_height(480.0);
         }
         window.show(ctx, |ui| match &mut state {
-                ReaderState::Text {
-                    path,
-                    preview,
-                    buffer,
-                    original,
-                    editing,
-                    save_error,
-                    confirm_close,
-                    highlight_cache,
-                    line_ranges,
-                    run_plan,
-                } => {
-                    let truncated = preview.truncated;
-                    let dirty = text_dirty(buffer, original);
-                    if truncated {
+            ReaderState::Text {
+                path,
+                preview,
+                buffer,
+                original,
+                editing,
+                save_error,
+                confirm_close,
+                highlight_cache,
+                line_ranges,
+                run_plan,
+            } => {
+                let truncated = preview.truncated;
+                let dirty = text_dirty(buffer, original);
+                if truncated {
                     ui.label("File-nya kepanjangan, jadi yang ditampilkan baru 2 MB pertama, ya.");
-                        ui.separator();
-                    }
-                    // Toolbar. Toggling Edit <-> View only switches the
-                    // rendering below: the buffer stays in memory either
-                    // way (never discarded silently), so unsaved changes
-                    // survive the toggle and the dirty-close guard below
-                    // still applies in view mode.
-                    ui.horizontal(|ui| {
-                        if !truncated {
-                            if *editing {
+                    ui.separator();
+                }
+                // Toolbar. Toggling Edit <-> View only switches the
+                // rendering below: the buffer stays in memory either
+                // way (never discarded silently), so unsaved changes
+                // survive the toggle and the dirty-close guard below
+                // still applies in view mode.
+                ui.horizontal(|ui| {
+                    if !truncated {
+                        if *editing {
                             let save_clicked =
                                 ui.add_enabled(dirty, egui::Button::new("Save")).clicked();
-                                if ui.button("View").clicked() {
-                                    *editing = false;
-                                    // View rows slice `buffer`; refresh
-                                    // ranges after any edits made above.
-                                    *line_ranges = compute_line_ranges(buffer);
-                                }
-                                if save_clicked {
-                                    match save_text_file(path, buffer) {
-                                        Ok(()) => {
-                                            *original = buffer.clone();
-                                            *save_error = None;
-                                        }
-                                        Err(err) => {
-                                            *save_error = Some(format!(
-                                                "File-nya gagal disimpan, ya.\nDetail: {err}"
-                                            ));
-                                        }
+                            if ui.button("View").clicked() {
+                                *editing = false;
+                                // View rows slice `buffer`; refresh
+                                // ranges after any edits made above.
+                                *line_ranges = compute_line_ranges(buffer);
+                            }
+                            if save_clicked {
+                                match save_text_file(path, buffer) {
+                                    Ok(()) => {
+                                        *original = buffer.clone();
+                                        *save_error = None;
+                                    }
+                                    Err(err) => {
+                                        *save_error = Some(format!(
+                                            "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                        ));
                                     }
                                 }
-                            } else if ui.button("Edit").clicked() {
-                                *editing = true;
                             }
+                        } else if ui.button("Edit").clicked() {
+                            *editing = true;
                         }
-                        if run_plan.is_some() {
-                            let running_now =
-                                run_ui.as_ref().is_some_and(|run| run.running);
-                            let run_label = if running_now { "Running…" } else { "Run" };
-                            if ui
-                                .add_enabled(!running_now, egui::Button::new(run_label))
-                                .clicked()
-                            {
-                                run_clicked = true;
-                            }
+                    }
+                    if run_plan.is_some() {
+                        let running_now = run_ui.as_ref().is_some_and(|run| run.running);
+                        let run_label = if running_now { "Running…" } else { "Run" };
+                        if ui
+                            .add_enabled(!running_now, egui::Button::new(run_label))
+                            .clicked()
+                        {
+                            run_clicked = true;
                         }
+                    }
+                    if dirty {
+                        ui.label("\u{2022} modified");
+                    }
+                    if ui.button("Close").clicked() {
                         if dirty {
-                            ui.label("\u{2022} modified");
+                            *confirm_close = true;
+                            dirty_close_attempted = true;
+                        } else {
+                            close_clicked = true;
                         }
-                        if ui.button("Close").clicked() {
-                            if dirty {
-                                *confirm_close = true;
-                                dirty_close_attempted = true;
-                            } else {
-                                close_clicked = true;
-                            }
-                        }
-                    });
-                    if let Some(err) = save_error.clone() {
-                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
                     }
-                    if *editing && buffer.len() > HIGHLIGHT_MAX_BYTES {
-                        ui.label("Highlight off (large file)");
-                    }
-                    // Ctrl+S saves only from edit mode on a non-truncated
-                    // text file; opening/viewing/toggling never writes.
-                    if *editing && !truncated && dirty && no_dialog_open {
+                });
+                if let Some(err) = save_error.clone() {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                }
+                if *editing && buffer.len() > HIGHLIGHT_MAX_BYTES {
+                    ui.label("Highlight off (large file)");
+                }
+                // Ctrl+S saves only from edit mode on a non-truncated
+                // text file; opening/viewing/toggling never writes.
+                if *editing && !truncated && dirty && no_dialog_open {
                     let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
-                        if ctrl_s {
-                            match save_text_file(path, buffer) {
-                                Ok(()) => {
-                                    *original = buffer.clone();
-                                    *save_error = None;
-                                }
-                                Err(err) => {
+                    if ctrl_s {
+                        match save_text_file(path, buffer) {
+                            Ok(()) => {
+                                *original = buffer.clone();
+                                *save_error = None;
+                            }
+                            Err(err) => {
                                 *save_error =
                                     Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                                }
                             }
                         }
                     }
-                    // When the output panel is showing it gets the
-                    // bottom strip; the editor/view area takes the rest.
-                    let editor_max_height = if run_ui.is_some() {
-                        (ui.available_height() - RUN_OUTPUT_PANEL_HEIGHT).max(60.0)
-                    } else {
-                        f32::INFINITY
-                    };
-                    if *editing && !truncated {
-                        // Highlighted editable editor. The layouter caches
-                        // the syntect job per buffer hash (in the state's
-                        // Arc<Mutex<..>>), so unchanged text is not
-                        // re-highlighted every frame.
-                        let cache = Arc::clone(highlight_cache);
-                        let edit_path = path.clone();
-                        let mut layouter = |ui: &egui::Ui,
-                                            text: &dyn egui::TextBuffer,
-                                            wrap_width: f32| {
-                            let font_id = ui
-                                .style()
-                                .text_styles
-                                .get(&egui::TextStyle::Monospace)
-                                .cloned()
-                                .unwrap_or_else(|| egui::FontId::monospace(14.0));
-                            let text_str = text.as_str();
-                            if text_str.len() > HIGHLIGHT_MAX_BYTES {
-                                // Large buffer: plain job, no syntect
-                                // call and no cache entry (see toolbar notice).
-                                let mut job = build_plain_layout_job(
-                                    text_str,
-                                    &font_id,
-                                    egui::Color32::LIGHT_GRAY,
-                                );
-                                job.wrap.max_width = wrap_width;
-                                job.wrap.break_anywhere = true;
-                                return ui.fonts_mut(|f| f.layout_job(job));
-                            }
-                            let mut hasher = DefaultHasher::new();
-                            text_str.hash(&mut hasher);
-                            let hash = hasher.finish();
-                            let cached = cache.lock().ok().and_then(|guard| {
-                                guard.as_ref().and_then(|entry| {
-                                    if entry.hash == hash && entry.font_id == font_id {
-                                        Some(entry.job.clone())
-                                    } else {
-                                        None
-                                    }
-                                })
-                            });
-                            let template = cached.unwrap_or_else(|| {
-                            let job = build_highlighted_layout_job(text_str, &edit_path, &font_id);
-                                if let Ok(mut guard) = cache.lock() {
-                                    *guard = Some(HighlightCache {
-                                        hash,
-                                        font_id: font_id.clone(),
-                                        job: job.clone(),
-                                    });
-                                }
-                                job
-                            });
-                            let mut job = template;
+                }
+                // When the output panel is showing it gets the
+                // bottom strip; the editor/view area takes the rest.
+                let editor_max_height = if run_ui.is_some() {
+                    (ui.available_height() - RUN_OUTPUT_PANEL_HEIGHT).max(60.0)
+                } else {
+                    f32::INFINITY
+                };
+                if *editing && !truncated {
+                    // Highlighted editable editor. The layouter caches
+                    // the syntect job per buffer hash (in the state's
+                    // Arc<Mutex<..>>), so unchanged text is not
+                    // re-highlighted every frame.
+                    let cache = Arc::clone(highlight_cache);
+                    let edit_path = path.clone();
+                    let mut layouter = |ui: &egui::Ui,
+                                        text: &dyn egui::TextBuffer,
+                                        wrap_width: f32| {
+                        let font_id = ui
+                            .style()
+                            .text_styles
+                            .get(&egui::TextStyle::Monospace)
+                            .cloned()
+                            .unwrap_or_else(|| egui::FontId::monospace(14.0));
+                        let text_str = text.as_str();
+                        if text_str.len() > HIGHLIGHT_MAX_BYTES {
+                            // Large buffer: plain job, no syntect
+                            // call and no cache entry (see toolbar notice).
+                            let mut job = build_plain_layout_job(
+                                text_str,
+                                &font_id,
+                                egui::Color32::LIGHT_GRAY,
+                            );
                             job.wrap.max_width = wrap_width;
                             job.wrap.break_anywhere = true;
-                            ui.fonts_mut(|f| f.layout_job(job))
-                        };
-                        egui::ScrollArea::both().max_height(editor_max_height).show(ui, |ui| {
+                            return ui.fonts_mut(|f| f.layout_job(job));
+                        }
+                        let mut hasher = DefaultHasher::new();
+                        text_str.hash(&mut hasher);
+                        let hash = hasher.finish();
+                        let cached = cache.lock().ok().and_then(|guard| {
+                            guard.as_ref().and_then(|entry| {
+                                if entry.hash == hash && entry.font_id == font_id {
+                                    Some(entry.job.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        });
+                        let template = cached.unwrap_or_else(|| {
+                            let job = build_highlighted_layout_job(text_str, &edit_path, &font_id);
+                            if let Ok(mut guard) = cache.lock() {
+                                *guard = Some(HighlightCache {
+                                    hash,
+                                    font_id: font_id.clone(),
+                                    job: job.clone(),
+                                });
+                            }
+                            job
+                        });
+                        let mut job = template;
+                        job.wrap.max_width = wrap_width;
+                        job.wrap.break_anywhere = true;
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    egui::ScrollArea::both()
+                        .max_height(editor_max_height)
+                        .show(ui, |ui| {
                             let editor_font = ui
                                 .style()
                                 .text_styles
@@ -2260,653 +2261,649 @@ impl FileManagerApp {
                             );
                             reader_editor_focus = editor_response.has_focus();
                         });
-                    } else if buffer.is_empty() {
-                        egui::ScrollArea::both().max_height(editor_max_height).show(ui, |ui| {
+                } else if buffer.is_empty() {
+                    egui::ScrollArea::both()
+                        .max_height(editor_max_height)
+                        .show(ui, |ui| {
                             ui.label("(file kosong)");
                         });
-                    } else {
-                        // Virtualized view: only visible lines are
-                        // laid out, sliced from `buffer` via the ranges
-                        // computed at open / on returning to view. Long
-                        // lines do not wrap (`TextWrapMode::Extend` plus
-                        // horizontal scrolling), which reads sanely for
-                        // code/log files.
-                        let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-                        let total_rows = line_ranges.len();
-                        egui::ScrollArea::both().max_height(editor_max_height).show_rows(
-                            ui,
-                            row_height,
-                            total_rows,
-                            |ui, row_range| {
-                                for row in row_range {
-                                    let Some(&(start, end)) = line_ranges.get(row) else {
-                                        continue;
-                                    };
-                                    let slice = line_display_slice(buffer, (start, end));
+                } else {
+                    // Virtualized view: only visible lines are
+                    // laid out, sliced from `buffer` via the ranges
+                    // computed at open / on returning to view. Long
+                    // lines do not wrap (`TextWrapMode::Extend` plus
+                    // horizontal scrolling), which reads sanely for
+                    // code/log files.
+                    let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                    let total_rows = line_ranges.len();
+                    egui::ScrollArea::both()
+                        .max_height(editor_max_height)
+                        .show_rows(ui, row_height, total_rows, |ui, row_range| {
+                            for row in row_range {
+                                let Some(&(start, end)) = line_ranges.get(row) else {
+                                    continue;
+                                };
+                                let slice = line_display_slice(buffer, (start, end));
                                 let text = if slice.is_empty() { " " } else { slice };
-                                    ui.add(
+                                ui.add(
                                     egui::Label::new(egui::RichText::new(text).monospace())
                                         .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                }
-                            },
-                        );
-                    }
-                    if run_ui.is_some() {
-                        ui.separator();
-                        let (status_text, status_failed, is_running) = run_ui
-                            .as_ref()
-                            .map_or((None, false, false), |run| {
-                                (run.status.clone(), run.failed, run.running)
-                            });
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Output").strong());
-                            if let Some(status) = &status_text {
-                                let mut rich = egui::RichText::new(status).strong();
-                                if status_failed {
-                                    rich = rich.color(egui::Color32::from_rgb(255, 120, 120));
-                                }
-                                ui.label(rich);
-                            } else if is_running {
-                                ui.label("Running…");
-                            }
-                            if is_running && ui.button("Stop").clicked() {
-                                if let Some(run) = run_ui.as_mut() {
-                                    if let Some(handle) = run.handle.as_ref() {
-                                        handle.stop();
-                                    }
-                                }
-                            }
-                            if ui.button("Clear").clicked() {
-                                if let Some(run) = run_ui.as_mut() {
-                                    run.lines.clear();
-                                }
+                                );
                             }
                         });
-                        ui.label(
-                            egui::RichText::new("No stdin support")
-                                .small()
-                                .color(egui::Color32::GRAY),
-                        );
-                        let stick_to_bottom = run_ui
-                            .as_ref()
-                            .is_some_and(|run| run.running || run.output_changed);
-                        egui::ScrollArea::vertical()
-                            .id_salt("reader-run-output")
-                            .auto_shrink([false, false])
-                            .max_height(RUN_OUTPUT_PANEL_HEIGHT - 50.0)
-                            .show(ui, |ui| {
-                                let mut last_response = None;
-                                if let Some(run) = run_ui.as_ref() {
-                                    for (stream, text) in &run.lines {
-                                        let color = match stream {
-                                            None => egui::Color32::GRAY,
-                                            Some(OutStream::Stdout) => {
-                                                egui::Color32::LIGHT_GRAY
-                                            }
-                                            Some(OutStream::Stderr) => {
-                                                egui::Color32::from_rgb(255, 120, 120)
-                                            }
-                                        };
-                                        let shown = if text.is_empty() { " " } else { text };
-                                        last_response = Some(ui.add(
+                }
+                if run_ui.is_some() {
+                    ui.separator();
+                    let (status_text, status_failed, is_running) =
+                        run_ui.as_ref().map_or((None, false, false), |run| {
+                            (run.status.clone(), run.failed, run.running)
+                        });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Output").strong());
+                        if let Some(status) = &status_text {
+                            let mut rich = egui::RichText::new(status).strong();
+                            if status_failed {
+                                rich = rich.color(egui::Color32::from_rgb(255, 120, 120));
+                            }
+                            ui.label(rich);
+                        } else if is_running {
+                            ui.label("Running…");
+                        }
+                        if is_running && ui.button("Stop").clicked() {
+                            if let Some(run) = run_ui.as_mut() {
+                                if let Some(handle) = run.handle.as_ref() {
+                                    handle.stop();
+                                }
+                            }
+                        }
+                        if ui.button("Clear").clicked() {
+                            if let Some(run) = run_ui.as_mut() {
+                                run.lines.clear();
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new("No stdin support")
+                            .small()
+                            .color(egui::Color32::GRAY),
+                    );
+                    let stick_to_bottom = run_ui
+                        .as_ref()
+                        .is_some_and(|run| run.running || run.output_changed);
+                    egui::ScrollArea::vertical()
+                        .id_salt("reader-run-output")
+                        .auto_shrink([false, false])
+                        .max_height(RUN_OUTPUT_PANEL_HEIGHT - 50.0)
+                        .show(ui, |ui| {
+                            let mut last_response = None;
+                            if let Some(run) = run_ui.as_ref() {
+                                for (stream, text) in &run.lines {
+                                    let color = match stream {
+                                        None => egui::Color32::GRAY,
+                                        Some(OutStream::Stdout) => egui::Color32::LIGHT_GRAY,
+                                        Some(OutStream::Stderr) => {
+                                            egui::Color32::from_rgb(255, 120, 120)
+                                        }
+                                    };
+                                    let shown = if text.is_empty() { " " } else { text };
+                                    last_response = Some(
+                                        ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(shown)
-                                                    .monospace()
-                                                    .color(color),
+                                                egui::RichText::new(shown).monospace().color(color),
                                             )
                                             .wrap_mode(egui::TextWrapMode::Extend),
-                                        ));
-                                    }
+                                        ),
+                                    );
                                 }
-                                if stick_to_bottom {
-                                    if let Some(response) = last_response {
-                                        response.scroll_to_me(Some(egui::Align::BOTTOM));
-                                    }
+                            }
+                            if stick_to_bottom {
+                                if let Some(response) = last_response {
+                                    response.scroll_to_me(Some(egui::Align::BOTTOM));
                                 }
-                            });
-                        if let Some(run) = run_ui.as_mut() {
-                            run.output_changed = false;
-                        }
+                            }
+                        });
+                    if let Some(run) = run_ui.as_mut() {
+                        run.output_changed = false;
                     }
                 }
-                ReaderState::Docx {
-                    path,
-                    paragraphs,
-                    original_texts,
-                    editing,
-                    save_error,
-                    confirm_close,
-                } => {
-                    let dirty = docx_dirty(paragraphs, original_texts);
-                    // Toolbar mirrors Text mode: Edit/View only switches
-                    // rendering; paragraph texts stay in memory either
-                    // way, so the dirty-close guard still applies in
-                    // view mode.
-                    ui.horizontal(|ui| {
-                        if *editing {
+            }
+            ReaderState::Docx {
+                path,
+                paragraphs,
+                original_texts,
+                editing,
+                save_error,
+                confirm_close,
+            } => {
+                let dirty = docx_dirty(paragraphs, original_texts);
+                // Toolbar mirrors Text mode: Edit/View only switches
+                // rendering; paragraph texts stay in memory either
+                // way, so the dirty-close guard still applies in
+                // view mode.
+                ui.horizontal(|ui| {
+                    if *editing {
                         let save_clicked =
                             ui.add_enabled(dirty, egui::Button::new("Save")).clicked();
-                            if ui.button("View").clicked() {
-                                *editing = false;
-                            }
-                            if save_clicked {
-                                match save_docx(path, paragraphs) {
-                                    Ok(()) => {
-                                    *original_texts =
-                                        paragraphs.iter().map(|p| p.text.clone()).collect();
-                                        *save_error = None;
-                                    }
-                                    Err(err) => {
-                                        *save_error = Some(format!(
-                                            "File-nya gagal disimpan, ya.\nDetail: {err}"
-                                        ));
-                                    }
-                                }
-                            }
-                        } else if ui.button("Edit").clicked() {
-                            *editing = true;
+                        if ui.button("View").clicked() {
+                            *editing = false;
                         }
-                        if dirty {
-                            ui.label("\u{2022} modified");
-                        }
-                        if ui.button("Close").clicked() {
-                            if dirty {
-                                *confirm_close = true;
-                                dirty_close_attempted = true;
-                            } else {
-                                close_clicked = true;
-                            }
-                        }
-                    });
-                    if let Some(err) = save_error.clone() {
-                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
-                    }
-                    // Ctrl+S mirrors Text mode: checked before the
-                    // editors render below, only in edit mode + dirty.
-                    if *editing && dirty && no_dialog_open {
-                    let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
-                        if ctrl_s {
+                        if save_clicked {
                             match save_docx(path, paragraphs) {
                                 Ok(()) => {
+                                    *original_texts =
+                                        paragraphs.iter().map(|p| p.text.clone()).collect();
+                                    *save_error = None;
+                                }
+                                Err(err) => {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    } else if ui.button("Edit").clicked() {
+                        *editing = true;
+                    }
+                    if dirty {
+                        ui.label("\u{2022} modified");
+                    }
+                    if ui.button("Close").clicked() {
+                        if dirty {
+                            *confirm_close = true;
+                            dirty_close_attempted = true;
+                        } else {
+                            close_clicked = true;
+                        }
+                    }
+                });
+                if let Some(err) = save_error.clone() {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                }
+                // Ctrl+S mirrors Text mode: checked before the
+                // editors render below, only in edit mode + dirty.
+                if *editing && dirty && no_dialog_open {
+                    let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                    if ctrl_s {
+                        match save_docx(path, paragraphs) {
+                            Ok(()) => {
                                 *original_texts =
                                     paragraphs.iter().map(|p| p.text.clone()).collect();
-                                    *save_error = None;
-                                }
-                                Err(err) => {
+                                *save_error = None;
+                            }
+                            Err(err) => {
                                 *save_error =
                                     Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                                }
                             }
                         }
                     }
-                    if *editing {
-                        if paragraphs.len() > DOCX_EDIT_MAX_PARAGRAPHS {
-                            // Pinned above the scroll area; paragraphs past
-                            // the cap are not rendered but stay in the
-                            // model unchanged (core save preserves them).
+                }
+                if *editing {
+                    if paragraphs.len() > DOCX_EDIT_MAX_PARAGRAPHS {
+                        // Pinned above the scroll area; paragraphs past
+                        // the cap are not rendered but stay in the
+                        // model unchanged (core save preserves them).
                         ui.label("Showing first 1,000 paragraphs — the rest are unchanged on save");
+                    }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if paragraphs.is_empty() {
+                            ui.label("(dokumen kosong)");
                         }
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            if paragraphs.is_empty() {
-                                ui.label("(dokumen kosong)");
-                            }
-                            for (para_idx, para) in paragraphs
-                                .iter_mut()
-                                .take(DOCX_EDIT_MAX_PARAGRAPHS)
-                                .enumerate()
-                            {
-                                let mut edit = |ui: &mut egui::Ui, text: &mut String| {
-                                    let resp = ui.add(
+                        for (para_idx, para) in paragraphs
+                            .iter_mut()
+                            .take(DOCX_EDIT_MAX_PARAGRAPHS)
+                            .enumerate()
+                        {
+                            let mut edit = |ui: &mut egui::Ui, text: &mut String| {
+                                let resp = ui.add(
                                     egui::TextEdit::multiline(text).desired_width(f32::INFINITY),
-                                    );
-                                    if resp.has_focus() {
-                                        reader_editor_focus = true;
-                                    }
-                                };
-                                if para.in_table {
-                                    ui.indent(para_idx, |ui| edit(ui, &mut para.text));
-                                } else {
-                                    edit(ui, &mut para.text);
-                                }
-                                ui.add_space(6.0);
-                            }
-                        });
-                    } else {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            if paragraphs.is_empty() {
-                                ui.label("(dokumen kosong)");
-                            } else {
-                                let mono_font = ui
-                                    .style()
-                                    .text_styles
-                                    .get(&egui::TextStyle::Monospace)
-                                    .cloned()
-                                    .unwrap_or_else(|| egui::FontId::monospace(14.0));
-                                let color = ui.visuals().text_color();
-                                let strong_color = ui.visuals().strong_text_color();
-                                let jobs = build_docx_layout_jobs(
-                                    paragraphs,
-                                    &mono_font,
-                                    color,
-                                    strong_color,
-                                    ui.available_width(),
                                 );
-                                for job in jobs {
-                                    ui.label(job);
-                                    ui.add_space(6.0);
-                                }
-                            }
-                        });
-                    }
-                }
-                ReaderState::Csv {
-                    path,
-                    doc,
-                dirty,
-                    save_error,
-                    confirm_close,
-                    grid,
-                } => {
-                    // An uncommitted draft counts for the toolbar (Save
-                    // enable / modified label); it is committed into
-                    // the model on Save/Close/Ctrl+S below.
-                    let draft_dirty = grid_has_dirty_draft(grid, &CsvGridAdapter { doc });
-                let toolbar_dirty = *dirty || draft_dirty;
-                    let mut save_clicked = false;
-                    let mut close_button_clicked = false;
-                    ui.horizontal(|ui| {
-                        save_clicked = ui
-                            .add_enabled(toolbar_dirty, egui::Button::new("Save"))
-                            .clicked();
-                        if toolbar_dirty {
-                            ui.label("\u{2022} modified");
-                        }
-                        close_button_clicked = ui.button("Close").clicked();
-                    });
-                    if save_clicked || close_button_clicked {
-                    commit_grid_draft(grid, &mut CsvGridAdapter { doc }, dirty);
-                    }
-                    if close_button_clicked {
-                    if *dirty {
-                            *confirm_close = true;
-                            dirty_close_attempted = true;
-                        } else {
-                            close_clicked = true;
-                        }
-                    }
-                if save_clicked && *dirty {
-                        match save_csv(path, doc) {
-                            Ok(()) => {
-                            *dirty = false;
-                                *save_error = None;
-                            }
-                            Err(err) => {
-                            *save_error =
-                                Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                            }
-                        }
-                    }
-                    if let Some(err) = save_error.clone() {
-                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
-                    }
-                    // Grid row/column ops (model-only until save).
-                    if let Some(op) = render_grid_ops(ui, grid) {
-                    apply_grid_op(op, grid, &mut CsvGridAdapter { doc }, dirty);
-                    }
-                    // Ctrl+S: checked before any cell TextEdit renders,
-                    // so a focused cell editor cannot swallow it; the
-                    // editing draft is committed first, then saved.
-                    if toolbar_dirty && no_dialog_open {
-                    let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
-                        if ctrl_s {
-                        commit_grid_draft(grid, &mut CsvGridAdapter { doc }, dirty);
-                            match save_csv(path, doc) {
-                                Ok(()) => {
-                                *dirty = false;
-                                    *save_error = None;
-                                }
-                                Err(err) => {
-                                *save_error =
-                                    Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                                }
-                            }
-                        }
-                    }
-                    let mut adapter = CsvGridAdapter { doc };
-                if render_grid(ui, &mut adapter, grid, dirty, true, false) {
-                        reader_editor_focus = true;
-                    }
-                }
-                ReaderState::Xlsx {
-                    path,
-                    doc,
-                dirty,
-                    active_sheet,
-                    save_error,
-                    confirm_close,
-                    grid,
-                    renaming_sheet,
-                    rename_draft,
-                } => {
-                    if doc.sheets.is_empty() {
-                    // Normalising a sheet-less workbook at load is
-                    // not a user edit, so the dirty flag stays as-is.
-                        doc.sheets.push(XlsxSheet {
-                            name: "Sheet1".to_string(),
-                            rows: Vec::new(),
-                        });
-                    }
-                    if *active_sheet >= doc.sheets.len() {
-                        *active_sheet = 0;
-                    }
-                    let draft_dirty = grid_has_dirty_draft(
-                        grid,
-                        &XlsxGridAdapter {
-                            sheet: &mut doc.sheets[*active_sheet],
-                        },
-                    );
-                    let rename_dirty = match *renaming_sheet {
-                        Some(idx) if idx < doc.sheets.len() => {
-                            rename_draft.as_str() != doc.sheets[idx].name.as_str()
-                        }
-                        _ => false,
-                    };
-                let toolbar_dirty = *dirty || draft_dirty || rename_dirty;
-                    let mut save_clicked = false;
-                    let mut close_button_clicked = false;
-                    ui.horizontal(|ui| {
-                        save_clicked = ui
-                            .add_enabled(toolbar_dirty, egui::Button::new("Save"))
-                            .clicked();
-                        if toolbar_dirty {
-                            ui.label("\u{2022} modified");
-                        }
-                        close_button_clicked = ui.button("Close").clicked();
-                    });
-                    if save_clicked || close_button_clicked {
-                        commit_xlsx_drafts(
-                            doc,
-                            *active_sheet,
-                            grid,
-                            renaming_sheet,
-                            rename_draft,
-                        dirty,
-                        );
-                    }
-                    if close_button_clicked {
-                    if *dirty {
-                            *confirm_close = true;
-                            dirty_close_attempted = true;
-                        } else {
-                            close_clicked = true;
-                        }
-                    }
-                if save_clicked && *dirty {
-                        match save_xlsx(path, doc) {
-                            Ok(()) => {
-                            *dirty = false;
-                                *save_error = None;
-                            }
-                            Err(err) => {
-                            *save_error =
-                                Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                            }
-                        }
-                    }
-                    if let Some(err) = save_error.clone() {
-                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
-                    }
-                    // Captured before the tab loop below can clear it
-                    // (Enter/Esc commit/cancel the rename in the same
-                    // frame the grid renders): grid keys stay
-                    // suppressed for the whole rename frame.
-                    let grid_keys_suppressed_at_frame_start = renaming_sheet.is_some();
-                    // Sheet tabs: click selects, double-click renames
-                    // inline (validation surfaces on save).
-                    let only_sheet = doc.sheets.len() <= 1;
-                    let mut switch_to: Option<usize> = None;
-                    let mut add_sheet_clicked = false;
-                    let mut delete_sheet_clicked = false;
-                    ui.horizontal_wrapped(|ui| {
-                        for idx in 0..doc.sheets.len() {
-                            let label = doc.sheets[idx].name.clone();
-                            if *renaming_sheet == Some(idx) {
-                            let resp = ui
-                                .add(egui::TextEdit::singleline(rename_draft).desired_width(120.0));
                                 if resp.has_focus() {
                                     reader_editor_focus = true;
                                 }
-                                let (enter, esc) = ui.input(|i| {
-                                    (
-                                        i.key_pressed(egui::Key::Enter),
-                                        i.key_pressed(egui::Key::Escape),
-                                    )
-                                });
-                                if enter {
-                                    // Whitespace-only draft = cancel,
-                                    // matching `commit_xlsx_drafts`.
+                            };
+                            if para.in_table {
+                                ui.indent(para_idx, |ui| edit(ui, &mut para.text));
+                            } else {
+                                edit(ui, &mut para.text);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if paragraphs.is_empty() {
+                            ui.label("(dokumen kosong)");
+                        } else {
+                            let mono_font = ui
+                                .style()
+                                .text_styles
+                                .get(&egui::TextStyle::Monospace)
+                                .cloned()
+                                .unwrap_or_else(|| egui::FontId::monospace(14.0));
+                            let color = ui.visuals().text_color();
+                            let strong_color = ui.visuals().strong_text_color();
+                            let jobs = build_docx_layout_jobs(
+                                paragraphs,
+                                &mono_font,
+                                color,
+                                strong_color,
+                                ui.available_width(),
+                            );
+                            for job in jobs {
+                                ui.label(job);
+                                ui.add_space(6.0);
+                            }
+                        }
+                    });
+                }
+            }
+            ReaderState::Csv {
+                path,
+                doc,
+                dirty,
+                save_error,
+                confirm_close,
+                grid,
+            } => {
+                // An uncommitted draft counts for the toolbar (Save
+                // enable / modified label); it is committed into
+                // the model on Save/Close/Ctrl+S below.
+                let draft_dirty = grid_has_dirty_draft(grid, &CsvGridAdapter { doc });
+                let toolbar_dirty = *dirty || draft_dirty;
+                let mut save_clicked = false;
+                let mut close_button_clicked = false;
+                ui.horizontal(|ui| {
+                    save_clicked = ui
+                        .add_enabled(toolbar_dirty, egui::Button::new("Save"))
+                        .clicked();
+                    if toolbar_dirty {
+                        ui.label("\u{2022} modified");
+                    }
+                    close_button_clicked = ui.button("Close").clicked();
+                });
+                if save_clicked || close_button_clicked {
+                    commit_grid_draft(grid, &mut CsvGridAdapter { doc }, dirty);
+                }
+                if close_button_clicked {
+                    if *dirty {
+                        *confirm_close = true;
+                        dirty_close_attempted = true;
+                    } else {
+                        close_clicked = true;
+                    }
+                }
+                if save_clicked && *dirty {
+                    match save_csv(path, doc) {
+                        Ok(()) => {
+                            *dirty = false;
+                            *save_error = None;
+                        }
+                        Err(err) => {
+                            *save_error =
+                                Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
+                        }
+                    }
+                }
+                if let Some(err) = save_error.clone() {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                }
+                // Grid row/column ops (model-only until save).
+                if let Some(op) = render_grid_ops(ui, grid) {
+                    apply_grid_op(op, grid, &mut CsvGridAdapter { doc }, dirty);
+                }
+                // Ctrl+S: checked before any cell TextEdit renders,
+                // so a focused cell editor cannot swallow it; the
+                // editing draft is committed first, then saved.
+                if toolbar_dirty && no_dialog_open {
+                    let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                    if ctrl_s {
+                        commit_grid_draft(grid, &mut CsvGridAdapter { doc }, dirty);
+                        match save_csv(path, doc) {
+                            Ok(()) => {
+                                *dirty = false;
+                                *save_error = None;
+                            }
+                            Err(err) => {
+                                *save_error =
+                                    Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
+                            }
+                        }
+                    }
+                }
+                let mut adapter = CsvGridAdapter { doc };
+                if render_grid(ui, &mut adapter, grid, dirty, true, false) {
+                    reader_editor_focus = true;
+                }
+            }
+            ReaderState::Xlsx {
+                path,
+                doc,
+                dirty,
+                active_sheet,
+                save_error,
+                confirm_close,
+                grid,
+                renaming_sheet,
+                rename_draft,
+            } => {
+                if doc.sheets.is_empty() {
+                    // Normalising a sheet-less workbook at load is
+                    // not a user edit, so the dirty flag stays as-is.
+                    doc.sheets.push(XlsxSheet {
+                        name: "Sheet1".to_string(),
+                        rows: Vec::new(),
+                    });
+                }
+                if *active_sheet >= doc.sheets.len() {
+                    *active_sheet = 0;
+                }
+                let draft_dirty = grid_has_dirty_draft(
+                    grid,
+                    &XlsxGridAdapter {
+                        sheet: &mut doc.sheets[*active_sheet],
+                    },
+                );
+                let rename_dirty = match *renaming_sheet {
+                    Some(idx) if idx < doc.sheets.len() => {
+                        rename_draft.as_str() != doc.sheets[idx].name.as_str()
+                    }
+                    _ => false,
+                };
+                let toolbar_dirty = *dirty || draft_dirty || rename_dirty;
+                let mut save_clicked = false;
+                let mut close_button_clicked = false;
+                ui.horizontal(|ui| {
+                    save_clicked = ui
+                        .add_enabled(toolbar_dirty, egui::Button::new("Save"))
+                        .clicked();
+                    if toolbar_dirty {
+                        ui.label("\u{2022} modified");
+                    }
+                    close_button_clicked = ui.button("Close").clicked();
+                });
+                if save_clicked || close_button_clicked {
+                    commit_xlsx_drafts(
+                        doc,
+                        *active_sheet,
+                        grid,
+                        renaming_sheet,
+                        rename_draft,
+                        dirty,
+                    );
+                }
+                if close_button_clicked {
+                    if *dirty {
+                        *confirm_close = true;
+                        dirty_close_attempted = true;
+                    } else {
+                        close_clicked = true;
+                    }
+                }
+                if save_clicked && *dirty {
+                    match save_xlsx(path, doc) {
+                        Ok(()) => {
+                            *dirty = false;
+                            *save_error = None;
+                        }
+                        Err(err) => {
+                            *save_error =
+                                Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
+                        }
+                    }
+                }
+                if let Some(err) = save_error.clone() {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                }
+                // Captured before the tab loop below can clear it
+                // (Enter/Esc commit/cancel the rename in the same
+                // frame the grid renders): grid keys stay
+                // suppressed for the whole rename frame.
+                let grid_keys_suppressed_at_frame_start = renaming_sheet.is_some();
+                // Sheet tabs: click selects, double-click renames
+                // inline (validation surfaces on save).
+                let only_sheet = doc.sheets.len() <= 1;
+                let mut switch_to: Option<usize> = None;
+                let mut add_sheet_clicked = false;
+                let mut delete_sheet_clicked = false;
+                ui.horizontal_wrapped(|ui| {
+                    for idx in 0..doc.sheets.len() {
+                        let label = doc.sheets[idx].name.clone();
+                        if *renaming_sheet == Some(idx) {
+                            let resp = ui
+                                .add(egui::TextEdit::singleline(rename_draft).desired_width(120.0));
+                            if resp.has_focus() {
+                                reader_editor_focus = true;
+                            }
+                            let (enter, esc) = ui.input(|i| {
+                                (
+                                    i.key_pressed(egui::Key::Enter),
+                                    i.key_pressed(egui::Key::Escape),
+                                )
+                            });
+                            if enter {
+                                // Whitespace-only draft = cancel,
+                                // matching `commit_xlsx_drafts`.
                                 if !rename_draft.trim().is_empty()
                                     && doc.sheets[idx].name != *rename_draft
                                 {
-                                        doc.sheets[idx].name = rename_draft.clone();
+                                    doc.sheets[idx].name = rename_draft.clone();
                                     *dirty = true;
-                                    }
-                                    *renaming_sheet = None;
-                                    rename_draft.clear();
-                                } else if esc {
-                                    *renaming_sheet = None;
-                                    rename_draft.clear();
                                 }
-                            } else {
+                                *renaming_sheet = None;
+                                rename_draft.clear();
+                            } else if esc {
+                                *renaming_sheet = None;
+                                rename_draft.clear();
+                            }
+                        } else {
                             let btn = egui::Button::new(label).selected(idx == *active_sheet);
-                                let resp = ui.add(btn);
-                                if resp.double_clicked() {
-                                    *renaming_sheet = Some(idx);
-                                    *rename_draft = doc.sheets[idx].name.clone();
-                                } else if resp.clicked() {
-                                    switch_to = Some(idx);
-                                }
+                            let resp = ui.add(btn);
+                            if resp.double_clicked() {
+                                *renaming_sheet = Some(idx);
+                                *rename_draft = doc.sheets[idx].name.clone();
+                            } else if resp.clicked() {
+                                switch_to = Some(idx);
                             }
                         }
-                        if ui.button("+ Sheet").clicked() {
-                            add_sheet_clicked = true;
-                        }
-                        if ui
-                            .add_enabled(!only_sheet, egui::Button::new("Delete Sheet"))
-                            .clicked()
-                        {
-                            delete_sheet_clicked = true;
-                        }
-                    });
-                    if let Some(idx) = switch_to {
-                        if idx != *active_sheet {
-                            // Commit drafts into the OLD sheet's model
-                            // before switching/resetting, so a cell or
-                            // rename draft typed against it is kept.
-                            commit_xlsx_drafts(
-                                doc,
-                                *active_sheet,
-                                grid,
-                                renaming_sheet,
-                                rename_draft,
-                            dirty,
-                            );
-                            *active_sheet = idx;
-                            reset_grid_editing(grid);
-                        }
                     }
-                    if add_sheet_clicked {
+                    if ui.button("+ Sheet").clicked() {
+                        add_sheet_clicked = true;
+                    }
+                    if ui
+                        .add_enabled(!only_sheet, egui::Button::new("Delete Sheet"))
+                        .clicked()
+                    {
+                        delete_sheet_clicked = true;
+                    }
+                });
+                if let Some(idx) = switch_to {
+                    if idx != *active_sheet {
+                        // Commit drafts into the OLD sheet's model
+                        // before switching/resetting, so a cell or
+                        // rename draft typed against it is kept.
                         commit_xlsx_drafts(
                             doc,
                             *active_sheet,
                             grid,
                             renaming_sheet,
                             rename_draft,
-                        dirty,
-                        );
-                        let name = unique_sheet_name(doc);
-                        doc.sheets.push(XlsxSheet {
-                            name,
-                            rows: Vec::new(),
-                        });
-                    *dirty = true;
-                        *active_sheet = doc.sheets.len() - 1;
-                        reset_grid_editing(grid);
-                    }
-                    if delete_sheet_clicked && doc.sheets.len() > 1 {
-                        // Commit drafts first (like sheet switch / +Sheet):
-                        // a rename draft for a surviving sheet must land
-                        // in the model before the active sheet is removed.
-                        // The grid draft lands in the sheet about to be
-                        // deleted, which is harmless.
-                        commit_xlsx_drafts(
-                            doc,
-                            *active_sheet,
-                            grid,
-                            renaming_sheet,
-                            rename_draft,
-                        dirty,
-                        );
-                        doc.sheets.remove(*active_sheet);
-                    *dirty = true;
-                        if *active_sheet >= doc.sheets.len() {
-                            *active_sheet = doc.sheets.len() - 1;
-                        }
-                        reset_grid_editing(grid);
-                    }
-                    if let Some(op) = render_grid_ops(ui, grid) {
-                        apply_grid_op(
-                            op,
-                            grid,
-                            &mut XlsxGridAdapter {
-                                sheet: &mut doc.sheets[*active_sheet],
-                            },
-                        dirty,
-                        );
-                    }
-                    // Ctrl+S before cell editors render (see Csv arm).
-                    if toolbar_dirty && no_dialog_open {
-                    let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
-                        if ctrl_s {
-                            commit_xlsx_drafts(
-                                doc,
-                                *active_sheet,
-                                grid,
-                                renaming_sheet,
-                                rename_draft,
                             dirty,
-                            );
-                            match save_xlsx(path, doc) {
-                                Ok(()) => {
-                                *dirty = false;
-                                    *save_error = None;
-                                }
-                                Err(err) => {
-                                *save_error =
-                                    Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
-                                }
-                            }
-                        }
-                    }
-                    let mut adapter = XlsxGridAdapter {
-                        sheet: &mut doc.sheets[*active_sheet],
-                    };
-                    if render_grid(
-                        ui,
-                        &mut adapter,
-                        grid,
-                    dirty,
-                        false,
-                        grid_keys_suppressed_at_frame_start || renaming_sheet.is_some(),
-                    ) {
-                        reader_editor_focus = true;
+                        );
+                        *active_sheet = idx;
+                        reset_grid_editing(grid);
                     }
                 }
+                if add_sheet_clicked {
+                    commit_xlsx_drafts(
+                        doc,
+                        *active_sheet,
+                        grid,
+                        renaming_sheet,
+                        rename_draft,
+                        dirty,
+                    );
+                    let name = unique_sheet_name(doc);
+                    doc.sheets.push(XlsxSheet {
+                        name,
+                        rows: Vec::new(),
+                    });
+                    *dirty = true;
+                    *active_sheet = doc.sheets.len() - 1;
+                    reset_grid_editing(grid);
+                }
+                if delete_sheet_clicked && doc.sheets.len() > 1 {
+                    // Commit drafts first (like sheet switch / +Sheet):
+                    // a rename draft for a surviving sheet must land
+                    // in the model before the active sheet is removed.
+                    // The grid draft lands in the sheet about to be
+                    // deleted, which is harmless.
+                    commit_xlsx_drafts(
+                        doc,
+                        *active_sheet,
+                        grid,
+                        renaming_sheet,
+                        rename_draft,
+                        dirty,
+                    );
+                    doc.sheets.remove(*active_sheet);
+                    *dirty = true;
+                    if *active_sheet >= doc.sheets.len() {
+                        *active_sheet = doc.sheets.len() - 1;
+                    }
+                    reset_grid_editing(grid);
+                }
+                if let Some(op) = render_grid_ops(ui, grid) {
+                    apply_grid_op(
+                        op,
+                        grid,
+                        &mut XlsxGridAdapter {
+                            sheet: &mut doc.sheets[*active_sheet],
+                        },
+                        dirty,
+                    );
+                }
+                // Ctrl+S before cell editors render (see Csv arm).
+                if toolbar_dirty && no_dialog_open {
+                    let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                    if ctrl_s {
+                        commit_xlsx_drafts(
+                            doc,
+                            *active_sheet,
+                            grid,
+                            renaming_sheet,
+                            rename_draft,
+                            dirty,
+                        );
+                        match save_xlsx(path, doc) {
+                            Ok(()) => {
+                                *dirty = false;
+                                *save_error = None;
+                            }
+                            Err(err) => {
+                                *save_error =
+                                    Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
+                            }
+                        }
+                    }
+                }
+                let mut adapter = XlsxGridAdapter {
+                    sheet: &mut doc.sheets[*active_sheet],
+                };
+                if render_grid(
+                    ui,
+                    &mut adapter,
+                    grid,
+                    dirty,
+                    false,
+                    grid_keys_suppressed_at_frame_start || renaming_sheet.is_some(),
+                ) {
+                    reader_editor_focus = true;
+                }
+            }
             ReaderState::Image {
                 texture,
                 size,
                 zoom,
                 ..
             } => {
-                    ui.horizontal(|ui| {
-                        if ui.button("Zoom -").clicked() {
-                            *zoom = (*zoom / 1.25).clamp(0.1, 8.0);
-                        }
-                        ui.label(format!("{}%", (*zoom * 100.0).round() as i32));
-                        if ui.button("Zoom +").clicked() {
-                            *zoom = (*zoom * 1.25).clamp(0.1, 8.0);
-                        }
-                        if ui.button("Fit").clicked() {
-                            *zoom = 1.0;
-                        }
-                    });
+                ui.horizontal(|ui| {
+                    if ui.button("Zoom -").clicked() {
+                        *zoom = (*zoom / 1.25).clamp(0.1, 8.0);
+                    }
+                    ui.label(format!("{}%", (*zoom * 100.0).round() as i32));
+                    if ui.button("Zoom +").clicked() {
+                        *zoom = (*zoom * 1.25).clamp(0.1, 8.0);
+                    }
+                    if ui.button("Fit").clicked() {
+                        *zoom = 1.0;
+                    }
+                });
                 egui::ScrollArea::both().show(ui, |ui| match texture {
-                            Some(texture) => {
-                                let fitted = fit_size(*size, ui.available_size());
-                                ui.image((texture.id(), fitted * *zoom));
-                            }
-                            None => {
-                                ui.label("Loading image…");
-                            }
-                    });
-                }
-                ReaderState::Pdf {
-                    page,
-                    pages,
-                    displayed_page,
-                    cache,
-                    pending,
-                    ..
-                } => {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(*page > 1, egui::Button::new("Prev"))
-                            .clicked()
-                        {
-                            pending_page = Some(*page - 1);
-                        }
-                        ui.label(format!("Page {} of {}", page, pages));
-                        if ui
-                            .add_enabled(*page < *pages, egui::Button::new("Next"))
-                            .clicked()
-                        {
-                            pending_page = Some(*page + 1);
-                        }
-                    });
-                    if let Some(err) = &page_error {
-                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    Some(texture) => {
+                        let fitted = fit_size(*size, ui.available_size());
+                        ui.image((texture.id(), fitted * *zoom));
                     }
-                    // Current page if cached; otherwise keep showing the
-                    // previously displayed page while the target renders.
-                    let shown = cache
-                        .get(page)
-                        .filter(|_| *displayed_page == Some(*page))
-                        .or_else(|| displayed_page.and_then(|p| cache.get(&p)));
-                    match shown {
-                        Some(texture) => {
+                    None => {
+                        ui.label("Loading image…");
+                    }
+                });
+            }
+            ReaderState::Pdf {
+                page,
+                pages,
+                displayed_page,
+                cache,
+                pending,
+                ..
+            } => {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(*page > 1, egui::Button::new("Prev"))
+                        .clicked()
+                    {
+                        pending_page = Some(*page - 1);
+                    }
+                    ui.label(format!("Page {} of {}", page, pages));
+                    if ui
+                        .add_enabled(*page < *pages, egui::Button::new("Next"))
+                        .clicked()
+                    {
+                        pending_page = Some(*page + 1);
+                    }
+                });
+                if let Some(err) = &page_error {
+                    ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                }
+                // Current page if cached; otherwise keep showing the
+                // previously displayed page while the target renders.
+                let shown = cache
+                    .get(page)
+                    .filter(|_| *displayed_page == Some(*page))
+                    .or_else(|| displayed_page.and_then(|p| cache.get(&p)));
+                match shown {
+                    Some(texture) => {
                         let fitted = fit_size(texture.size_vec2(), ui.available_size());
-                            ui.image((texture.id(), fitted));
-                            if *displayed_page != Some(*page) {
-                                ui.label(format!("Rendering page {}…", page));
-                            }
+                        ui.image((texture.id(), fitted));
+                        if *displayed_page != Some(*page) {
+                            ui.label(format!("Rendering page {}…", page));
                         }
-                        None => {
-                            if pending.contains(page) {
-                                ui.label("Rendering…");
-                            } else {
-                                ui.label("Halaman PDF-nya belum bisa ditampilkan, ya.");
-                            }
+                    }
+                    None => {
+                        if pending.contains(page) {
+                            ui.label("Rendering…");
+                        } else {
+                            ui.label("Halaman PDF-nya belum bisa ditampilkan, ya.");
                         }
                     }
                 }
-                ReaderState::Error { message, .. } => {
-                    ui.label(egui::RichText::new(message.as_str()).color(egui::Color32::RED));
-                    if ui.button("Close").clicked() {
-                        close_clicked = true;
-                    }
+            }
+            ReaderState::Error { message, .. } => {
+                ui.label(egui::RichText::new(message.as_str()).color(egui::Color32::RED));
+                if ui.button("Close").clicked() {
+                    close_clicked = true;
                 }
-            });
+            }
+        });
         self.reader_has_focus = reader_editor_focus;
         if run_clicked {
             // Run was clicked in the toolbar; the actual start happens
@@ -2949,9 +2946,8 @@ impl FileManagerApp {
                                 true
                             }
                             Err(err) => {
-                                *save_error = Some(format!(
-                                    "File-nya gagal disimpan, ya.\nDetail: {err}"
-                                ));
+                                *save_error =
+                                    Some(format!("File-nya gagal disimpan, ya.\nDetail: {err}"));
                                 false
                             }
                         },
@@ -2979,9 +2975,7 @@ impl FileManagerApp {
                                 }
                                 Err(err) => {
                                     stop_run_ui(&mut run_ui);
-                                    run_ui = Some(failed_run_ui(&format_run_start_error(
-                                        &err,
-                                    )));
+                                    run_ui = Some(failed_run_ui(&format_run_start_error(&err)));
                                 }
                             }
                             ctx.request_repaint();
@@ -3250,7 +3244,10 @@ impl FileManagerApp {
             return;
         }
         let plan = match &self.reader {
-            Some(ReaderState::Text { run_plan: Some(plan), .. }) => plan.clone(),
+            Some(ReaderState::Text {
+                run_plan: Some(plan),
+                ..
+            }) => plan.clone(),
             _ => {
                 self.show_missing_tools = false;
                 return;
@@ -3598,7 +3595,7 @@ fn commit_grid_draft(grid: &mut GridState, model: &mut dyn GridModel, dirty: &mu
     if let Some((row, col)) = grid.editing.take() {
         let draft = std::mem::take(&mut grid.draft);
         if draft != model.cell_display(row, col) {
-        model.set_cell(row, col, draft);
+            model.set_cell(row, col, draft);
             *dirty = true;
         }
     }
@@ -4990,12 +4987,12 @@ mod tests {
             alignment: DocxAlignment::Left,
         };
         let docx_state = |texts: &[&str], originals: &[&str]| ReaderState::Docx {
-                path: PathBuf::from("/tmp/a.docx"),
-                paragraphs: texts.iter().map(|t| para(t)).collect(),
-                original_texts: originals.iter().map(|t| t.to_string()).collect(),
-                editing: true,
-                save_error: None,
-                confirm_close: false,
+            path: PathBuf::from("/tmp/a.docx"),
+            paragraphs: texts.iter().map(|t| para(t)).collect(),
+            original_texts: originals.iter().map(|t| t.to_string()).collect(),
+            editing: true,
+            save_error: None,
+            confirm_close: false,
         };
         // Docx: any paragraph text differing from load-time texts is dirty.
         assert!(reader_is_dirty(&docx_state(&["edited"], &["orig"])));
@@ -5018,15 +5015,15 @@ mod tests {
         // Csv predicate reads the dirty flag only (mutation helpers
         // set it; see commit_reader_draft test below).
         let csv_state = |rows: &[&[&str]], dirty: bool| ReaderState::Csv {
-                path: PathBuf::from("/tmp/a.csv"),
-                doc: CsvDocument {
-                    rows: csv_rows(rows),
+            path: PathBuf::from("/tmp/a.csv"),
+            doc: CsvDocument {
+                rows: csv_rows(rows),
                 delimiter: b',',
-                },
+            },
             dirty,
-                save_error: None,
-                confirm_close: false,
-                grid: GridState::default(),
+            save_error: None,
+            confirm_close: false,
+            grid: GridState::default(),
         };
         assert!(!reader_is_dirty(&csv_state(&[&["x"]], false)));
         assert!(reader_is_dirty(&csv_state(&[&["x"]], true)));
@@ -5615,10 +5612,7 @@ mod tests {
     fn push_output_line_caps_at_max_and_drops_oldest() {
         let mut lines: Vec<RunOutputLine> = Vec::new();
         for i in 0..(RUN_OUTPUT_MAX_LINES + 3) {
-            push_output_line(
-                &mut lines,
-                (Some(OutStream::Stdout), i.to_string()),
-            );
+            push_output_line(&mut lines, (Some(OutStream::Stdout), i.to_string()));
         }
         assert_eq!(lines.len(), RUN_OUTPUT_MAX_LINES);
         assert_eq!(lines.first().map(|(_, t)| t.as_str()), Some("3"));

@@ -557,16 +557,13 @@ fn write_via_temp(path: &Path, book: &Workbook) -> Result<(), String> {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         umya_spreadsheet::writer::xlsx::write_writer(book, &mut file)
             .map_err(|e| format!("failed to write xlsx workbook {}: {e}", path.display()))?;
-        file.sync_all().map_err(|e| {
-            format!("failed to write xlsx workbook {}: {e}", tmp.display())
-        })?;
+        file.sync_all()
+            .map_err(|e| format!("failed to write xlsx workbook {}: {e}", tmp.display()))?;
         // Copy the original file's permissions onto the temp before rename
         // (mirrors `save_docx`: unreadable metadata is an Err).
         let permissions = std::fs::metadata(path)
             .map(|m| m.permissions())
-            .map_err(|e| {
-                format!("failed to save xlsx workbook {}: {e}", path.display())
-            })?;
+            .map_err(|e| format!("failed to save xlsx workbook {}: {e}", path.display()))?;
         std::fs::set_permissions(&tmp, permissions)
             .map_err(|e| format!("failed to save xlsx workbook {}: {e}", path.display()))?;
         std::fs::rename(&tmp, path)
