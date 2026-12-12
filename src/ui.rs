@@ -8,9 +8,11 @@ use crate::reader::{
     TextPreview,
 };
 use crate::search::{start_search, SearchBatch, SearchHit};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// ASCII art for the empty-folder state (Candidate A "Folder tab" from
@@ -151,6 +153,16 @@ enum PendingOp {
     },
 }
 
+/// Highlight cache for the editable reader: the syntect `LayoutJob`
+/// template for one exact buffer contents + font, so the TextEdit
+/// layouter (called every frame) does not re-run syntect on unchanged
+/// text. Keyed by a hash of the buffer text.
+pub(crate) struct HighlightCache {
+    hash: u64,
+    font_id: egui::FontId,
+    job: egui::text::LayoutJob,
+}
+
 /// State of the built-in Reader window. `Error` carries the display-time
 /// (relaxed Indonesian) message for a file that could not be opened, so
 /// binary-text / corrupt-PDF / missing-poppler failures are shown inside
@@ -159,6 +171,19 @@ pub enum ReaderState {
     Text {
         path: PathBuf,
         preview: TextPreview,
+        /// Editable copy of `preview.text`; toggling back to view mode
+        /// keeps it (never discarded silently), so a dirty buffer
+        /// survives view/edit switches until save or confirmed discard.
+        buffer: String,
+        /// Last known on-disk contents (`preview.text` at open, updated
+        /// on successful save). Dirty iff `buffer != original`.
+        original: String,
+        editing: bool,
+        save_error: Option<String>,
+        /// Set when a close was attempted with unsaved changes; shows
+        /// the Save & Close / Discard / Batal confirmation.
+        confirm_close: bool,
+        highlight_cache: Arc<Mutex<Option<HighlightCache>>>,
     },
     Image {
         path: PathBuf,
@@ -200,6 +225,9 @@ pub struct FileManagerApp {
     /// Focus state seen on the previous frame, for the Backspace shortcut.
     path_has_focus: bool,
     search_has_focus: bool,
+    /// Same previous-frame pattern for the Reader's text editor, so
+    /// Backspace/Delete/Ctrl+letter shortcuts stay inert while typing.
+    reader_has_focus: bool,
     /// Dialog awaiting input/confirmation while this is `Some(..)`.
     pending_op: Option<PendingOp>,
     /// Last rejected name-prompt attempt, shown inside the prompt dialog.
@@ -248,6 +276,7 @@ impl Default for FileManagerApp {
             synced_to: start,
             path_has_focus: false,
             search_has_focus: false,
+            reader_has_focus: false,
             pending_op: None,
             name_prompt_error: None,
             reader_request: None,
@@ -450,19 +479,25 @@ impl FileManagerApp {
                 input.key_pressed(egui::Key::Delete),
             )
         });
-        if ctrl_l {
+        let reader_focus = self.reader_has_focus
+            && matches!(
+                self.reader,
+                Some(ReaderState::Text { editing: true, .. })
+            );
+        if ctrl_l && !reader_focus {
             self.path_focus = true;
         }
-        if ctrl_f {
+        if ctrl_f && !reader_focus {
             self.search_focus = true;
         }
-        if ctrl_h {
+        if ctrl_h && !reader_focus {
             self.show_hidden = !self.show_hidden;
             self.refresh();
         }
         if backspace
             && !self.path_has_focus
             && !self.search_has_focus
+            && !reader_focus
             && !matches!(self.pending_op, Some(PendingOp::NamePrompt { .. }))
         {
             if self.navigator.current.parent().is_some() {
@@ -474,7 +509,12 @@ impl FileManagerApp {
                 }
             }
         }
-        if delete && !self.path_has_focus && !self.search_has_focus && self.pending_op.is_none() {
+        if delete
+            && !self.path_has_focus
+            && !self.search_has_focus
+            && !reader_focus
+            && self.pending_op.is_none()
+        {
             if let Some(path) = self.selected.clone() {
                 self.trash_path(&path);
             }
@@ -1430,7 +1470,19 @@ impl FileManagerApp {
         self.reader_page_error = None;
         self.reader = Some(match classify(&path) {
             ReaderKind::Text => match load_text(&path) {
-                Ok(preview) => ReaderState::Text { path, preview },
+                Ok(preview) => {
+                    let text = preview.text.clone();
+                    ReaderState::Text {
+                        path,
+                        preview,
+                        buffer: text.clone(),
+                        original: text,
+                        editing: false,
+                        save_error: None,
+                        confirm_close: false,
+                        highlight_cache: Arc::new(Mutex::new(None)),
+                    }
+                }
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Text, &err),
                     path,
@@ -1518,24 +1570,175 @@ impl FileManagerApp {
         let mut open = true;
         let mut close_clicked = false;
         let mut pending_page: Option<u32> = None;
+        #[derive(PartialEq)]
+        enum ConfirmAction {
+            None,
+            SaveAndClose,
+            Discard,
+            Cancel,
+        }
+        let mut confirm_action = ConfirmAction::None;
+        let mut reader_editor_focus = false;
         egui::Window::new(title)
             .open(&mut open)
             .default_size([760.0, 560.0])
             .show(ctx, |ui| match &mut state {
-                ReaderState::Text { preview, .. } => {
-                    if preview.truncated {
+                ReaderState::Text {
+                    path,
+                    preview,
+                    buffer,
+                    original,
+                    editing,
+                    save_error,
+                    confirm_close,
+                    highlight_cache,
+                } => {
+                    let truncated = preview.truncated;
+                    let dirty = text_dirty(buffer, original);
+                    if truncated {
                         ui.label(
                             "File-nya kepanjangan, jadi yang ditampilkan baru 2 MB pertama, ya.",
                         );
                         ui.separator();
                     }
-                    egui::ScrollArea::both().show(ui, |ui| {
-                        if preview.text.is_empty() {
-                            ui.label("(file kosong)");
-                        } else {
-                            ui.label(egui::RichText::new(&preview.text).monospace());
+                    // Toolbar. Toggling Edit <-> View only switches the
+                    // rendering below: the buffer stays in memory either
+                    // way (never discarded silently), so unsaved changes
+                    // survive the toggle and the dirty-close guard below
+                    // still applies in view mode.
+                    ui.horizontal(|ui| {
+                        if !truncated {
+                            if *editing {
+                                let save_clicked = ui
+                                    .add_enabled(dirty, egui::Button::new("Save"))
+                                    .clicked();
+                                if ui.button("View").clicked() {
+                                    *editing = false;
+                                }
+                                if save_clicked {
+                                    match save_text_file(path, buffer) {
+                                        Ok(()) => {
+                                            *original = buffer.clone();
+                                            *save_error = None;
+                                        }
+                                        Err(err) => {
+                                            *save_error = Some(format!(
+                                                "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            } else if ui.button("Edit").clicked() {
+                                *editing = true;
+                            }
+                        }
+                        if dirty {
+                            ui.label("\u{2022} modified");
+                        }
+                        if ui.button("Close").clicked() {
+                            if dirty {
+                                *confirm_close = true;
+                            } else {
+                                close_clicked = true;
+                            }
                         }
                     });
+                    if let Some(err) = save_error.clone() {
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
+                    // Ctrl+S saves only from edit mode on a non-truncated
+                    // text file; opening/viewing/toggling never writes.
+                    if *editing && !truncated && dirty {
+                        let ctrl_s = ui.input(|i| {
+                            i.modifiers.ctrl && i.key_pressed(egui::Key::S)
+                        });
+                        if ctrl_s {
+                            match save_text_file(path, buffer) {
+                                Ok(()) => {
+                                    *original = buffer.clone();
+                                    *save_error = None;
+                                }
+                                Err(err) => {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if *editing && !truncated {
+                        // Highlighted editable editor. The layouter caches
+                        // the syntect job per buffer hash (in the state's
+                        // Arc<Mutex<..>>), so unchanged text is not
+                        // re-highlighted every frame.
+                        let cache = Arc::clone(highlight_cache);
+                        let edit_path = path.clone();
+                        let mut layouter = |ui: &egui::Ui,
+                                            text: &dyn egui::TextBuffer,
+                                            wrap_width: f32| {
+                            let font_id = ui
+                                .style()
+                                .text_styles
+                                .get(&egui::TextStyle::Monospace)
+                                .cloned()
+                                .unwrap_or_else(|| egui::FontId::monospace(14.0));
+                            let text_str = text.as_str();
+                            let mut hasher = DefaultHasher::new();
+                            text_str.hash(&mut hasher);
+                            let hash = hasher.finish();
+                            let cached = cache.lock().ok().and_then(|guard| {
+                                guard.as_ref().and_then(|entry| {
+                                    if entry.hash == hash && entry.font_id == font_id {
+                                        Some(entry.job.clone())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                            let template = cached.unwrap_or_else(|| {
+                                let job = build_highlighted_layout_job(
+                                    text_str,
+                                    &edit_path,
+                                    &font_id,
+                                );
+                                if let Ok(mut guard) = cache.lock() {
+                                    *guard = Some(HighlightCache {
+                                        hash,
+                                        font_id: font_id.clone(),
+                                        job: job.clone(),
+                                    });
+                                }
+                                job
+                            });
+                            let mut job = template;
+                            job.wrap.max_width = wrap_width;
+                            job.wrap.break_anywhere = true;
+                            ui.fonts_mut(|f| f.layout_job(job))
+                        };
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            let editor_font = ui
+                                .style()
+                                .text_styles
+                                .get(&egui::TextStyle::Monospace)
+                                .cloned()
+                                .unwrap_or_else(|| egui::FontId::monospace(14.0));
+                            let editor_response = ui.add(
+                                egui::TextEdit::multiline(buffer)
+                                    .font(editor_font)
+                                    .desired_width(f32::INFINITY)
+                                    .layouter(&mut layouter),
+                            );
+                            reader_editor_focus = editor_response.has_focus();
+                        });
+                    } else {
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            if buffer.is_empty() {
+                                ui.label("(file kosong)");
+                            } else {
+                                ui.label(egui::RichText::new(buffer.as_str()).monospace());
+                            }
+                        });
+                    }
                 }
                 ReaderState::Image { texture, size, zoom, .. } => {
                     ui.horizontal(|ui| {
@@ -1597,7 +1800,123 @@ impl FileManagerApp {
                     }
                 }
             });
-        if !open || close_clicked {
+        self.reader_has_focus = reader_editor_focus;
+        // Dirty-close guard: a close attempt (window X or the Close
+        // button) on a dirty text buffer arms the confirmation instead
+        // of closing; the reader state (and buffer) is kept either way.
+        let mut text_dirty_now = false;
+        if let ReaderState::Text {
+            buffer,
+            original,
+            preview,
+            confirm_close,
+            ..
+        } = &mut state
+        {
+            text_dirty_now = !preview.truncated && text_dirty(buffer, original);
+            if (!open || close_clicked) && text_dirty_now {
+                *confirm_close = true;
+            }
+        }
+        let show_confirm = matches!(
+            &state,
+            ReaderState::Text {
+                confirm_close: true,
+                ..
+            }
+        );
+        if show_confirm {
+            let confirm_error = match &state {
+                ReaderState::Text { save_error, .. } => save_error.clone(),
+                _ => None,
+            };
+            let mut confirm_open = true;
+            egui::Window::new("Perubahan belum disimpan")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut confirm_open)
+                .show(ctx, |ui| {
+                    ui.label("Ada perubahan yang belum disimpan. Simpan dulu sebelum ditutup, ya?");
+                    if let Some(err) = &confirm_error {
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Save & Close").clicked() {
+                            confirm_action = ConfirmAction::SaveAndClose;
+                        }
+                        if ui.button("Discard").clicked() {
+                            confirm_action = ConfirmAction::Discard;
+                        }
+                        if ui.button("Batal").clicked() {
+                            confirm_action = ConfirmAction::Cancel;
+                        }
+                    });
+                });
+            // Closing the confirmation via its own X is a Batal.
+            if !confirm_open && confirm_action == ConfirmAction::None {
+                confirm_action = ConfirmAction::Cancel;
+            }
+        }
+        match confirm_action {
+            ConfirmAction::Discard => {
+                self.reader_page_error = None;
+                return;
+            }
+            ConfirmAction::SaveAndClose => {
+                let save_target = match &state {
+                    ReaderState::Text {
+                        path,
+                        buffer,
+                        original,
+                        preview,
+                        ..
+                    } => Some((
+                        path.clone(),
+                        buffer.clone(),
+                        !preview.truncated && text_dirty(buffer, original),
+                    )),
+                    _ => None,
+                };
+                match save_target {
+                    Some((path, buffer, true)) => {
+                        match save_text_file(&path, &buffer) {
+                            Ok(()) => {
+                                self.reader_page_error = None;
+                                return;
+                            }
+                            Err(err) => {
+                                if let ReaderState::Text { save_error, .. } = &mut state {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    // Not dirty (or truncated, which can never be dirty):
+                    // nothing to write, just close.
+                    Some(_) => {
+                        self.reader_page_error = None;
+                        return;
+                    }
+                    None => {}
+                }
+                open = true;
+                close_clicked = false;
+            }
+            ConfirmAction::Cancel => {
+                if let ReaderState::Text { confirm_close, .. } = &mut state {
+                    *confirm_close = false;
+                }
+                open = true;
+                close_clicked = false;
+            }
+            ConfirmAction::None => {}
+        }
+        // Dirty case (!open/close but text_dirty_now): keep the state;
+        // the confirmation (armed above) is shown and the reader window
+        // reopens next frame.
+        if (!open || close_clicked) && !text_dirty_now {
             self.reader_page_error = None;
             return;
         }
@@ -1734,6 +2053,115 @@ fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
             "Jenis file ini belum didukung Reader, ya.".to_string()
         }
     }
+}
+
+fn text_dirty(buffer: &str, original: &str) -> bool {
+    buffer != original
+}
+
+/// Writes exactly `text` to `path` (the only write path for Reader edit
+/// mode). Errors name the path plus the OS error; callers wrap them for
+/// display in relaxed Indonesian.
+fn save_text_file(path: &Path, text: &str) -> Result<(), String> {
+    std::fs::write(path, text)
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn syntect_color_to_egui(color: syntect::highlighting::Color) -> egui::Color32 {
+    // syntect uses alpha 0 as its "unset" sentinel for some style
+    // fields; foregrounds must stay opaque to remain visible.
+    let alpha = if color.a == 0 { 255 } else { color.a };
+    egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, alpha)
+}
+
+fn reader_syntax_set() -> &'static syntect::parsing::SyntaxSet {
+    static SET: OnceLock<syntect::parsing::SyntaxSet> = OnceLock::new();
+    SET.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines)
+}
+
+fn reader_theme_set() -> &'static syntect::highlighting::ThemeSet {
+    static SET: OnceLock<syntect::highlighting::ThemeSet> = OnceLock::new();
+    SET.get_or_init(syntect::highlighting::ThemeSet::load_defaults)
+}
+
+fn append_plain_section(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    font_id: &egui::FontId,
+    color: egui::Color32,
+) {
+    if text.is_empty() {
+        return;
+    }
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: font_id.clone(),
+            color,
+            ..Default::default()
+        },
+    );
+}
+
+/// Builds a highlighted `LayoutJob` for `text` using syntect's built-in
+/// syntaxes/themes (dark `base16-ocean.dark`). Unknown extensions fall
+/// back to plain text; highlighting errors also degrade to a plain
+/// section instead of ever panicking.
+fn build_highlighted_layout_job(
+    text: &str,
+    path: &Path,
+    font_id: &egui::FontId,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    if text.is_empty() {
+        return job;
+    }
+    let syntax_set = reader_syntax_set();
+    let theme_set = reader_theme_set();
+    let fallback_color = egui::Color32::LIGHT_GRAY;
+    let Some(theme) = theme_set
+        .themes
+        .get("base16-ocean.dark")
+        .or_else(|| theme_set.themes.values().next())
+    else {
+        append_plain_section(&mut job, text, font_id, fallback_color);
+        return job;
+    };
+    let syntax = syntax_set
+        .find_syntax_for_file(path)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
+    let mut highlighter =
+        syntect::easy::HighlightLines::new(syntax, theme);
+    for line in syntect::util::LinesWithEndings::from(text) {
+        match highlighter.highlight_line(line, syntax_set) {
+            Ok(ranges) => {
+                for (style, piece) in ranges {
+                    append_plain_section(
+                        &mut job,
+                        piece,
+                        font_id,
+                        syntect_color_to_egui(style.foreground),
+                    );
+                }
+            }
+            Err(_) => {
+                append_plain_section(
+                    &mut job,
+                    line,
+                    font_id,
+                    theme
+                        .settings
+                        .foreground
+                        .map(syntect_color_to_egui)
+                        .unwrap_or(fallback_color),
+                );
+            }
+        }
+    }
+    job
 }
 
 /// Renders one PDF page at 150 DPI (via `render_pdf_page_png`) and loads
@@ -1918,6 +2346,77 @@ mod tests {
 
         let image = wrap_reader_error(ReaderKind::Image, "The image format could not be determined");
         assert!(image.contains("Gambarnya"), "unexpected: {image}");
+    }
+
+    #[test]
+    fn save_text_file_writes_exact_contents_and_overwrites() {
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-save-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("note.txt");
+        std::fs::write(&path, b"old contents that should disappear").unwrap();
+
+        save_text_file(&path, "halo\nbaris kedua\n").expect("save should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "halo\nbaris kedua\n");
+
+        save_text_file(&path, "").expect("empty save should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+
+        let missing = dir.join("nope").join("missing.txt");
+        let err = save_text_file(&missing, "x").expect_err("missing parent must fail");
+        assert!(err.contains("missing.txt"), "error names path: {err}");
+
+        assert!(text_dirty("a", "b"));
+        assert!(!text_dirty("a", "a"));
+        assert_eq!(
+            syntect_color_to_egui(syntect::highlighting::Color { r: 10, g: 20, b: 30, a: 255 }),
+            egui::Color32::from_rgb(10, 20, 30)
+        );
+        assert_eq!(
+            syntect_color_to_egui(syntect::highlighting::Color { r: 10, g: 20, b: 30, a: 0 }),
+            egui::Color32::from_rgba_unmultiplied(10, 20, 30, 255)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn highlighted_job_preserves_text_for_known_and_unknown_paths() {
+        let font = egui::FontId::monospace(14.0);
+        let code = "fn main() { println!(\"halo\"); }\n";
+        let job =
+            build_highlighted_layout_job(code, Path::new("main.rs"), &font);
+        assert_eq!(job.text, code);
+        let joined: String = job
+            .sections
+            .iter()
+            .map(|section| &job.text[section.byte_range.clone()])
+            .collect();
+        assert_eq!(joined, code);
+        assert!(!job.sections.is_empty());
+
+        // Unknown extension / no extension / empty: plain fallback, no panic.
+        let weird = build_highlighted_layout_job(
+            "caf\u{00e9} \u{1f600}\nsecond line",
+            Path::new("notes.unknownext"),
+            &font,
+        );
+        assert_eq!(weird.text, "caf\u{00e9} \u{1f600}\nsecond line");
+        let joined: String = weird
+            .sections
+            .iter()
+            .map(|section| &weird.text[section.byte_range.clone()])
+            .collect();
+        assert_eq!(joined, "caf\u{00e9} \u{1f600}\nsecond line");
+
+        let empty = build_highlighted_layout_job("", Path::new("a.txt"), &font);
+        assert!(empty.sections.is_empty());
     }
 
     #[test]
