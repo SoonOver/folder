@@ -138,6 +138,10 @@ permission-denied folders or unreadable files.
    ("semua yang bisa"). PDF rendering via system poppler (`pdftoppm`)
    in v1; double-click on supported types opens the Reader, other
    files keep opening in their default app.
+7. **Look & feel (owner, 2026-12-13):** ASCII art (inspired by ryoku.dev
+   / GitHub references) used ONLY as background/decoration — e.g. the
+   empty-folder state — while the rest of the UI stays a normal file
+   manager. Font is JetBrains Mono everywhere.
 
 ## Left to the builder
 
