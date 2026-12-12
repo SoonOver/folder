@@ -2,8 +2,10 @@
 //!
 //! Paragraphs are read from (and edited directly in) the original package's
 //! `word/document.xml`; every other zip entry is preserved unchanged. An
-//! edited paragraph keeps its paragraph properties and the first run's
-//! properties; any other runs in that paragraph collapse into the first run.
+//! unchanged paragraph (edited text equal to its original text) is copied
+//! through verbatim, events untouched. A changed paragraph keeps its
+//! paragraph properties and the first run's properties; any other runs in
+//! that paragraph collapse into the first run.
 //!
 //! Only outermost `w:p` elements become paragraphs: a `w:p` nested inside
 //! another `w:p` (e.g. in a textbox) is not separately editable — its text
@@ -71,7 +73,7 @@ pub fn save_docx(path: &Path, paragraphs: &[DocxParagraph]) -> Result<(), String
             paragraphs.len()
         ));
     }
-    let new_xml = transform_document_xml(&xml, paragraphs, path)?;
+    let new_xml = transform_document_xml(&xml, paragraphs, &original, path)?;
 
     // Write the new zip to a temp file in the same directory, then rename it
     // over the original. On any failure the temp file is removed and the
@@ -495,6 +497,10 @@ fn emit_text_content(writer: &mut Writer<Vec<u8>>, text: &str, path: &Path) -> R
 
 #[derive(PartialEq)]
 enum CopyState {
+    /// Inside an unchanged paragraph: every event passes through verbatim
+    /// until the outermost `w:p` ends. `nested_p` counts nested `w:p`
+    /// starts (e.g. textbox paragraphs) still open inside it.
+    Verbatim { nested_p: usize },
     /// Copying a preserved subtree (w:pPr or first run's w:rPr) verbatim.
     Copying { depth: usize },
     /// Inside a paragraph, before its first `<w:r>`.
@@ -524,8 +530,19 @@ fn emit_replacement_run(
 fn transform_document_xml(
     xml: &str,
     paragraphs: &[DocxParagraph],
+    original: &[DocxParagraph],
     path: &Path,
 ) -> Result<Vec<u8>, String> {
+    // A paragraph whose edited text equals its original text is copied
+    // through verbatim (unlike a changed paragraph, which collapses to
+    // its first run). Both vectors were validated to the same length in
+    // `save_docx` against the pre-parsed original.
+    let is_unchanged = |idx: usize| -> bool {
+        match (paragraphs.get(idx), original.get(idx)) {
+            (Some(edited), Some(orig)) => edited.text == orig.text,
+            _ => false,
+        }
+    };
     let malformed = |detail: &str| {
         format!(
             "malformed XML in {DOCUMENT_ENTRY} of {}: {detail}",
@@ -558,13 +575,25 @@ fn transform_document_xml(
                             writer
                                 .write_event(Event::Start(e.clone()))
                                 .map_err(|er| write_io_err(er, path))?;
-                            state = Some(CopyState::BeforeFirstRun);
+                            state = Some(if is_unchanged(para_index) {
+                                CopyState::Verbatim { nested_p: 0 }
+                            } else {
+                                CopyState::BeforeFirstRun
+                            });
                             para_index += 1;
                         } else {
                             writer
                                 .write_event(Event::Start(e))
                                 .map_err(|er| write_io_err(er, path))?;
                         }
+                    }
+                    Some(CopyState::Verbatim { nested_p }) => {
+                        if name == "w:p" {
+                            *nested_p += 1;
+                        }
+                        writer
+                            .write_event(Event::Start(e))
+                            .map_err(|er| write_io_err(er, path))?;
                     }
                     Some(CopyState::Copying { depth }) => {
                         writer
@@ -607,7 +636,12 @@ fn transform_document_xml(
                 let name = e.name().as_ref().to_string();
                 match &mut state {
                     None => {
-                        if name == "w:p" {
+                        if name == "w:p" && is_unchanged(para_index) {
+                            writer
+                                .write_event(Event::Empty(e))
+                                .map_err(|er| write_io_err(er, path))?;
+                            para_index += 1;
+                        } else if name == "w:p" {
                             // Expand <w:p/> so the edited text has a home.
                             let text = paragraphs
                                 .get(para_index)
@@ -629,7 +663,7 @@ fn transform_document_xml(
                                 .map_err(|er| write_io_err(er, path))?;
                         }
                     }
-                    Some(CopyState::Copying { .. }) => {
+                    Some(CopyState::Verbatim { .. } | CopyState::Copying { .. }) => {
                         writer
                             .write_event(Event::Empty(e))
                             .map_err(|er| write_io_err(er, path))?;
@@ -678,6 +712,18 @@ fn transform_document_xml(
                         writer
                             .write_event(Event::End(e))
                             .map_err(|er| write_io_err(er, path))?;
+                    }
+                    Some(CopyState::Verbatim { nested_p }) => {
+                        writer
+                            .write_event(Event::End(e))
+                            .map_err(|er| write_io_err(er, path))?;
+                        if name == "w:p" {
+                            if *nested_p > 0 {
+                                *nested_p -= 1;
+                            } else {
+                                state = None;
+                            }
+                        }
                     }
                     Some(CopyState::Copying { depth }) => {
                         writer
@@ -775,7 +821,7 @@ fn transform_document_xml(
                             .write_event(other.borrow())
                             .map_err(|er| write_io_err(er, path))?;
                     }
-                    Some(CopyState::Copying { .. }) => {
+                    Some(CopyState::Verbatim { .. } | CopyState::Copying { .. }) => {
                         writer
                             .write_event(other.borrow())
                             .map_err(|er| write_io_err(er, path))?;
@@ -1048,6 +1094,35 @@ mod tests {
         save_docx(&path, &doc.paragraphs).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_paragraph_keeps_inner_formatting_when_sibling_edited() {
+        let dir = temp_dir("verbatim");
+        let path = dir.join("verbatim.docx");
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:r><w:t>Plain </w:t></w:r>",
+                "<w:r><w:rPr><w:b/></w:rPr><w:t>boldtail</w:t></w:r></w:p>",
+                "<w:p><w:r><w:t>To edit</w:t></w:r></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs.len(), 2);
+        doc.paragraphs[1].text = "Edited B".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "Plain boldtail");
+        assert_eq!(reloaded.paragraphs[1].text, "Edited B");
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t>boldtail</w:t></w:r>"),
+            "unchanged paragraph's second-run bold markup lost: {xml}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
