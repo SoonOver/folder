@@ -9,8 +9,9 @@ use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
     TextPreview,
 };
-use crate::xlsx::{load_xlsx, save_xlsx, XlsxCell, XlsxDocument, XlsxSheet};
+use crate::runner::{OutStream, RunEvent, RunHandle, RunPlan};
 use crate::search::{start_search, SearchBatch, SearchHit, MAX_RESULTS};
+use crate::xlsx::{load_xlsx, save_xlsx, XlsxCell, XlsxDocument, XlsxSheet};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -58,6 +59,34 @@ const PDF_MAX_DIMENSION: u32 = 2200;
 const PDF_CACHE_MAX_PAGES: usize = 6;
 /// Longest side (px) an opened image is downscaled to before upload.
 const IMAGE_MAX_DIMENSION: u32 = 2048;
+
+/// Cap on stored run-output lines in the Reader's output panel; past
+/// the cap the oldest lines are dropped (see `push_output_line`).
+const RUN_OUTPUT_MAX_LINES: usize = 5_000;
+/// Height (px) reserved below the editor for the run output panel
+/// (header + note + the scrolling line area itself).
+const RUN_OUTPUT_PANEL_HEIGHT: f32 = 200.0;
+
+/// One stored output line: `(Some(Stdout/Stderr), text)` for program
+/// output, `(None, text)` for a dim step marker (`[rustc]` etc.),
+/// rendered dim gray instead of a stream color.
+type RunOutputLine = (Option<OutStream>, String);
+
+/// App-level run state for the Reader's Run panel. `handle` is `None`
+/// only for a synthetic failed-start state (so a `runner::start` error
+/// has somewhere red to render); a real run always has one.
+pub(crate) struct RunUiState {
+    handle: Option<RunHandle>,
+    lines: Vec<RunOutputLine>,
+    running: bool,
+    status: Option<String>,
+    /// `true` when `status` came from a `Failed` event / start error
+    /// (rendered red in the panel header).
+    failed: bool,
+    /// Set by polling when new lines landed, so the panel sticks to
+    /// the bottom for that frame even if the run just finished.
+    output_changed: bool,
+}
 
 /// Loads JetBrains Mono from a system font path and points both the
 /// proportional and monospace families at it, so the whole UI (including
@@ -239,6 +268,11 @@ pub enum ReaderState {
         /// only visible rows from these slices instead of laying out
         /// the whole buffer as one label.
         line_ranges: Vec<(usize, usize)>,
+        /// `runner::plan_for` for this file, computed ONCE from the
+        /// absolutized path when the reader opened (toolchain installs
+        /// during the session are out of scope). `None` = the file's
+        /// extension has no runner, so no Run button is shown.
+        run_plan: Option<RunPlan>,
     },
     Image {
         path: PathBuf,
@@ -393,6 +427,12 @@ pub struct FileManagerApp {
     /// Bumped on every start/cancel so batches from a superseded search
     /// (whose receiver is dropped) can never be polled into the new one.
     search_generation: u64,
+    /// Active/last run shown in the Reader's output panel, if any.
+    /// Stopped and dropped whenever the reader closes or is replaced.
+    run_state: Option<RunUiState>,
+    /// Whether the missing-toolchain dialog is open (its plan is read
+    /// from the current Text reader's cached `run_plan`).
+    show_missing_tools: bool,
 }
 
 impl Default for FileManagerApp {
@@ -431,6 +471,8 @@ impl Default for FileManagerApp {
             search_truncated: false,
             search_active: false,
             search_generation: 0,
+            run_state: None,
+            show_missing_tools: false,
         };
         app.refresh();
         app
@@ -643,7 +685,17 @@ impl FileManagerApp {
             if let Some(state) = &mut self.reader {
                 reader_set_confirm_close(state, true);
             }
+        } else {
+            // Not dirty: the app really exits now, so stop any run
+            // first — dropping the handle alone would orphan the child
+            // process (the runner core only kills on `stop()`).
+            self.stop_run();
         }
+    }
+
+    /// Stop the active run (if any) and drop its UI state.
+    fn stop_run(&mut self) {
+        stop_run_ui(&mut self.run_state);
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -1683,11 +1735,18 @@ impl FileManagerApp {
         self.pending_reader_request = None;
         self.quit_after_reader_confirm = false;
         self.reader_page_error = None;
+        // Replacing the reader stops any run from the previous file.
+        self.stop_run();
+        self.show_missing_tools = false;
         self.reader = Some(match classify(&path) {
             ReaderKind::Text => match load_text(&path) {
                 Ok(preview) => {
                     let text = preview.text.clone();
                     let line_ranges = compute_line_ranges(&preview.text);
+                    // Plan once, from the absolutized path: runner steps
+                    // run with cwd = the file's directory, so a relative
+                    // file arg would double-descend into it.
+                    let run_plan = crate::runner::plan_for(&absolutize(&path));
                     ReaderState::Text {
                         path,
                         preview,
@@ -1698,6 +1757,7 @@ impl FileManagerApp {
                         confirm_close: false,
                         highlight_cache: Arc::new(Mutex::new(None)),
                         line_ranges,
+                        run_plan,
                     }
                 }
                 Err(err) => ReaderState::Error {
@@ -1835,6 +1895,8 @@ impl FileManagerApp {
             // against, so drop it rather than leak it into a later open.
             self.pending_reader_request = None;
             self.quit_after_reader_confirm = false;
+            self.stop_run();
+            self.show_missing_tools = false;
             return;
         };
         let state_path = match &state {
@@ -1982,6 +2044,15 @@ impl FileManagerApp {
                 message,
             };
         }
+        // Poll the run (if any) before rendering, then take the run
+        // state out so the window closure below can render/mutate the
+        // output panel; it is put back at the end of this fn (or
+        // stopped + dropped on every reader-closing return path).
+        if let Some(run) = self.run_state.as_mut() {
+            poll_run_ui(run, ctx);
+        }
+        let mut run_ui = self.run_state.take();
+        let mut run_clicked = false;
         let spreadsheet_sized = matches!(state, ReaderState::Csv { .. } | ReaderState::Xlsx { .. });
         let no_dialog_open = self.pending_op.is_none();
         let title = format!(
@@ -2023,6 +2094,7 @@ impl FileManagerApp {
                     confirm_close,
                     highlight_cache,
                     line_ranges,
+                    run_plan,
                 } => {
                     let truncated = preview.truncated;
                     let dirty = text_dirty(buffer, original);
@@ -2063,6 +2135,17 @@ impl FileManagerApp {
                                 *editing = true;
                             }
                         }
+                        if run_plan.is_some() {
+                            let running_now =
+                                run_ui.as_ref().is_some_and(|run| run.running);
+                            let run_label = if running_now { "Running…" } else { "Run" };
+                            if ui
+                                .add_enabled(!running_now, egui::Button::new(run_label))
+                                .clicked()
+                            {
+                                run_clicked = true;
+                            }
+                        }
                         if dirty {
                             ui.label("\u{2022} modified");
                         }
@@ -2098,6 +2181,13 @@ impl FileManagerApp {
                             }
                         }
                     }
+                    // When the output panel is showing it gets the
+                    // bottom strip; the editor/view area takes the rest.
+                    let editor_max_height = if run_ui.is_some() {
+                        (ui.available_height() - RUN_OUTPUT_PANEL_HEIGHT).max(60.0)
+                    } else {
+                        f32::INFINITY
+                    };
                     if *editing && !truncated {
                         // Highlighted editable editor. The layouter caches
                         // the syntect job per buffer hash (in the state's
@@ -2155,7 +2245,7 @@ impl FileManagerApp {
                             job.wrap.break_anywhere = true;
                             ui.fonts_mut(|f| f.layout_job(job))
                         };
-                        egui::ScrollArea::both().show(ui, |ui| {
+                        egui::ScrollArea::both().max_height(editor_max_height).show(ui, |ui| {
                             let editor_font = ui
                                 .style()
                                 .text_styles
@@ -2171,7 +2261,7 @@ impl FileManagerApp {
                             reader_editor_focus = editor_response.has_focus();
                         });
                     } else if buffer.is_empty() {
-                        egui::ScrollArea::both().show(ui, |ui| {
+                        egui::ScrollArea::both().max_height(editor_max_height).show(ui, |ui| {
                             ui.label("(file kosong)");
                         });
                     } else {
@@ -2183,7 +2273,7 @@ impl FileManagerApp {
                         // code/log files.
                         let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
                         let total_rows = line_ranges.len();
-                        egui::ScrollArea::both().show_rows(
+                        egui::ScrollArea::both().max_height(editor_max_height).show_rows(
                             ui,
                             row_height,
                             total_rows,
@@ -2201,6 +2291,83 @@ impl FileManagerApp {
                                 }
                             },
                         );
+                    }
+                    if run_ui.is_some() {
+                        ui.separator();
+                        let (status_text, status_failed, is_running) = run_ui
+                            .as_ref()
+                            .map_or((None, false, false), |run| {
+                                (run.status.clone(), run.failed, run.running)
+                            });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Output").strong());
+                            if let Some(status) = &status_text {
+                                let mut rich = egui::RichText::new(status).strong();
+                                if status_failed {
+                                    rich = rich.color(egui::Color32::from_rgb(255, 120, 120));
+                                }
+                                ui.label(rich);
+                            } else if is_running {
+                                ui.label("Running…");
+                            }
+                            if is_running && ui.button("Stop").clicked() {
+                                if let Some(run) = run_ui.as_mut() {
+                                    if let Some(handle) = run.handle.as_ref() {
+                                        handle.stop();
+                                    }
+                                }
+                            }
+                            if ui.button("Clear").clicked() {
+                                if let Some(run) = run_ui.as_mut() {
+                                    run.lines.clear();
+                                }
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new("No stdin support")
+                                .small()
+                                .color(egui::Color32::GRAY),
+                        );
+                        let stick_to_bottom = run_ui
+                            .as_ref()
+                            .is_some_and(|run| run.running || run.output_changed);
+                        egui::ScrollArea::vertical()
+                            .id_salt("reader-run-output")
+                            .auto_shrink([false, false])
+                            .max_height(RUN_OUTPUT_PANEL_HEIGHT - 50.0)
+                            .show(ui, |ui| {
+                                let mut last_response = None;
+                                if let Some(run) = run_ui.as_ref() {
+                                    for (stream, text) in &run.lines {
+                                        let color = match stream {
+                                            None => egui::Color32::GRAY,
+                                            Some(OutStream::Stdout) => {
+                                                egui::Color32::LIGHT_GRAY
+                                            }
+                                            Some(OutStream::Stderr) => {
+                                                egui::Color32::from_rgb(255, 120, 120)
+                                            }
+                                        };
+                                        let shown = if text.is_empty() { " " } else { text };
+                                        last_response = Some(ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(shown)
+                                                    .monospace()
+                                                    .color(color),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        ));
+                                    }
+                                }
+                                if stick_to_bottom {
+                                    if let Some(response) = last_response {
+                                        response.scroll_to_me(Some(egui::Align::BOTTOM));
+                                    }
+                                }
+                            });
+                        if let Some(run) = run_ui.as_mut() {
+                            run.output_changed = false;
+                        }
                     }
                 }
                 ReaderState::Docx {
@@ -2741,6 +2908,88 @@ impl FileManagerApp {
                 }
             });
         self.reader_has_focus = reader_editor_focus;
+        if run_clicked {
+            // Run was clicked in the toolbar; the actual start happens
+            // here (outside the window closure) so it can use `self`
+            // and the taken run state freely.
+            let target = match &state {
+                ReaderState::Text {
+                    path,
+                    preview,
+                    buffer,
+                    original,
+                    run_plan,
+                    ..
+                } => Some((
+                    path.clone(),
+                    preview.truncated,
+                    text_dirty(buffer, original),
+                    run_plan.clone(),
+                )),
+                _ => None,
+            };
+            if let Some((path, truncated, dirty, plan)) = target {
+                // Dirty non-truncated buffer: save first via the same
+                // write + snapshot refresh as the Save button; on
+                // failure show the save error and do not run.
+                // Truncated previews run the on-disk file as-is.
+                let mut may_run = true;
+                if !truncated && dirty {
+                    may_run = match &mut state {
+                        ReaderState::Text {
+                            path: save_path,
+                            buffer,
+                            original,
+                            save_error,
+                            ..
+                        } => match save_text_file(save_path, buffer) {
+                            Ok(()) => {
+                                *original = buffer.clone();
+                                *save_error = None;
+                                true
+                            }
+                            Err(err) => {
+                                *save_error = Some(format!(
+                                    "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                ));
+                                false
+                            }
+                        },
+                        _ => false,
+                    };
+                }
+                if may_run {
+                    match plan {
+                        None => {}
+                        Some(plan) if !plan.missing.is_empty() => {
+                            self.show_missing_tools = true;
+                        }
+                        Some(plan) => {
+                            match crate::runner::start(&plan, &absolutize(&path)) {
+                                Ok(handle) => {
+                                    stop_run_ui(&mut run_ui);
+                                    run_ui = Some(RunUiState {
+                                        handle: Some(handle),
+                                        lines: Vec::new(),
+                                        running: true,
+                                        status: None,
+                                        failed: false,
+                                        output_changed: false,
+                                    });
+                                }
+                                Err(err) => {
+                                    stop_run_ui(&mut run_ui);
+                                    run_ui = Some(failed_run_ui(&format_run_start_error(
+                                        &err,
+                                    )));
+                                }
+                            }
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+            }
+        }
         // Dirty-close guard: a close attempt (window X or the Close
         // button) on a dirty reader arms the confirmation instead
         // of closing; the reader state (and edits) is kept either way.
@@ -2835,6 +3084,10 @@ impl FileManagerApp {
         }
         match confirm_action {
             ConfirmAction::Discard => {
+                // Closing/replacing the reader stops any active run;
+                // dropping the handle alone would orphan the child.
+                stop_run_ui(&mut run_ui);
+                self.show_missing_tools = false;
                 self.reader_page_error = None;
                 // Discard of a pending app quit exits without saving;
                 // the taken reader state is dropped with this return.
@@ -2860,6 +3113,7 @@ impl FileManagerApp {
                 if reader_is_dirty(&state) {
                     match save_reader(&mut state) {
                         Ok(()) => {
+                            stop_run_ui(&mut run_ui);
                             self.reader_page_error = None;
                             if let Some(next) = self.pending_reader_request.take() {
                                 self.open_reader(ctx, next);
@@ -2879,6 +3133,7 @@ impl FileManagerApp {
                 } else {
                     // Reverted to clean while asking: nothing to write,
                     // just open the pending file.
+                    stop_run_ui(&mut run_ui);
                     self.reader_page_error = None;
                     if let Some(next) = self.pending_reader_request.take() {
                         self.open_reader(ctx, next);
@@ -2893,6 +3148,8 @@ impl FileManagerApp {
                 if reader_is_dirty(&state) {
                     match save_reader(&mut state) {
                         Ok(()) => {
+                            stop_run_ui(&mut run_ui);
+                            self.show_missing_tools = false;
                             self.reader_page_error = None;
                             self.pending_reader_request = None;
                             // A pending app quit exits once saved;
@@ -2912,6 +3169,8 @@ impl FileManagerApp {
                     }
                 } else {
                     // Not dirty: nothing to write, just close.
+                    stop_run_ui(&mut run_ui);
+                    self.show_missing_tools = false;
                     self.reader_page_error = None;
                     self.pending_reader_request = None;
                     if self.quit_after_reader_confirm {
@@ -2941,6 +3200,8 @@ impl FileManagerApp {
         if (!open || close_clicked) && !dirty_now {
             // Closing the reader supersedes a held open request (the
             // buffer was saved or reverted clean, so nothing is lost).
+            stop_run_ui(&mut run_ui);
+            self.show_missing_tools = false;
             self.pending_reader_request = None;
             self.quit_after_reader_confirm = false;
             self.reader_page_error = None;
@@ -2980,7 +3241,70 @@ impl FileManagerApp {
                 }
             }
         }
+        self.run_state = run_ui;
         self.reader = Some(state);
+    }
+
+    fn show_missing_tools_window(&mut self, ctx: &egui::Context) {
+        if !self.show_missing_tools {
+            return;
+        }
+        let plan = match &self.reader {
+            Some(ReaderState::Text { run_plan: Some(plan), .. }) => plan.clone(),
+            _ => {
+                self.show_missing_tools = false;
+                return;
+            }
+        };
+        if plan.missing.is_empty() {
+            self.show_missing_tools = false;
+            return;
+        }
+        let mut open = true;
+        let mut close_clicked = false;
+        egui::Window::new("Toolchain needed")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Supaya file ini ({}) bisa dijalankan, tool berikut belum terpasang di komputer ini, ya.",
+                    plan.language
+                ));
+                for tool in &plan.missing {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&tool.tool).strong());
+                    if !tool.install_command.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&tool.install_command).monospace(),
+                            )
+                            .selectable(true),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Salin perintah").clicked() {
+                                ctx.copy_text(tool.install_command.clone());
+                            }
+                            if let Some(url) = &tool.download_url {
+                                if ui.button("Download…").clicked() {
+                                    let _ = opener::open(url);
+                                }
+                            }
+                        });
+                    } else if let Some(url) = &tool.download_url {
+                        if ui.button("Download…").clicked() {
+                            let _ = opener::open(url);
+                        }
+                    }
+                }
+                ui.add_space(4.0);
+                if ui.button("Tutup").clicked() {
+                    close_clicked = true;
+                }
+            });
+        if close_clicked || !open {
+            self.show_missing_tools = false;
+        }
     }
 
     fn show_error_window(&mut self, ctx: &egui::Context) {
@@ -3065,6 +3389,7 @@ impl eframe::App for FileManagerApp {
         self.show_error_window(ctx);
         self.show_pending_op(ctx);
         self.show_reader(ctx);
+        self.show_missing_tools_window(ctx);
     }
 }
 
@@ -3685,6 +4010,139 @@ fn render_grid(
 
 fn text_dirty(buffer: &str, original: &str) -> bool {
     buffer != original
+}
+
+/// Make `path` absolute (`std::path::absolute`: joins the current dir
+/// for relative paths and lexically normalizes `.`/`..` best-effort).
+/// Runner steps execute with cwd = the file's parent directory and
+/// receive the file path verbatim, so a relative path would
+/// double-descend; both `plan_for` and `start` get this absolute form.
+fn absolutize(path: &Path) -> PathBuf {
+    match std::path::absolute(path) {
+        Ok(absolute) => absolute,
+        Err(_) => {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                match std::env::current_dir() {
+                    Ok(cwd) => cwd.join(path),
+                    Err(_) => path.to_path_buf(),
+                }
+            }
+        }
+    }
+}
+
+/// Append one output line, dropping the oldest lines past
+/// [`RUN_OUTPUT_MAX_LINES`] so a chatty program cannot grow the
+/// panel's stored lines without bound.
+fn push_output_line(lines: &mut Vec<RunOutputLine>, line: RunOutputLine) {
+    lines.push(line);
+    if lines.len() > RUN_OUTPUT_MAX_LINES {
+        let excess = lines.len() - RUN_OUTPUT_MAX_LINES;
+        lines.drain(..excess);
+    }
+}
+
+/// Stop the run behind `run` (if any) and drop the whole state.
+/// Dropping a `RunHandle` alone does NOT kill the child process.
+fn stop_run_ui(run: &mut Option<RunUiState>) {
+    if let Some(state) = run.take() {
+        if let Some(handle) = state.handle.as_ref() {
+            handle.stop();
+        }
+    }
+}
+
+/// Status label text for a `Finished(code)` event.
+fn finished_status_text(code: Option<i32>) -> String {
+    match code {
+        Some(0) => "Finished".to_string(),
+        Some(n) => format!("Exited with code {n}"),
+        None => "Stopped".to_string(),
+    }
+}
+
+/// Status label text for a `Failed(msg)` event.
+fn failed_status_text(msg: &str) -> String {
+    format!("Failed: {msg}")
+}
+
+/// Display text for a `runner::start` error: relaxed-Indonesian
+/// headline plus the raw detail, matching the save-error pattern.
+fn format_run_start_error(err: &str) -> String {
+    format!("File-nya gagal dijalankan, ya.\nDetail: {err}")
+}
+
+/// Synthetic failed run state for a `runner::start` error, so the
+/// message renders in the output panel as red (stderr) lines.
+fn failed_run_ui(message: &str) -> RunUiState {
+    let mut lines: Vec<RunOutputLine> = message
+        .lines()
+        .map(|line| (Some(OutStream::Stderr), line.to_string()))
+        .collect();
+    if lines.is_empty() {
+        lines.push((Some(OutStream::Stderr), message.to_string()));
+    }
+    RunUiState {
+        handle: None,
+        lines,
+        running: false,
+        status: Some("Failed".to_string()),
+        failed: true,
+        output_changed: true,
+    }
+}
+
+/// Drain pending runner events into `state` (called once per frame
+/// while the Reader is drawn) and keep repainting while running so
+/// output streams live without further input.
+fn poll_run_ui(state: &mut RunUiState, ctx: &egui::Context) {
+    let mut events: Vec<RunEvent> = Vec::new();
+    let mut disconnected = false;
+    if let Some(handle) = state.handle.as_ref() {
+        loop {
+            match handle.rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
+    for event in events {
+        match event {
+            RunEvent::StepStarted(label) => {
+                push_output_line(&mut state.lines, (None, format!("[{label}]")));
+                state.output_changed = true;
+            }
+            RunEvent::Line(stream, text) => {
+                push_output_line(&mut state.lines, (Some(stream), text));
+                state.output_changed = true;
+            }
+            RunEvent::Finished(code) => {
+                state.running = false;
+                state.failed = false;
+                state.status = Some(finished_status_text(code));
+            }
+            RunEvent::Failed(msg) => {
+                state.running = false;
+                state.failed = true;
+                state.status = Some(failed_status_text(&msg));
+            }
+        }
+    }
+    if disconnected && state.running {
+        // The runner thread is gone without a terminal event (should
+        // not happen — the core always sends one); don't spin forever.
+        state.running = false;
+        state.status = Some(finished_status_text(None));
+    }
+    if state.running {
+        ctx.request_repaint();
+    }
 }
 
 /// `true` when closing the main window must be blocked behind the
@@ -4467,6 +4925,7 @@ mod tests {
                 confirm_close: false,
                 highlight_cache: Arc::new(Mutex::new(None)),
                 line_ranges: compute_line_ranges(original),
+                run_plan: None,
             })
         };
         // Dirty (edited, or edited then toggled back to view): hold the
@@ -5126,6 +5585,67 @@ mod tests {
         assert_eq!(h2.format.font_id.size, 18.0);
         // The grouped job text equals the paragraph texts joined by breaks.
         assert_eq!(jobs[0].text, "Title\n\nbody");
+    }
+
+    #[test]
+    fn absolutize_absolute_path_passthrough() {
+        let p = Path::new("/tmp/some/dir/main.py");
+        assert_eq!(absolutize(p), p);
+    }
+
+    #[test]
+    fn absolutize_relative_path_becomes_absolute() {
+        let abs = absolutize(Path::new("sub/dir/main.py"));
+        assert!(abs.is_absolute(), "{abs:?}");
+        assert_eq!(
+            abs.file_name().and_then(|n| n.to_str()),
+            Some("main.py"),
+            "{abs:?}"
+        );
+        assert_eq!(
+            abs.parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|n| n.to_str()),
+            Some("dir"),
+            "{abs:?}"
+        );
+    }
+
+    #[test]
+    fn push_output_line_caps_at_max_and_drops_oldest() {
+        let mut lines: Vec<RunOutputLine> = Vec::new();
+        for i in 0..(RUN_OUTPUT_MAX_LINES + 3) {
+            push_output_line(
+                &mut lines,
+                (Some(OutStream::Stdout), i.to_string()),
+            );
+        }
+        assert_eq!(lines.len(), RUN_OUTPUT_MAX_LINES);
+        assert_eq!(lines.first().map(|(_, t)| t.as_str()), Some("3"));
+        assert_eq!(
+            lines.last().map(|(_, t)| t.as_str()),
+            Some((RUN_OUTPUT_MAX_LINES + 2).to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn run_status_texts_format() {
+        assert_eq!(finished_status_text(Some(0)), "Finished");
+        assert_eq!(finished_status_text(Some(3)), "Exited with code 3");
+        assert_eq!(finished_status_text(None), "Stopped");
+        assert_eq!(failed_status_text("boom"), "Failed: boom");
+        let formatted = format_run_start_error("nope");
+        assert!(formatted.contains("gagal dijalankan"), "{formatted}");
+        assert!(formatted.contains("Detail: nope"), "{formatted}");
+        let failed = failed_run_ui(&formatted);
+        assert!(!failed.running);
+        assert!(failed.failed);
+        assert!(failed.handle.is_none());
+        assert_eq!(failed.lines.len(), 2);
+        assert!(failed
+            .lines
+            .iter()
+            .all(|(stream, _)| *stream == Some(OutStream::Stderr)));
     }
 
     #[test]
