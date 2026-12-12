@@ -71,6 +71,77 @@ Every editor in the Reader is manual-save. Nothing writes to disk while
 you type, and the dirty indicator plus the close confirmation cover the
 Reader window, opening another file, and quitting the app.
 
+## Built for large files
+
+Opening a big file should not hang the window. Text view renders only the
+lines on screen and previews at most 2 MiB. Syntax highlighting turns off
+above 256 KiB so typing stays responsive. Spreadsheet grids build only
+the cells inside the viewport, so a 100,000 row by 200 column CSV scrolls
+like a small one. PDF pages render on a background thread, cache the last
+few pages, and prefetch the next one. DOCX view draws paragraphs as
+grouped text jobs instead of one widget per paragraph.
+
+## Run code from the Reader
+
+Text and code files get a Run button. Folder looks for a toolchain on your
+system and compiles or runs the file in its own folder: Rust (single file
+with rustc, or cargo run inside a Cargo project), C and C++ with
+cc/gcc/clang or c++/g++/clang++, Go, Java single-file programs, Python,
+Node.js, TypeScript through tsx, bash, Ruby, Perl, PHP, and Lua. Output
+streams into a panel under the editor with a Stop button. There is no
+stdin support yet.
+
+If the toolchain is missing, Run opens a dialog instead of failing
+silently. Each missing tool lists the Arch install command with a copy
+button and a download link to the official page. Folder never downloads
+or runs installers by itself. A dirty buffer is saved before a run starts,
+and only when the toolchain is actually there.
+
+## Editing documents, Office style
+
+DOCX and XLSX editing presents ribbon-style toolbars.
+
+For DOCX, select a paragraph and use the ribbon to toggle bold, italic,
+and underline, set the font name and size, align left, center, right, or
+justify, and apply paragraph styles (Normal, Heading 1 to 3, Title).
+Saving writes the formatting into the paragraph's first run in the
+original package. The preview inside Folder approximates fonts it does
+not have installed; the saved file carries the real names.
+
+For XLSX, the formula bar shows the selected cell's formula or value,
+the name box jumps to an address like `B7`, and grid cells show computed
+values with number formats applied (0, 0.00, percent, thousands
+separators). The style toolbar sets bold, italic, underline, font, size,
+fill, alignment, wrap, and number format on the selection. Shift-click
+extends a selection, and the status line reports Sum, Average, and Count
+over the numeric cells in it. Renaming a sheet recreates it, so charts
+and drawings on that sheet are not carried over.
+
+## Markdown and Mermaid
+
+Markdown files open in the text editor as before, with a Preview toggle
+that renders headings, lists, tables, task lists, code blocks, and links
+in place. Fenced `mermaid` blocks and `.mmd` files render as diagrams:
+flowcharts, sequence diagrams, git graphs, and pie charts. Diagram types
+outside that subset fall back to showing the source text.
+
+## How this repo grew
+
+```mermaid
+gitGraph
+  commit id: "spec + plan"
+  commit id: "file manager core"
+  commit id: "confirmation dialogs"
+  tag: "v1"
+  commit id: "global search"
+  commit id: "reader edit mode"
+  commit id: "docx, xlsx, csv"
+  commit id: "performance overhaul"
+  commit id: "run panel"
+  commit id: "office ribbon"
+  commit id: "markdown + mermaid"
+```
+
 ## Build
 
 You need a stable Rust toolchain. PDF rendering needs poppler at runtime
