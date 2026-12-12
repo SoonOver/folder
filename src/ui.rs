@@ -3158,6 +3158,13 @@ impl FileManagerApp {
                         // CHANGE, and None -> None is not one).
                         formula_bar_draft.clear();
                         name_box_draft.clear();
+                        // Same stale-display trap for the style
+                        // toolbar drafts (they reseed under the same
+                        // selection-change condition): blank them too.
+                        // Empty + no selection stays blank; the first
+                        // selection reseeds from its cell as before.
+                        xlsx_font_draft.clear();
+                        xlsx_font_size_draft.clear();
                     }
                 }
                 if add_sheet_clicked {
@@ -3190,6 +3197,8 @@ impl FileManagerApp {
                     // no stale bar/name-box text from the old sheet.
                     formula_bar_draft.clear();
                     name_box_draft.clear();
+                    xlsx_font_draft.clear();
+                    xlsx_font_size_draft.clear();
                 }
                 if delete_sheet_clicked && doc.sheets.len() > 1 {
                     // Commit drafts first (like sheet switch / +Sheet):
@@ -3224,6 +3233,8 @@ impl FileManagerApp {
                     // no stale bar/name-box text from the old sheet.
                     formula_bar_draft.clear();
                     name_box_draft.clear();
+                    xlsx_font_draft.clear();
+                    xlsx_font_size_draft.clear();
                 }
                 if let Some(op) = render_grid_ops(ui, grid) {
                     apply_grid_op(
@@ -6399,6 +6410,13 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
     let mut walk = MdWalk::new();
     let mut in_paragraph = false;
     let mut blockquote_depth = 0usize;
+    // Whether the current line (item/heading/code block/paragraph)
+    // already carries its blockquote `│ ` prefix. The prefix is
+    // emitted at Item/Heading/CodeBlock starts (and at Paragraph
+    // starts that follow none of those), so a paragraph inside a
+    // quoted list item gets exactly one prefix set — `│ • text`,
+    // never `• │ text` or a doubled bar.
+    let mut quote_prefix_on_line = false;
     let mut html_block_depth = 0i32;
     // (info string, collected raw text) while inside a code block.
     let mut code_block: Option<(String, String)> = None;
@@ -6419,17 +6437,39 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
                     in_paragraph = true;
-                    if blockquote_depth > 0 {
+                    // Direct quoted paragraph: emit here. A paragraph
+                    // inside a quoted Item already got its prefix at
+                    // the Item start (`quote_prefix_on_line`).
+                    if blockquote_depth > 0 && !quote_prefix_on_line {
                         walk.push_plain("\u{2502} ".repeat(blockquote_depth));
+                        quote_prefix_on_line = true;
                     }
                 }
                 Tag::Heading { level, .. } => {
+                    quote_prefix_on_line = false;
                     walk.heading = Some((level, Vec::new()));
+                    if blockquote_depth > 0 {
+                        walk.push_plain("\u{2502} ".repeat(blockquote_depth));
+                        quote_prefix_on_line = true;
+                    }
                 }
                 Tag::BlockQuote(_) => {
                     blockquote_depth += 1;
                 }
                 Tag::CodeBlock(kind) => {
+                    quote_prefix_on_line = false;
+                    // A tight item's text pending in `para` (already
+                    // carrying its prefix) flushes as its own line
+                    // before the block; the block itself gets its bar
+                    // line at render time (End CodeBlock below).
+                    if !in_paragraph
+                        && walk.heading.is_none()
+                        && !walk.in_cell
+                        && !walk.para.is_empty()
+                    {
+                        let segs = std::mem::take(&mut walk.para);
+                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                    }
                     let info = match kind {
                         CodeBlockKind::Fenced(info) => info.to_string(),
                         CodeBlockKind::Indented => String::new(),
@@ -6453,6 +6493,14 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
                     list_stack.push((start.is_some(), start.unwrap_or(1)));
                 }
                 Tag::Item => {
+                    // Bar before bullet: `│ • text` (the bullet
+                    // segment follows below; a following Paragraph
+                    // start sees the flag and does not re-emit).
+                    quote_prefix_on_line = false;
+                    if blockquote_depth > 0 {
+                        walk.push_plain("\u{2502} ".repeat(blockquote_depth));
+                        quote_prefix_on_line = true;
+                    }
                     let depth = list_stack.len();
                     let prefix = match list_stack.last_mut() {
                         Some((true, next)) => {
@@ -6501,6 +6549,7 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
             Event::End(end) => match end {
                 TagEnd::Paragraph => {
                     in_paragraph = false;
+                    quote_prefix_on_line = false;
                     if !walk.para.is_empty() {
                         let segs = std::mem::take(&mut walk.para);
                         flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
@@ -6517,16 +6566,23 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
                             file_dir,
                             Some(md_heading_size(level)),
                             true,
-                            false,
+                            blockquote_depth > 0,
                         );
                         ui.add_space(6.0);
                     }
+                    quote_prefix_on_line = false;
                 }
                 TagEnd::BlockQuote(_) => {
                     blockquote_depth = blockquote_depth.saturating_sub(1);
                 }
                 TagEnd::CodeBlock => {
                     if let Some((info, raw)) = code_block.take() {
+                        if blockquote_depth > 0 {
+                            ui.label(
+                                egui::RichText::new("\u{2502} ".repeat(blockquote_depth)).weak(),
+                            );
+                        }
+                        quote_prefix_on_line = false;
                         let token = info.split_whitespace().next().unwrap_or("");
                         if token.eq_ignore_ascii_case("mermaid") {
                             let diagram = crate::mermaid::parse_mermaid(&raw);
@@ -6544,6 +6600,7 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
                     list_stack.pop();
                 }
                 TagEnd::Item => {
+                    quote_prefix_on_line = false;
                     // Tight items have no Paragraph wrapper: their
                     // segments are still sitting in `para`.
                     if !in_paragraph
@@ -6688,7 +6745,7 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
             file_dir,
             Some(md_heading_size(level)),
             true,
-            false,
+            blockquote_depth > 0,
         );
     }
     if !walk.para.is_empty() {
@@ -6896,20 +6953,6 @@ fn draw_flowchart(ui: &mut egui::Ui, g: &crate::mermaid::Flowchart) {
                 (9.0 * sc.scale).max(4.0),
             );
         }
-        if let Some(label) = &edge.label {
-            if !label.is_empty() && !pts.is_empty() {
-                let mid = pts[pts.len() / 2];
-                let size = 11.0 * sc.scale;
-                let galley = diagram_galley(ui, label, size, MERMAID_TEXT_COLOR, None);
-                let bg = egui::Rect::from_center_size(mid, galley.size() + egui::vec2(8.0, 4.0));
-                painter.rect_filled(
-                    bg,
-                    egui::CornerRadius::same(3),
-                    egui::Color32::from_rgba_unmultiplied(24, 24, 28, 220),
-                );
-                painter.galley(mid - galley.size() / 2.0, galley, MERMAID_TEXT_COLOR);
-            }
-        }
     }
     let stroke = sc.stroke(1.0, egui::Color32::LIGHT_GRAY);
     for (node, shape) in placed.iter().zip(g.nodes.iter()) {
@@ -6984,6 +7027,26 @@ fn draw_flowchart(ui: &mut egui::Ui, g: &crate::mermaid::Flowchart) {
                 MERMAID_TEXT_COLOR,
                 Some(((node.w - 16.0) * sc.scale).max(10.0)),
             );
+        }
+    }
+    // Edge labels LAST, on top of node fills: a long label chip at
+    // the elbow can extend over a neighboring node, and drawing it
+    // before the nodes would let the node fill cover it.
+    for edge in &edges {
+        if let Some(label) = &edge.label {
+            if !label.is_empty() && !edge.points.is_empty() {
+                let (mx, my) = edge.points[edge.points.len() / 2];
+                let mid = sc.pt(mx, my);
+                let size = 11.0 * sc.scale;
+                let galley = diagram_galley(ui, label, size, MERMAID_TEXT_COLOR, None);
+                let bg = egui::Rect::from_center_size(mid, galley.size() + egui::vec2(8.0, 4.0));
+                painter.rect_filled(
+                    bg,
+                    egui::CornerRadius::same(3),
+                    egui::Color32::from_rgba_unmultiplied(24, 24, 28, 220),
+                );
+                painter.galley(mid - galley.size() / 2.0, galley, MERMAID_TEXT_COLOR);
+            }
         }
     }
 }
@@ -7302,6 +7365,39 @@ fn draw_gitgraph(ui: &mut egui::Ui, events: &[crate::mermaid::GitEvent]) {
     }
 }
 
+/// Clamp a pie label's anchor (its center) so a label of
+/// `label_size` centered there stays inside `rect` (2px margin).
+/// A label larger than the rect on an axis centers on that axis
+/// (overflow is then unavoidable, but it stays centered on screen
+/// rather than pushed off one edge).
+fn clamp_pie_label_pos(pos: egui::Pos2, rect: egui::Rect, label_size: egui::Vec2) -> egui::Pos2 {
+    fn clamp_axis(v: f32, min: f32, max: f32, half: f32, center: f32) -> f32 {
+        let lo = min + half + 2.0;
+        let hi = max - half - 2.0;
+        if lo <= hi {
+            v.clamp(lo, hi)
+        } else {
+            center
+        }
+    }
+    egui::pos2(
+        clamp_axis(
+            pos.x,
+            rect.min.x,
+            rect.max.x,
+            label_size.x / 2.0,
+            rect.center().x,
+        ),
+        clamp_axis(
+            pos.y,
+            rect.min.y,
+            rect.max.y,
+            label_size.y / 2.0,
+            rect.center().y,
+        ),
+    )
+}
+
 fn draw_pie(ui: &mut egui::Ui, d: &crate::mermaid::PieDiagram) {
     const PALETTE: [egui::Color32; 8] = [
         egui::Color32::from_rgb(96, 140, 190),
@@ -7314,7 +7410,9 @@ fn draw_pie(ui: &mut egui::Ui, d: &crate::mermaid::PieDiagram) {
         egui::Color32::from_rgb(130, 140, 150),
     ];
     let avail_w = ui.available_width().max(1.0);
-    let diameter = avail_w.clamp(60.0, 320.0);
+    // Never wider than the allocation: at tiny widths the pie
+    // shrinks with the window instead of overflowing the rect.
+    let diameter = avail_w.clamp(0.0, 320.0);
     let radius = diameter / 2.0;
     let title_h = if d.title.is_some() { 28.0 } else { 0.0 };
     let total_h = title_h + diameter + 44.0;
@@ -7333,7 +7431,7 @@ fn draw_pie(ui: &mut egui::Ui, d: &crate::mermaid::PieDiagram) {
                 title,
                 15.0,
                 MERMAID_TEXT_COLOR,
-                Some(avail_w - 16.0),
+                Some((avail_w - 16.0).max(10.0)),
             );
         }
     }
@@ -7347,15 +7445,9 @@ fn draw_pie(ui: &mut egui::Ui, d: &crate::mermaid::PieDiagram) {
                 color: egui::Color32::GRAY,
             },
         ));
-        draw_centered_text(
-            &painter,
-            ui,
-            center,
-            "(no data)",
-            13.0,
-            egui::Color32::GRAY,
-            None,
-        );
+        let galley = diagram_galley(ui, "(no data)", 13.0, egui::Color32::GRAY, None);
+        let anchor = clamp_pie_label_pos(center, rect, galley.size());
+        painter.galley(anchor - galley.size() / 2.0, galley, egui::Color32::GRAY);
         return;
     }
     let mut angle = -std::f32::consts::FRAC_PI_2;
@@ -7384,15 +7476,10 @@ fn draw_pie(ui: &mut egui::Ui, d: &crate::mermaid::PieDiagram) {
             center.y + (radius + 18.0) * mid_angle.sin(),
         );
         let percent = slice.value / total * 100.0;
-        draw_centered_text(
-            &painter,
-            ui,
-            label_pos,
-            &format!("{} {percent:.0}%", slice.label),
-            12.0,
-            MERMAID_TEXT_COLOR,
-            None,
-        );
+        let text = format!("{} {percent:.0}%", slice.label);
+        let galley = diagram_galley(ui, &text, 12.0, MERMAID_TEXT_COLOR, None);
+        let anchor = clamp_pie_label_pos(label_pos, rect, galley.size());
+        painter.galley(anchor - galley.size() / 2.0, galley, MERMAID_TEXT_COLOR);
         angle += sweep;
     }
 }
@@ -7689,6 +7776,33 @@ mod tests {
 
         let empty = build_highlighted_layout_job("", Path::new("a.txt"), &font);
         assert!(empty.sections.is_empty());
+    }
+
+    #[test]
+    fn pie_label_anchor_clamps_inside_rect() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 100.0));
+        let label = egui::vec2(40.0, 12.0);
+        // Outside right/bottom: pulled in so the whole label fits
+        // (half-width 20 + 2px margin from each edge).
+        assert_eq!(
+            clamp_pie_label_pos(egui::pos2(500.0, 500.0), rect, label),
+            egui::pos2(178.0, 92.0)
+        );
+        // Outside left/top.
+        assert_eq!(
+            clamp_pie_label_pos(egui::pos2(-50.0, -50.0), rect, label),
+            egui::pos2(22.0, 8.0)
+        );
+        // Inside: unchanged.
+        assert_eq!(
+            clamp_pie_label_pos(egui::pos2(100.0, 50.0), rect, label),
+            egui::pos2(100.0, 50.0)
+        );
+        // Label larger than the rect on an axis: centered there.
+        assert_eq!(
+            clamp_pie_label_pos(egui::pos2(999.0, 50.0), rect, egui::vec2(300.0, 12.0)),
+            egui::pos2(100.0, 50.0)
+        );
     }
 
     #[test]
