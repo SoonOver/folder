@@ -11,7 +11,7 @@ use crate::reader::{
 };
 use crate::runner::{OutStream, RunEvent, RunHandle, RunPlan};
 use crate::search::{start_search, SearchBatch, SearchHit, MAX_RESULTS};
-use crate::xlsx::{load_xlsx, save_xlsx, XlsxCell, XlsxDocument, XlsxSheet};
+use crate::xlsx::{load_xlsx, save_xlsx, XlsxAlign, XlsxCell, XlsxDocument, XlsxSheet};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -304,11 +304,27 @@ pub enum ReaderState {
     Docx {
         path: PathBuf,
         paragraphs: Vec<DocxParagraph>,
-        /// Paragraph texts at load (updated on successful save).
-        original_texts: Vec<String>,
+        /// Full paragraph snapshot at load (updated on successful
+        /// save); `docx_dirty` compares text/style/formatting/
+        /// alignment against it.
+        original: Vec<DocxParagraph>,
         editing: bool,
         save_error: Option<String>,
         confirm_close: bool,
+        /// Paragraph the ribbon acts on (set by editor focus in edit
+        /// mode, or a view-mode segment click).
+        selected_para: Option<usize>,
+        /// Ribbon font-name draft (Enter commits; reseeded when the
+        /// selection changes and neither font field has focus).
+        font_draft: String,
+        /// Ribbon font-size draft (Enter commits a parsed f32 > 0).
+        font_size_draft: String,
+        /// Selection the font drafts were last reseeded for.
+        font_drafts_for: Option<usize>,
+        /// Previous-frame focus of the ribbon font fields (reseed
+        /// suppression while typing).
+        font_name_focused: bool,
+        font_size_focused: bool,
     },
     Csv {
         path: PathBuf,
@@ -335,6 +351,25 @@ pub enum ReaderState {
         /// Sheet index being renamed inline, with its draft name.
         renaming_sheet: Option<usize>,
         rename_draft: String,
+        /// Formula-bar input draft (the selected cell's formula, or
+        /// its raw value when it has none; Enter commits through the
+        /// grid-edit funnel).
+        formula_bar_draft: String,
+        /// Cell the formula-bar draft was last synced from.
+        formula_bar_for: Option<(usize, usize)>,
+        /// Previous-frame formula-bar focus (sync suppression while
+        /// the bar is being edited).
+        formula_bar_focused: bool,
+        /// Name-box input draft (selected cell address, e.g. `B7`).
+        name_box_draft: String,
+        /// Style-toolbar font-name draft (Enter applies to the
+        /// selection/range).
+        xlsx_font_draft: String,
+        /// Style-toolbar font-size draft (Enter applies, f32 > 0).
+        xlsx_font_size_draft: String,
+        /// Previous-frame focus of the style-toolbar font fields.
+        xlsx_font_name_focused: bool,
+        xlsx_font_size_focused: bool,
     },
     Error {
         path: PathBuf,
@@ -356,6 +391,44 @@ pub(crate) struct GridState {
     /// Set when selection moves via Enter/Tab commit (or an edit is
     /// started) so the next grid frame scrolls that cell into view.
     scroll_to_cell: Option<(usize, usize)>,
+    /// Anchor cell for shift-click range selection (the last
+    /// plain-clicked cell); the range is anchor..selected inclusive
+    /// while `range_active`.
+    anchor: Option<(usize, usize)>,
+    /// Whether shift-click extended the selection into a range.
+    range_active: bool,
+}
+
+impl GridState {
+    /// Inclusive `(row_min, col_min, row_max, col_max)` selection
+    /// rectangle: the single selected cell, or the anchor..selected
+    /// rectangle while a shift range is active.
+    fn selection_rect(&self) -> Option<(usize, usize, usize, usize)> {
+        let (row, col) = self.selected?;
+        if self.range_active {
+            if let Some((arow, acol)) = self.anchor {
+                return Some((row.min(arow), col.min(acol), row.max(arow), col.max(acol)));
+            }
+        }
+        Some((row, col, row, col))
+    }
+
+    /// Whether `(row, col)` lies inside the current selection
+    /// rectangle (single cell or shift range).
+    fn in_selection(&self, row: usize, col: usize) -> bool {
+        match self.selection_rect() {
+            Some((r1, c1, r2, c2)) => (r1..=r2).contains(&row) && (c1..=c2).contains(&col),
+            None => false,
+        }
+    }
+
+    /// Collapse the selection to one cell (plain click, edit start,
+    /// keyboard commit): anchor follows, any range clears.
+    fn select_single(&mut self, row: usize, col: usize) {
+        self.selected = Some((row, col));
+        self.anchor = Some((row, col));
+        self.range_active = false;
+    }
 }
 
 /// Fixed spreadsheet cell size; the virtualised renderer strides by
@@ -1809,18 +1882,20 @@ impl FileManagerApp {
                 },
             },
             ReaderKind::Docx => match load_docx(&path) {
-                Ok(doc) => {
-                    let original_texts: Vec<String> =
-                        doc.paragraphs.iter().map(|p| p.text.clone()).collect();
-                    ReaderState::Docx {
-                        path,
-                        paragraphs: doc.paragraphs,
-                        original_texts,
-                        editing: false,
-                        save_error: None,
-                        confirm_close: false,
-                    }
-                }
+                Ok(doc) => ReaderState::Docx {
+                    original: doc.paragraphs.clone(),
+                    path,
+                    paragraphs: doc.paragraphs,
+                    editing: false,
+                    save_error: None,
+                    confirm_close: false,
+                    selected_para: None,
+                    font_draft: String::new(),
+                    font_size_draft: String::new(),
+                    font_drafts_for: None,
+                    font_name_focused: false,
+                    font_size_focused: false,
+                },
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Docx, &err),
                     path,
@@ -1851,6 +1926,14 @@ impl FileManagerApp {
                     grid: GridState::default(),
                     renaming_sheet: None,
                     rename_draft: String::new(),
+                    formula_bar_draft: String::new(),
+                    formula_bar_for: None,
+                    formula_bar_focused: false,
+                    name_box_draft: String::new(),
+                    xlsx_font_draft: String::new(),
+                    xlsx_font_size_draft: String::new(),
+                    xlsx_font_name_focused: false,
+                    xlsx_font_size_focused: false,
                 },
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Xlsx, &err),
@@ -2370,12 +2453,18 @@ impl FileManagerApp {
             ReaderState::Docx {
                 path,
                 paragraphs,
-                original_texts,
+                original,
                 editing,
                 save_error,
                 confirm_close,
+                selected_para,
+                font_draft,
+                font_size_draft,
+                font_drafts_for,
+                font_name_focused,
+                font_size_focused,
             } => {
-                let dirty = docx_dirty(paragraphs, original_texts);
+                let dirty = docx_dirty(paragraphs, original);
                 // Toolbar mirrors Text mode: Edit/View only switches
                 // rendering; paragraph texts stay in memory either
                 // way, so the dirty-close guard still applies in
@@ -2390,8 +2479,7 @@ impl FileManagerApp {
                         if save_clicked {
                             match save_docx(path, paragraphs) {
                                 Ok(()) => {
-                                    *original_texts =
-                                        paragraphs.iter().map(|p| p.text.clone()).collect();
+                                    *original = paragraphs.clone();
                                     *save_error = None;
                                 }
                                 Err(err) => {
@@ -2419,6 +2507,173 @@ impl FileManagerApp {
                 if let Some(err) = save_error.clone() {
                     ui.label(egui::RichText::new(err).color(egui::Color32::RED));
                 }
+                // Office-style ribbon (both modes): acts on the
+                // selected paragraph's model fields directly; the
+                // paragraph editors below stay plain text. Controls
+                // are disabled with a hint when nothing is selected
+                // (selection comes from editor focus in Edit mode or
+                // a segment click in View mode).
+                {
+                    let has_sel = selected_para.is_some_and(|i| i < paragraphs.len());
+                    // Reseed the font drafts when the selection
+                    // changes (suppressed while a font field has
+                    // focus, so typing is never clobbered).
+                    if *font_drafts_for != *selected_para
+                        && !*font_name_focused
+                        && !*font_size_focused
+                    {
+                        match selected_para.and_then(|i| paragraphs.get(i)) {
+                            Some(para) => {
+                                *font_draft = para.font_name.clone().unwrap_or_default();
+                                *font_size_draft = para
+                                    .font_size_pt
+                                    .map(|pt| format_number_trim(pt as f64))
+                                    .unwrap_or_default();
+                            }
+                            None => {
+                                font_draft.clear();
+                                font_size_draft.clear();
+                            }
+                        }
+                        *font_drafts_for = *selected_para;
+                    }
+                    let cur = selected_para.and_then(|i| paragraphs.get(i)).map(|para| {
+                        (
+                            para.bold,
+                            para.italic,
+                            para.underline,
+                            para.style_id.clone(),
+                            para.alignment,
+                        )
+                    });
+                    let mut toggle: Option<DocxToggle> = None;
+                    let mut new_style: Option<(Option<String>, Option<u8>)> = None;
+                    let mut new_alignment: Option<DocxAlignment> = None;
+                    let mut commit_font_name = false;
+                    let mut commit_font_size = false;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Font:");
+                        let (bold, italic, underline) = cur
+                            .as_ref()
+                            .map(|c| (c.0, c.1, c.2))
+                            .unwrap_or((false, false, false));
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("B").selected(bold))
+                            .on_hover_text("Bold")
+                            .clicked()
+                        {
+                            toggle = Some(DocxToggle::Bold);
+                        }
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("I").selected(italic))
+                            .on_hover_text("Italic")
+                            .clicked()
+                        {
+                            toggle = Some(DocxToggle::Italic);
+                        }
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("U").selected(underline))
+                            .on_hover_text("Underline")
+                            .clicked()
+                        {
+                            toggle = Some(DocxToggle::Underline);
+                        }
+                        let name_resp = ui.add_enabled(
+                            has_sel,
+                            egui::TextEdit::singleline(font_draft)
+                                .desired_width(120.0)
+                                .hint_text("Font name"),
+                        );
+                        *font_name_focused = name_resp.has_focus();
+                        if name_resp.has_focus() {
+                            reader_editor_focus = true;
+                            commit_font_name = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        }
+                        let size_resp = ui.add_enabled(
+                            has_sel,
+                            egui::TextEdit::singleline(font_size_draft)
+                                .desired_width(48.0)
+                                .hint_text("Size"),
+                        );
+                        *font_size_focused = size_resp.has_focus();
+                        if size_resp.has_focus() {
+                            reader_editor_focus = true;
+                            commit_font_size = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        }
+                        ui.label("pt");
+                        ui.separator();
+                        ui.label("Paragraph:");
+                        let styles: [(&str, Option<&str>, Option<u8>); 5] = [
+                            ("Normal", None, None),
+                            ("Heading 1", Some("Heading1"), Some(1)),
+                            ("Heading 2", Some("Heading2"), Some(2)),
+                            ("Heading 3", Some("Heading3"), Some(3)),
+                            ("Title", Some("Title"), None),
+                        ];
+                        for (label, style_id, level) in styles {
+                            let active = cur.as_ref().is_some_and(|c| c.3.as_deref() == style_id);
+                            if ui
+                                .add_enabled(has_sel, egui::Button::new(label).selected(active))
+                                .clicked()
+                            {
+                                new_style = Some((style_id.map(str::to_string), level));
+                            }
+                        }
+                        ui.separator();
+                        ui.label("Alignment:");
+                        for (label, alignment) in [
+                            ("Left", DocxAlignment::Left),
+                            ("Center", DocxAlignment::Center),
+                            ("Right", DocxAlignment::Right),
+                            ("Justify", DocxAlignment::Justify),
+                        ] {
+                            let active = cur.as_ref().is_some_and(|c| c.4 == alignment);
+                            if ui
+                                .add_enabled(has_sel, egui::Button::new(label).selected(active))
+                                .clicked()
+                            {
+                                new_alignment = Some(alignment);
+                            }
+                        }
+                        if !has_sel {
+                            ui.label("Select a paragraph to format");
+                        }
+                    });
+                    if has_sel {
+                        if let Some(para) = selected_para.and_then(|i| paragraphs.get_mut(i)) {
+                            match toggle {
+                                Some(DocxToggle::Bold) => para.bold = !para.bold,
+                                Some(DocxToggle::Italic) => para.italic = !para.italic,
+                                Some(DocxToggle::Underline) => para.underline = !para.underline,
+                                None => {}
+                            }
+                            if let Some((style_id, level)) = new_style {
+                                para.style_id = style_id;
+                                para.heading_level = level;
+                            }
+                            if let Some(alignment) = new_alignment {
+                                para.alignment = alignment;
+                            }
+                            if commit_font_name {
+                                let name = font_draft.trim();
+                                para.font_name = if name.is_empty() {
+                                    None
+                                } else {
+                                    Some(name.to_string())
+                                };
+                            }
+                            if commit_font_size {
+                                // Unparseable / non-positive sizes are
+                                // ignored (draft kept as typed).
+                                if let Ok(pt) = font_size_draft.trim().parse::<f32>() {
+                                    if pt > 0.0 && pt.is_finite() {
+                                        para.font_size_pt = Some(pt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 // Ctrl+S mirrors Text mode: checked before the
                 // editors render below, only in edit mode + dirty.
                 if *editing && dirty && no_dialog_open {
@@ -2426,8 +2681,7 @@ impl FileManagerApp {
                     if ctrl_s {
                         match save_docx(path, paragraphs) {
                             Ok(()) => {
-                                *original_texts =
-                                    paragraphs.iter().map(|p| p.text.clone()).collect();
+                                *original = paragraphs.clone();
                                 *save_error = None;
                             }
                             Err(err) => {
@@ -2460,11 +2714,15 @@ impl FileManagerApp {
                                 if resp.has_focus() {
                                     reader_editor_focus = true;
                                 }
+                                resp
                             };
-                            if para.in_table {
-                                ui.indent(para_idx, |ui| edit(ui, &mut para.text));
+                            let resp = if para.in_table {
+                                ui.indent(para_idx, |ui| edit(ui, &mut para.text)).inner
                             } else {
-                                edit(ui, &mut para.text);
+                                edit(ui, &mut para.text)
+                            };
+                            if resp.has_focus() {
+                                *selected_para = Some(para_idx);
                             }
                             ui.add_space(6.0);
                         }
@@ -2489,8 +2747,23 @@ impl FileManagerApp {
                                 strong_color,
                                 ui.available_width(),
                             );
-                            for job in jobs {
-                                ui.label(job);
+                            // Segment (consecutive same-alignment run)
+                            // starts, parallel to `jobs`: clicking a
+                            // view block selects its first paragraph
+                            // for the ribbon.
+                            let mut segment_starts: Vec<usize> = Vec::new();
+                            for (idx, para) in paragraphs.iter().enumerate() {
+                                if idx == 0 || para.alignment != paragraphs[idx - 1].alignment {
+                                    segment_starts.push(idx);
+                                }
+                            }
+                            for (job_idx, job) in jobs.into_iter().enumerate() {
+                                let resp = ui.label(job);
+                                if resp.clicked() {
+                                    if let Some(&start) = segment_starts.get(job_idx) {
+                                        *selected_para = Some(start);
+                                    }
+                                }
                                 ui.add_space(6.0);
                             }
                         }
@@ -2585,6 +2858,14 @@ impl FileManagerApp {
                 grid,
                 renaming_sheet,
                 rename_draft,
+                formula_bar_draft,
+                formula_bar_for,
+                formula_bar_focused,
+                name_box_draft,
+                xlsx_font_draft,
+                xlsx_font_size_draft,
+                xlsx_font_name_focused,
+                xlsx_font_size_focused,
             } => {
                 if doc.sheets.is_empty() {
                     // Normalising a sheet-less workbook at load is
@@ -2609,7 +2890,18 @@ impl FileManagerApp {
                     }
                     _ => false,
                 };
-                let toolbar_dirty = *dirty || draft_dirty || rename_dirty;
+                let formula_dirty = formula_bar_for.is_some_and(|(r, c)| {
+                    let sheet = &doc.sheets[*active_sheet];
+                    sheet
+                        .rows
+                        .get(r)
+                        .and_then(|row| row.get(c))
+                        .is_some_and(|cell| {
+                            cell.formula.clone().unwrap_or_else(|| cell.value.clone())
+                                != *formula_bar_draft
+                        })
+                });
+                let toolbar_dirty = *dirty || draft_dirty || rename_dirty || formula_dirty;
                 let mut save_clicked = false;
                 let mut close_button_clicked = false;
                 ui.horizontal(|ui| {
@@ -2622,6 +2914,13 @@ impl FileManagerApp {
                     close_button_clicked = ui.button("Close").clicked();
                 });
                 if save_clicked || close_button_clicked {
+                    preseed_formula_commit(
+                        grid,
+                        doc,
+                        *active_sheet,
+                        formula_bar_for,
+                        formula_bar_draft,
+                    );
                     commit_xlsx_drafts(
                         doc,
                         *active_sheet,
@@ -2721,6 +3020,13 @@ impl FileManagerApp {
                         // Commit drafts into the OLD sheet's model
                         // before switching/resetting, so a cell or
                         // rename draft typed against it is kept.
+                        preseed_formula_commit(
+                            grid,
+                            doc,
+                            *active_sheet,
+                            formula_bar_for,
+                            formula_bar_draft,
+                        );
                         commit_xlsx_drafts(
                             doc,
                             *active_sheet,
@@ -2731,9 +3037,17 @@ impl FileManagerApp {
                         );
                         *active_sheet = idx;
                         reset_grid_editing(grid);
+                        *formula_bar_for = None;
                     }
                 }
                 if add_sheet_clicked {
+                    preseed_formula_commit(
+                        grid,
+                        doc,
+                        *active_sheet,
+                        formula_bar_for,
+                        formula_bar_draft,
+                    );
                     commit_xlsx_drafts(
                         doc,
                         *active_sheet,
@@ -2750,6 +3064,7 @@ impl FileManagerApp {
                     *dirty = true;
                     *active_sheet = doc.sheets.len() - 1;
                     reset_grid_editing(grid);
+                    *formula_bar_for = None;
                 }
                 if delete_sheet_clicked && doc.sheets.len() > 1 {
                     // Commit drafts first (like sheet switch / +Sheet):
@@ -2757,6 +3072,13 @@ impl FileManagerApp {
                     // in the model before the active sheet is removed.
                     // The grid draft lands in the sheet about to be
                     // deleted, which is harmless.
+                    preseed_formula_commit(
+                        grid,
+                        doc,
+                        *active_sheet,
+                        formula_bar_for,
+                        formula_bar_draft,
+                    );
                     commit_xlsx_drafts(
                         doc,
                         *active_sheet,
@@ -2771,6 +3093,7 @@ impl FileManagerApp {
                         *active_sheet = doc.sheets.len() - 1;
                     }
                     reset_grid_editing(grid);
+                    *formula_bar_for = None;
                 }
                 if let Some(op) = render_grid_ops(ui, grid) {
                     apply_grid_op(
@@ -2782,10 +3105,356 @@ impl FileManagerApp {
                         dirty,
                     );
                 }
+                // Formula bar + name box (above the grid) and the
+                // cell-style toolbar (below it, above the grid).
+                // Drafts reseed from the selection whenever it
+                // changes and no bar field has focus; the formula
+                // bar commits through the same `commit_grid_draft`
+                // funnel as grid editing (leading `=` -> formula),
+                // preseeded via `preseed_formula_commit` on
+                // Enter/Save/Ctrl+S/close. Gaining focus in the bar
+                // first commits any active grid draft so the two
+                // editors never hold competing drafts.
+                {
+                    let row_count = doc.sheets[*active_sheet].rows.len();
+                    let col_count = doc.sheets[*active_sheet]
+                        .rows
+                        .iter()
+                        .map(Vec::len)
+                        .max()
+                        .unwrap_or(0);
+                    let sel = grid.selected;
+                    let for_valid = match *formula_bar_for {
+                        None => sel.is_none(),
+                        Some((r, c)) => r < row_count && c < col_count,
+                    };
+                    let bar_focused =
+                        *formula_bar_focused || *xlsx_font_name_focused || *xlsx_font_size_focused;
+                    if (sel != *formula_bar_for || !for_valid) && !bar_focused {
+                        *formula_bar_for = sel;
+                        let cell = sel.and_then(|(r, c)| {
+                            doc.sheets[*active_sheet]
+                                .rows
+                                .get(r)
+                                .and_then(|row| row.get(c))
+                        });
+                        *formula_bar_draft = match cell {
+                            Some(cell) => {
+                                cell.formula.clone().unwrap_or_else(|| cell.value.clone())
+                            }
+                            None => String::new(),
+                        };
+                        *name_box_draft = sel.map(|(r, c)| cell_address(c, r)).unwrap_or_default();
+                        *xlsx_font_draft =
+                            cell.and_then(|c| c.font_name.clone()).unwrap_or_default();
+                        *xlsx_font_size_draft = cell
+                            .and_then(|c| c.font_size_pt)
+                            .map(|pt| format_number_trim(pt as f64))
+                            .unwrap_or_default();
+                    }
+                    ui.horizontal(|ui| {
+                        let nb_resp =
+                            ui.add(egui::TextEdit::singleline(name_box_draft).desired_width(70.0));
+                        if nb_resp.has_focus() {
+                            reader_editor_focus = true;
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                let target = parse_cell_address(name_box_draft)
+                                    .filter(|&(r, c)| r < row_count && c < col_count);
+                                match target {
+                                    Some((r, c)) => {
+                                        preseed_formula_commit(
+                                            grid,
+                                            doc,
+                                            *active_sheet,
+                                            formula_bar_for,
+                                            formula_bar_draft,
+                                        );
+                                        commit_grid_draft(
+                                            grid,
+                                            &mut XlsxGridAdapter {
+                                                sheet: &mut doc.sheets[*active_sheet],
+                                            },
+                                            dirty,
+                                        );
+                                        grid.select_single(r, c);
+                                        grid.scroll_to_cell = Some((r, c));
+                                        *name_box_draft = cell_address(c, r);
+                                    }
+                                    None => {
+                                        *name_box_draft = grid
+                                            .selected
+                                            .map(|(r, c)| cell_address(c, r))
+                                            .unwrap_or_default();
+                                    }
+                                }
+                                nb_resp.surrender_focus();
+                            }
+                        }
+                        ui.label("fx");
+                        let fb_resp = ui.add(
+                            egui::TextEdit::singleline(formula_bar_draft)
+                                .desired_width(f32::INFINITY),
+                        );
+                        let fb_focused_now = fb_resp.has_focus();
+                        if fb_focused_now {
+                            reader_editor_focus = true;
+                            if !*formula_bar_focused {
+                                commit_grid_draft(
+                                    grid,
+                                    &mut XlsxGridAdapter {
+                                        sheet: &mut doc.sheets[*active_sheet],
+                                    },
+                                    dirty,
+                                );
+                            }
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                preseed_formula_commit(
+                                    grid,
+                                    doc,
+                                    *active_sheet,
+                                    formula_bar_for,
+                                    formula_bar_draft,
+                                );
+                                commit_grid_draft(
+                                    grid,
+                                    &mut XlsxGridAdapter {
+                                        sheet: &mut doc.sheets[*active_sheet],
+                                    },
+                                    dirty,
+                                );
+                                fb_resp.surrender_focus();
+                            }
+                        }
+                        *formula_bar_focused = fb_focused_now;
+                    });
+                    // Style toolbar: applies to the selection rect
+                    // (single cell or shift range) through
+                    // `apply_xlsx_style`, dirty only on real change.
+                    let rect = grid.selection_rect();
+                    let seed = grid.selected.and_then(|(r, c)| {
+                        doc.sheets[*active_sheet]
+                            .rows
+                            .get(r)
+                            .and_then(|row| row.get(c))
+                            .cloned()
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let has_sel = rect.is_some();
+                        let (bold, italic, underline, wrap) = seed
+                            .as_ref()
+                            .map(|c| (c.bold, c.italic, c.underline, c.wrap_text))
+                            .unwrap_or((false, false, false, false));
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("B").selected(bold))
+                            .on_hover_text("Bold")
+                            .clicked()
+                        {
+                            if let Some(rect) = rect {
+                                let new = !bold;
+                                if apply_xlsx_style(&mut doc.sheets[*active_sheet], rect, |cell| {
+                                    cell.bold = new
+                                }) {
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("I").selected(italic))
+                            .on_hover_text("Italic")
+                            .clicked()
+                        {
+                            if let Some(rect) = rect {
+                                let new = !italic;
+                                if apply_xlsx_style(&mut doc.sheets[*active_sheet], rect, |cell| {
+                                    cell.italic = new
+                                }) {
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("U").selected(underline))
+                            .on_hover_text("Underline")
+                            .clicked()
+                        {
+                            if let Some(rect) = rect {
+                                let new = !underline;
+                                if apply_xlsx_style(&mut doc.sheets[*active_sheet], rect, |cell| {
+                                    cell.underline = new
+                                }) {
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                        let font_resp = ui.add_enabled(
+                            has_sel,
+                            egui::TextEdit::singleline(xlsx_font_draft)
+                                .desired_width(120.0)
+                                .hint_text("Font name"),
+                        );
+                        *xlsx_font_name_focused = font_resp.has_focus();
+                        if font_resp.has_focus() {
+                            reader_editor_focus = true;
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                if let Some(rect) = rect {
+                                    let name = xlsx_font_draft.trim();
+                                    let value = if name.is_empty() {
+                                        None
+                                    } else {
+                                        Some(name.to_string())
+                                    };
+                                    if apply_xlsx_style(
+                                        &mut doc.sheets[*active_sheet],
+                                        rect,
+                                        |cell| cell.font_name = value.clone(),
+                                    ) {
+                                        *dirty = true;
+                                    }
+                                }
+                                font_resp.surrender_focus();
+                            }
+                        }
+                        let size_resp = ui.add_enabled(
+                            has_sel,
+                            egui::TextEdit::singleline(xlsx_font_size_draft)
+                                .desired_width(48.0)
+                                .hint_text("Size"),
+                        );
+                        *xlsx_font_size_focused = size_resp.has_focus();
+                        if size_resp.has_focus() {
+                            reader_editor_focus = true;
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                if let Some(rect) = rect {
+                                    // Unparseable / non-positive sizes
+                                    // are ignored (draft kept).
+                                    let pt = xlsx_font_size_draft
+                                        .trim()
+                                        .parse::<f32>()
+                                        .ok()
+                                        .filter(|pt| *pt > 0.0 && pt.is_finite());
+                                    if let Some(pt) = pt {
+                                        if apply_xlsx_style(
+                                            &mut doc.sheets[*active_sheet],
+                                            rect,
+                                            |cell| cell.font_size_pt = Some(pt),
+                                        ) {
+                                            *dirty = true;
+                                        }
+                                    }
+                                }
+                                size_resp.surrender_focus();
+                            }
+                        }
+                        ui.label("Fill:");
+                        let mut fill = seed
+                            .as_ref()
+                            .and_then(|c| c.fill_color.as_deref())
+                            .and_then(parse_hex_color)
+                            .unwrap_or(egui::Color32::TRANSPARENT);
+                        let fill_resp = ui.add_enabled_ui(has_sel, |ui| {
+                            ui.color_edit_button_srgba(&mut fill)
+                                .on_hover_text("Fill color")
+                        });
+                        if fill_resp.inner.changed() {
+                            if let Some(rect) = rect {
+                                let value = format_hex_color(fill);
+                                if apply_xlsx_style(&mut doc.sheets[*active_sheet], rect, |cell| {
+                                    cell.fill_color = Some(value.clone())
+                                }) {
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                        ui.label("Align:");
+                        for (label, alignment) in [
+                            ("General", XlsxAlign::General),
+                            ("Left", XlsxAlign::Left),
+                            ("Center", XlsxAlign::Center),
+                            ("Right", XlsxAlign::Right),
+                        ] {
+                            let active = seed.as_ref().is_some_and(|c| c.alignment == alignment);
+                            if ui
+                                .add_enabled(has_sel, egui::Button::new(label).selected(active))
+                                .clicked()
+                            {
+                                if let Some(rect) = rect {
+                                    if apply_xlsx_style(
+                                        &mut doc.sheets[*active_sheet],
+                                        rect,
+                                        |cell| cell.alignment = alignment,
+                                    ) {
+                                        *dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("Wrap").selected(wrap))
+                            .on_hover_text("Wrap text")
+                            .clicked()
+                        {
+                            if let Some(rect) = rect {
+                                let new = !wrap;
+                                if apply_xlsx_style(&mut doc.sheets[*active_sheet], rect, |cell| {
+                                    cell.wrap_text = new
+                                }) {
+                                    *dirty = true;
+                                }
+                            }
+                        }
+                        ui.label("Number:");
+                        for (label, code) in [
+                            ("General", None),
+                            ("0", Some("0")),
+                            ("0.00", Some("0.00")),
+                            ("0%", Some("0%")),
+                            ("0.00%", Some("0.00%")),
+                            ("#,##0", Some("#,##0")),
+                            ("#,##0.00", Some("#,##0.00")),
+                        ] {
+                            let active = match code {
+                                None => matches!(
+                                    seed.as_ref().and_then(|c| c.number_format.as_deref()),
+                                    None | Some("General")
+                                ),
+                                Some(code) => {
+                                    seed.as_ref().and_then(|c| c.number_format.as_deref())
+                                        == Some(code)
+                                }
+                            };
+                            if ui
+                                .add_enabled(has_sel, egui::Button::new(label).selected(active))
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                if let Some(rect) = rect {
+                                    let value = code.map(str::to_string);
+                                    if apply_xlsx_style(
+                                        &mut doc.sheets[*active_sheet],
+                                        rect,
+                                        |cell| cell.number_format = value.clone(),
+                                    ) {
+                                        *dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        if !has_sel {
+                            ui.label("Select a cell to style");
+                        }
+                    });
+                }
                 // Ctrl+S before cell editors render (see Csv arm).
                 if toolbar_dirty && no_dialog_open {
                     let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
                     if ctrl_s {
+                        preseed_formula_commit(
+                            grid,
+                            doc,
+                            *active_sheet,
+                            formula_bar_for,
+                            formula_bar_draft,
+                        );
                         commit_xlsx_drafts(
                             doc,
                             *active_sheet,
@@ -2818,6 +3487,10 @@ impl FileManagerApp {
                     grid_keys_suppressed_at_frame_start || renaming_sheet.is_some(),
                 ) {
                     reader_editor_focus = true;
+                }
+                let status = range_status_text(&doc.sheets[*active_sheet], grid.selection_rect());
+                if !status.is_empty() {
+                    ui.label(status);
                 }
             }
             ReaderState::Image {
@@ -3428,6 +4101,14 @@ fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
     }
 }
 
+/// One ribbon B/I/U toggle requested for the selected DOCX paragraph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DocxToggle {
+    Bold,
+    Italic,
+    Underline,
+}
+
 /// One grid row/column operation requested from the toolbar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GridOp {
@@ -3438,12 +4119,37 @@ enum GridOp {
 }
 
 /// String-cell adapter shared by the CSV and XLSX grids. Display text
-/// is the cell string for CSV, and `formula.unwrap_or(value)` for XLSX;
-/// committing a draft applies the format's own semantics.
+/// is the cell string for CSV, and the number-formatted cached value
+/// for XLSX (formula cells show their cached result, not the formula
+/// text — see [`format_cell_display`]); the text an editor starts
+/// from ([`GridModel::cell_edit_text`]) stays the raw formula-or-value
+/// for XLSX so editing never round-trips through a formatted string.
+/// Committing a draft applies the format's own semantics.
 trait GridModel {
     fn row_count(&self) -> usize;
     fn col_count(&self) -> usize;
     fn cell_display(&self, row: usize, col: usize) -> String;
+    /// Text a cell editor / the formula bar starts from.
+    fn cell_edit_text(&self, row: usize, col: usize) -> String {
+        self.cell_display(row, col)
+    }
+    /// Styled display text for a grid cell button (CSV: plain, with
+    /// the header row strong; XLSX: cell bold/italic/underline/fill/
+    /// font-size where set).
+    fn cell_rich_text(
+        &self,
+        row: usize,
+        _col: usize,
+        display: String,
+        bold_first_row: bool,
+    ) -> egui::RichText {
+        let text = egui::RichText::new(display);
+        if bold_first_row && row == 0 {
+            text.strong()
+        } else {
+            text
+        }
+    }
     fn set_cell(&mut self, row: usize, col: usize, draft: String);
     fn add_row(&mut self);
     fn delete_row(&mut self, row: usize);
@@ -3522,8 +4228,48 @@ impl GridModel for XlsxGridAdapter<'_> {
             .rows
             .get(row)
             .and_then(|r| r.get(col))
+            .map(format_cell_display)
+            .unwrap_or_default()
+    }
+    fn cell_edit_text(&self, row: usize, col: usize) -> String {
+        self.sheet
+            .rows
+            .get(row)
+            .and_then(|r| r.get(col))
             .map(|cell| cell.formula.clone().unwrap_or_else(|| cell.value.clone()))
             .unwrap_or_default()
+    }
+    fn cell_rich_text(
+        &self,
+        row: usize,
+        col: usize,
+        display: String,
+        bold_first_row: bool,
+    ) -> egui::RichText {
+        let mut text = egui::RichText::new(display);
+        if bold_first_row && row == 0 {
+            text = text.strong();
+        }
+        if let Some(cell) = self.sheet.rows.get(row).and_then(|r| r.get(col)) {
+            if cell.bold {
+                text = text.strong();
+            }
+            if cell.italic {
+                text = text.italics();
+            }
+            if cell.underline {
+                text = text.underline();
+            }
+            if let Some(fill) = cell.fill_color.as_deref().and_then(parse_hex_color) {
+                text = text.background_color(fill);
+            }
+            if let Some(size) = cell.font_size_pt {
+                if size > 0.0 {
+                    text = text.size(size.clamp(6.0, 72.0));
+                }
+            }
+        }
+        text
     }
     fn set_cell(&mut self, row: usize, col: usize, draft: String) {
         while self.sheet.rows.len() <= row {
@@ -3577,7 +4323,7 @@ fn reset_grid_editing(grid: &mut GridState) {
 }
 
 fn start_grid_edit(grid: &mut GridState, row: usize, col: usize, display: String) {
-    grid.selected = Some((row, col));
+    grid.select_single(row, col);
     grid.editing = Some((row, col));
     grid.draft = display;
     grid.edit_focus_requested = true;
@@ -3594,7 +4340,7 @@ fn start_grid_edit(grid: &mut GridState, row: usize, col: usize, display: String
 fn commit_grid_draft(grid: &mut GridState, model: &mut dyn GridModel, dirty: &mut bool) {
     if let Some((row, col)) = grid.editing.take() {
         let draft = std::mem::take(&mut grid.draft);
-        if draft != model.cell_display(row, col) {
+        if draft != model.cell_edit_text(row, col) {
             model.set_cell(row, col, draft);
             *dirty = true;
         }
@@ -3602,12 +4348,39 @@ fn commit_grid_draft(grid: &mut GridState, model: &mut dyn GridModel, dirty: &mu
     grid.edit_focus_requested = false;
 }
 
+/// Stage the formula-bar draft as the grid draft (when no grid edit
+/// is active and the bar's cell is still in bounds) so the next
+/// `commit_grid_draft`/`commit_xlsx_drafts` funnel call commits it
+/// with the usual `=` -> formula semantics. No-op otherwise: an
+/// active grid draft always wins over the bar draft.
+fn preseed_formula_commit(
+    grid: &mut GridState,
+    doc: &XlsxDocument,
+    active_sheet: usize,
+    formula_bar_for: &Option<(usize, usize)>,
+    formula_bar_draft: &str,
+) {
+    if grid.editing.is_some() {
+        return;
+    }
+    if let Some((row, col)) = *formula_bar_for {
+        let sheet = match doc.sheets.get(active_sheet) {
+            Some(sheet) => sheet,
+            None => return,
+        };
+        if row < sheet.rows.len() && sheet.rows.get(row).is_some_and(|r| col < r.len()) {
+            grid.editing = Some((row, col));
+            grid.draft = formula_bar_draft.to_string();
+        }
+    }
+}
+
 /// Whether an in-progress draft differs from the cell's current
 /// display text (toolbar enable/label only; the model itself is
 /// untouched until commit).
 fn grid_has_dirty_draft(grid: &GridState, model: &dyn GridModel) -> bool {
     match grid.editing {
-        Some((row, col)) => grid.draft != model.cell_display(row, col),
+        Some((row, col)) => grid.draft != model.cell_edit_text(row, col),
         None => false,
     }
 }
@@ -3636,8 +4409,11 @@ fn commit_reader_draft(state: &mut ReaderState) {
             grid,
             renaming_sheet,
             rename_draft,
+            formula_bar_for,
+            formula_bar_draft,
             ..
         } => {
+            preseed_formula_commit(grid, doc, *active_sheet, formula_bar_for, formula_bar_draft);
             commit_xlsx_drafts(
                 doc,
                 *active_sheet,
@@ -3737,11 +4513,21 @@ fn apply_grid_op(op: GridOp, grid: &mut GridState, model: &mut dyn GridModel, di
     // empty axis (no rows or no columns) clears it entirely.
     if model.row_count() == 0 || model.col_count() == 0 {
         grid.selected = None;
-    } else if let Some((row, col)) = grid.selected {
-        grid.selected = Some((
-            row.min(model.row_count() - 1),
-            col.min(model.col_count() - 1),
-        ));
+        grid.anchor = None;
+        grid.range_active = false;
+    } else {
+        let clamp = |cell: (usize, usize)| {
+            (
+                cell.0.min(model.row_count() - 1),
+                cell.1.min(model.col_count() - 1),
+            )
+        };
+        if let Some(selected) = grid.selected {
+            grid.selected = Some(clamp(selected));
+        }
+        if let Some(anchor) = grid.anchor {
+            grid.anchor = Some(clamp(anchor));
+        }
     }
 }
 
@@ -3772,6 +4558,201 @@ fn column_label(col: usize) -> String {
     }
     bytes.reverse();
     String::from_utf8(bytes).expect("column label bytes are ASCII")
+}
+
+/// A1-style address for a 0-based cell: `cell_address(1, 6) == "B7"`.
+fn cell_address(col: usize, row: usize) -> String {
+    format!("{}{}", column_label(col), row + 1)
+}
+
+/// Parse an A1-style address (`B7`, case-insensitive, surrounding
+/// whitespace ignored) into 0-based `(row, col)`. Letters first,
+/// then digits with row >= 1; anything else is `None`.
+fn parse_cell_address(text: &str) -> Option<(usize, usize)> {
+    let text = text.trim();
+    let split = text.find(|c: char| !c.is_ascii_alphabetic())?;
+    let (letters, digits) = text.split_at(split);
+    if letters.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut col: usize = 0;
+    for b in letters.bytes() {
+        col = col
+            .checked_mul(26)?
+            .checked_add((b.to_ascii_uppercase() - b'A') as usize + 1)?;
+    }
+    let row_num: usize = digits.parse().ok()?;
+    if row_num == 0 {
+        return None;
+    }
+    Some((row_num - 1, col - 1))
+}
+
+/// Parse `"#RRGGBB"` (the `#` is optional) into an opaque colour;
+/// anything else is `None`.
+fn parse_hex_color(text: &str) -> Option<egui::Color32> {
+    let hex = text.strip_prefix('#').unwrap_or(text);
+    if hex.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some(egui::Color32::from_rgb(
+        ((value >> 16) & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        (value & 0xFF) as u8,
+    ))
+}
+
+/// Format a colour as uppercase `"#RRGGBB"` (alpha dropped), the
+/// shape `XlsxCell::fill_color` carries.
+fn format_hex_color(color: egui::Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+}
+
+/// Insert thousands separators into an integer string (sign aware).
+fn add_thousands(int_part: &str) -> String {
+    let (sign, digits) = match int_part.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", int_part),
+    };
+    let mut grouped = String::new();
+    for (i, ch) in digits.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(ch);
+    }
+    format!("{}{}", sign, grouped.chars().rev().collect::<String>())
+}
+
+fn format_thousands(value: f64, decimals: usize) -> String {
+    let raw = format!("{value:.decimals$}");
+    match raw.split_once('.') {
+        Some((int, frac)) => format!("{}.{}", add_thousands(int), frac),
+        None => add_thousands(&raw),
+    }
+}
+
+/// Format `value` under one of the supported number-format codes;
+/// `None` for any other code (caller keeps the raw text).
+fn format_number_with_code(value: f64, code: &str) -> Option<String> {
+    Some(match code {
+        "0" => format!("{value:.0}"),
+        "0.00" => format!("{value:.2}"),
+        "#,##0" => format_thousands(value, 0),
+        "#,##0.00" => format_thousands(value, 2),
+        "0%" => format!("{:.0}%", value * 100.0),
+        "0.00%" => format!("{:.2}%", value * 100.0),
+        _ => return None,
+    })
+}
+
+/// Grid display text for an XLSX cell: the stored (cached) value,
+/// run through its number format when one is present and the value
+/// parses as f64. Formula cells display their cached result like
+/// any other cell (the formula itself lives in the formula bar /
+/// cell editor); unrecognised codes and non-numeric values pass
+/// through unchanged.
+fn format_cell_display(cell: &XlsxCell) -> String {
+    if let Some(code) = &cell.number_format {
+        if let Ok(value) = cell.value.trim().parse::<f64>() {
+            if let Some(formatted) = format_number_with_code(value, code) {
+                return formatted;
+            }
+        }
+    }
+    cell.value.clone()
+}
+
+/// Trimmed number for status text: integers plain, otherwise up to
+/// 2 decimal places with trailing zeros dropped (`2.50` -> `"2.5"`,
+/// `-0.0` -> `"0"`).
+fn format_number_trim(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        return format!("{}", value as i64);
+    }
+    let fixed = format!("{value:.2}");
+    let trimmed = fixed.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-" {
+        "0".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// `(sum, average, numeric_count)` over the inclusive rect: cells
+/// whose stored value parses as f64 contribute (formula cells use
+/// their cached value); text and missing cells are ignored. The
+/// rect is clamped to the sheet by the iteration itself.
+fn range_aggregates(sheet: &XlsxSheet, rect: (usize, usize, usize, usize)) -> (f64, f64, usize) {
+    let (r1, c1, r2, c2) = rect;
+    let mut sum = 0.0;
+    let mut count = 0usize;
+    for row in sheet.rows.iter().skip(r1).take(r2 - r1 + 1) {
+        for cell in row.iter().skip(c1).take(c2 - c1 + 1) {
+            if let Ok(value) = cell.value.trim().parse::<f64>() {
+                sum += value;
+                count += 1;
+            }
+        }
+    }
+    let average = if count > 0 { sum / count as f64 } else { 0.0 };
+    (sum, average, count)
+}
+
+/// Status-bar text for a selection rectangle (blank with no
+/// selection; count-only when nothing in it is numeric).
+fn range_status_text(sheet: &XlsxSheet, rect: Option<(usize, usize, usize, usize)>) -> String {
+    let Some(rect) = rect else {
+        return String::new();
+    };
+    let (sum, average, count) = range_aggregates(sheet, rect);
+    if count == 0 {
+        return "Count: 0".to_string();
+    }
+    format!(
+        "Sum: {} \u{00B7} Average: {} \u{00B7} Count: {}",
+        format_number_trim(sum),
+        format_number_trim(average),
+        count
+    )
+}
+
+/// Grow `sheet` so `(row, col)` exists (mirrors the grid adapter's
+/// `set_cell` padding) and return that cell.
+fn ensure_xlsx_cell(sheet: &mut XlsxSheet, row: usize, col: usize) -> &mut XlsxCell {
+    while sheet.rows.len() <= row {
+        sheet.rows.push(Vec::new());
+    }
+    while sheet.rows[row].len() <= col {
+        sheet.rows[row].push(XlsxCell::default());
+    }
+    &mut sheet.rows[row][col]
+}
+
+/// Apply a style mutation to every cell in the inclusive rect;
+/// returns whether any cell actually changed (the dirty funnel for
+/// style-toolbar actions: compare-before-write per cell).
+fn apply_xlsx_style(
+    sheet: &mut XlsxSheet,
+    rect: (usize, usize, usize, usize),
+    mut f: impl FnMut(&mut XlsxCell),
+) -> bool {
+    let mut changed = false;
+    for row in rect.0..=rect.2 {
+        for col in rect.1..=rect.3 {
+            let cell = ensure_xlsx_cell(sheet, row, col);
+            let before = cell.clone();
+            f(cell);
+            if *cell != before {
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 /// Cells intersecting a viewport span: given the scroll `offset`
@@ -3849,8 +4830,41 @@ fn render_grid(
     let row_count = model.row_count();
     let col_count = model.col_count();
 
+    // Hoisted edit keys: Enter/Tab/Esc for an active edit are handled
+    // here, before the (virtualised) cells render, so the draft
+    // commits/cancels by keyboard even when its cell has scrolled
+    // off-screen and its TextEdit is not mounted this frame.
+    let mut edit_key_consumed = false;
+    if !keys_suppressed {
+        if let Some((row, col)) = grid.editing {
+            let (enter, esc, tab) = ui.input(|input| {
+                (
+                    input.key_pressed(egui::Key::Enter),
+                    input.key_pressed(egui::Key::Escape),
+                    input.key_pressed(egui::Key::Tab),
+                )
+            });
+            if esc {
+                reset_grid_editing(grid);
+                edit_key_consumed = true;
+            } else if enter || tab {
+                commit_grid_draft(grid, model, dirty);
+                edit_key_consumed = true;
+                if row_count > 0 && col_count > 0 {
+                    let new_selection = if enter {
+                        ((row + 1).min(row_count - 1), col.min(col_count - 1))
+                    } else {
+                        (row.min(row_count - 1), (col + 1).min(col_count - 1))
+                    };
+                    grid.select_single(new_selection.0, new_selection.1);
+                    grid.scroll_to_cell = Some(new_selection);
+                }
+            }
+        }
+    }
+
     // Enter/F2 on the selected cell starts editing it.
-    if grid.editing.is_none() && !keys_suppressed {
+    if grid.editing.is_none() && !keys_suppressed && !edit_key_consumed {
         if let Some((row, col)) = grid.selected {
             if row < row_count && col < col_count {
                 let (enter, f2) = ui.input(|input| {
@@ -3860,7 +4874,7 @@ fn render_grid(
                     )
                 });
                 if enter || f2 {
-                    let display = model.cell_display(row, col);
+                    let display = model.cell_edit_text(row, col);
                     start_grid_edit(grid, row, col, display);
                     grid.scroll_to_cell = Some((row, col));
                 }
@@ -3938,20 +4952,10 @@ fn render_grid(
                 ui.add_space(leading_w);
                 for col in col_range.clone() {
                     if grid.editing == Some((row, col)) {
-                        // Keys are read before the TextEdit renders so
-                        // Enter/Tab/Esc commit here, not into egui's
-                        // focus traversal or single-line activation.
-                        let (enter, esc, tab) = if keys_suppressed {
-                            (false, false, false)
-                        } else {
-                            ui.input(|input| {
-                                (
-                                    input.key_pressed(egui::Key::Enter),
-                                    input.key_pressed(egui::Key::Escape),
-                                    input.key_pressed(egui::Key::Tab),
-                                )
-                            })
-                        };
+                        // Enter/Tab/Esc are handled by the hoisted
+                        // block at the top of `render_grid` (so they
+                        // work off-screen too); this branch only
+                        // renders the editor.
                         let resp = ui.add_sized(
                             [CELL_W, CELL_H],
                             egui::TextEdit::singleline(&mut grid.draft)
@@ -3965,34 +4969,30 @@ fn render_grid(
                         if resp.has_focus() {
                             editor_focused = true;
                         }
-                        if esc {
-                            reset_grid_editing(grid);
-                        } else if enter || tab {
-                            commit_grid_draft(grid, model, dirty);
-                            let new_selection = if enter {
-                                ((row + 1).min(row_count - 1), col)
-                            } else {
-                                (row, (col + 1).min(col_count - 1))
-                            };
-                            grid.selected = Some(new_selection);
-                            grid.scroll_to_cell = Some(new_selection);
-                        }
                     } else {
                         let display = model.cell_display(row, col);
-                        let text = if bold_first_row && row == 0 {
-                            egui::RichText::new(display).strong()
-                        } else {
-                            egui::RichText::new(display)
-                        };
+                        let text = model.cell_rich_text(row, col, display, bold_first_row);
                         let resp = ui.add_sized(
                             [CELL_W, CELL_H],
-                            egui::Button::new(text).selected(grid.selected == Some((row, col))),
+                            egui::Button::new(text).selected(grid.in_selection(row, col)),
                         );
                         if resp.double_clicked() {
-                            let display = model.cell_display(row, col);
+                            let display = model.cell_edit_text(row, col);
                             start_grid_edit(grid, row, col, display);
                         } else if resp.clicked() {
-                            grid.selected = Some((row, col));
+                            let shift = ui.input(|input| input.modifiers.shift);
+                            if shift {
+                                // Extend the range from the anchor
+                                // (last plain-clicked cell; fall back
+                                // to the previous selection).
+                                if grid.anchor.is_none() {
+                                    grid.anchor = grid.selected;
+                                }
+                                grid.selected = Some((row, col));
+                                grid.range_active = true;
+                            } else {
+                                grid.select_single(row, col);
+                            }
                         }
                     }
                 }
@@ -4159,7 +5159,8 @@ fn reader_needs_open_confirm(reader: Option<&ReaderState>) -> bool {
 
 /// The one dirty predicate for every editable Reader state. Text
 /// keeps its existing rule (truncated previews can never be dirty);
-/// Docx compares paragraph texts; Csv/Xlsx read the dirty flag set
+/// Docx compares full paragraphs (text/style/formatting/alignment);
+/// Csv/Xlsx read the dirty flag set
 /// by their mutation funnels (`commit_grid_draft`,
 /// `commit_xlsx_drafts`, `apply_grid_op`, sheet ops) and cleared
 /// only on successful save. Semantic change vs the old snapshot
@@ -4176,21 +5177,37 @@ fn reader_is_dirty(state: &ReaderState) -> bool {
         } => !preview.truncated && text_dirty(buffer, original),
         ReaderState::Docx {
             paragraphs,
-            original_texts,
+            original,
             ..
-        } => docx_dirty(paragraphs, original_texts),
+        } => docx_dirty(paragraphs, original),
         ReaderState::Csv { dirty, .. } => *dirty,
         ReaderState::Xlsx { dirty, .. } => *dirty,
         ReaderState::Image { .. } | ReaderState::Pdf { .. } | ReaderState::Error { .. } => false,
     }
 }
 
-fn docx_dirty(paragraphs: &[DocxParagraph], original_texts: &[String]) -> bool {
-    paragraphs.len() != original_texts.len()
+/// Whether two paragraphs differ in any user-editable, saved
+/// aspect: text, style, run formatting, or alignment. Mirrors the
+/// core save's changed test — `heading_level`/`in_table` are
+/// load-derived only (the ribbon sets `style_id` alongside
+/// `heading_level`, and `style_id` is what compares here).
+fn docx_para_dirty(a: &DocxParagraph, b: &DocxParagraph) -> bool {
+    a.text != b.text
+        || a.style_id != b.style_id
+        || a.bold != b.bold
+        || a.italic != b.italic
+        || a.underline != b.underline
+        || a.font_name != b.font_name
+        || a.font_size_pt != b.font_size_pt
+        || a.alignment != b.alignment
+}
+
+fn docx_dirty(paragraphs: &[DocxParagraph], original: &[DocxParagraph]) -> bool {
+    paragraphs.len() != original.len()
         || paragraphs
             .iter()
-            .zip(original_texts)
-            .any(|(para, original)| para.text != *original)
+            .zip(original)
+            .any(|(para, orig)| docx_para_dirty(para, orig))
 }
 
 /// Whether the dirty-close confirmation is armed on an editable state.
@@ -4265,12 +5282,12 @@ fn save_reader(state: &mut ReaderState) -> Result<(), String> {
         ReaderState::Docx {
             path,
             paragraphs,
-            original_texts,
+            original,
             save_error,
             ..
         } => {
             save_docx(path, paragraphs)?;
-            *original_texts = paragraphs.iter().map(|p| p.text.clone()).collect();
+            *original = paragraphs.clone();
             *save_error = None;
             Ok(())
         }
@@ -4520,7 +5537,14 @@ fn build_docx_layout_jobs(
             );
         }
         let mut font_id = base_font.clone();
-        if para.heading_level == Some(1) {
+        // An explicit run size wins (clamped to a sane preview
+        // range); headings keep their mapped sizes when unset.
+        // `font_name` cannot be honoured here (only loaded faces
+        // exist) — the saved file carries the name, the preview
+        // approximates with the base face.
+        if let Some(pt) = para.font_size_pt {
+            font_id.size = pt.clamp(6.0, 96.0);
+        } else if para.heading_level == Some(1) {
             font_id.size = 22.0;
         } else if para.heading_level == Some(2) {
             font_id.size = 18.0;
@@ -4989,10 +6013,16 @@ mod tests {
         let docx_state = |texts: &[&str], originals: &[&str]| ReaderState::Docx {
             path: PathBuf::from("/tmp/a.docx"),
             paragraphs: texts.iter().map(|t| para(t)).collect(),
-            original_texts: originals.iter().map(|t| t.to_string()).collect(),
+            original: originals.iter().map(|t| para(t)).collect(),
             editing: true,
             save_error: None,
             confirm_close: false,
+            selected_para: None,
+            font_draft: String::new(),
+            font_size_draft: String::new(),
+            font_drafts_for: None,
+            font_name_focused: false,
+            font_size_focused: false,
         };
         // Docx: any paragraph text differing from load-time texts is dirty.
         assert!(reader_is_dirty(&docx_state(&["edited"], &["orig"])));
@@ -5054,6 +6084,14 @@ mod tests {
             grid: GridState::default(),
             renaming_sheet: None,
             rename_draft: String::new(),
+            formula_bar_draft: String::new(),
+            formula_bar_for: None,
+            formula_bar_focused: false,
+            name_box_draft: String::new(),
+            xlsx_font_draft: String::new(),
+            xlsx_font_size_draft: String::new(),
+            xlsx_font_name_focused: false,
+            xlsx_font_size_focused: false,
         };
         // Clean on load; direct model writes bypass the funnel and do
         // not flip the flag — only commit helpers / grid ops do.
@@ -5119,6 +6157,8 @@ mod tests {
                 draft: "edited".to_string(),
                 edit_focus_requested: true,
                 scroll_to_cell: None,
+                anchor: None,
+                range_active: false,
             },
         };
         assert!(!reader_is_dirty(&csv));
@@ -5159,9 +6199,19 @@ mod tests {
                 draft: "=SUM(B1:B1)".to_string(),
                 edit_focus_requested: false,
                 scroll_to_cell: None,
+                anchor: None,
+                range_active: false,
             },
             renaming_sheet: None,
             rename_draft: String::new(),
+            formula_bar_draft: String::new(),
+            formula_bar_for: None,
+            formula_bar_focused: false,
+            name_box_draft: String::new(),
+            xlsx_font_draft: String::new(),
+            xlsx_font_size_draft: String::new(),
+            xlsx_font_name_focused: false,
+            xlsx_font_size_focused: false,
         };
         assert!(!reader_is_dirty(&xlsx));
         commit_reader_draft(&mut xlsx);
@@ -5251,6 +6301,8 @@ mod tests {
             draft: "typed".to_string(),
             edit_focus_requested: false,
             scroll_to_cell: None,
+            anchor: None,
+            range_active: false,
         };
         let mut renaming_sheet = Some(1);
         let mut rename_draft = "Survivor Renamed".to_string();
@@ -5283,6 +6335,8 @@ mod tests {
             draft: String::new(),
             edit_focus_requested: false,
             scroll_to_cell: None,
+            anchor: None,
+            range_active: false,
         };
         let mut dirty = false;
         apply_grid_op(
@@ -5305,6 +6359,8 @@ mod tests {
             draft: String::new(),
             edit_focus_requested: false,
             scroll_to_cell: None,
+            anchor: None,
+            range_active: false,
         };
         let mut dirty = false;
         apply_grid_op(
@@ -5333,6 +6389,8 @@ mod tests {
             draft: String::new(),
             edit_focus_requested: false,
             scroll_to_cell: None,
+            anchor: None,
+            range_active: false,
         };
         apply_grid_op(
             GridOp::DeleteRow,
@@ -5442,6 +6500,8 @@ mod tests {
                 draft: "same".to_string(),
                 edit_focus_requested: false,
                 scroll_to_cell: None,
+                anchor: None,
+                range_active: false,
             },
         };
         commit_reader_draft(&mut csv);
@@ -5471,9 +6531,19 @@ mod tests {
                 draft: "=SUM(A1:A1)".to_string(),
                 edit_focus_requested: false,
                 scroll_to_cell: None,
+                anchor: None,
+                range_active: false,
             },
             renaming_sheet: None,
             rename_draft: String::new(),
+            formula_bar_draft: String::new(),
+            formula_bar_for: None,
+            formula_bar_focused: false,
+            name_box_draft: String::new(),
+            xlsx_font_draft: String::new(),
+            xlsx_font_size_draft: String::new(),
+            xlsx_font_name_focused: false,
+            xlsx_font_size_focused: false,
         };
         commit_reader_draft(&mut xlsx);
         assert!(!reader_is_dirty(&xlsx));
@@ -5640,6 +6710,250 @@ mod tests {
             .lines
             .iter()
             .all(|(stream, _)| *stream == Some(OutStream::Stderr)));
+    }
+
+    #[test]
+    fn format_cell_display_applies_number_codes() {
+        let cell = |value: &str, code: Option<&str>| XlsxCell {
+            value: value.to_string(),
+            number_format: code.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(format_cell_display(&cell("Pi", Some("0"))), "Pi");
+        assert_eq!(format_cell_display(&cell("3.6", Some("0"))), "4");
+        assert_eq!(format_cell_display(&cell("-3.6", Some("0"))), "-4");
+        assert_eq!(format_cell_display(&cell("3.14159", Some("0.00"))), "3.14");
+        assert_eq!(
+            format_cell_display(&cell("1234567.5", Some("#,##0"))),
+            "1,234,568"
+        );
+        assert_eq!(
+            format_cell_display(&cell("-1234567.891", Some("#,##0"))),
+            "-1,234,568"
+        );
+        assert_eq!(
+            format_cell_display(&cell("1234567.891", Some("#,##0.00"))),
+            "1,234,567.89"
+        );
+        assert_eq!(
+            format_cell_display(&cell("999.9", Some("#,##0.00"))),
+            "999.90"
+        );
+        assert_eq!(format_cell_display(&cell("0.356", Some("0%"))), "36%");
+        assert_eq!(
+            format_cell_display(&cell("0.3567", Some("0.00%"))),
+            "35.67%"
+        );
+        assert_eq!(format_cell_display(&cell("-0.5", Some("0%"))), "-50%");
+        // No code / General / unknown code / non-numeric: raw text.
+        assert_eq!(format_cell_display(&cell("3.50", None)), "3.50");
+        assert_eq!(format_cell_display(&cell("3.50", Some("General"))), "3.50");
+        assert_eq!(
+            format_cell_display(&cell("2026-01-02", Some("yyyy-mm-dd"))),
+            "2026-01-02"
+        );
+        assert_eq!(format_cell_display(&cell("abc", Some("0.00"))), "abc");
+        assert_eq!(format_cell_display(&cell("", Some("0"))), "");
+    }
+
+    #[test]
+    fn format_cell_display_formula_cells_use_cached_value_with_format() {
+        let cell = XlsxCell {
+            value: "0.5".to_string(),
+            formula: Some("=1/2".to_string()),
+            number_format: Some("0%".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(format_cell_display(&cell), "50%");
+        let plain = XlsxCell {
+            formula: Some("=SUM(A1:A2)".to_string()),
+            ..cell.clone()
+        };
+        assert_eq!(format_cell_display(&plain), "50%");
+        let no_format = XlsxCell {
+            number_format: None,
+            ..plain
+        };
+        assert_eq!(format_cell_display(&no_format), "0.5");
+    }
+
+    #[test]
+    fn hex_color_roundtrip_and_invalid() {
+        for hex in ["#000000", "#FFFFFF", "#FF8800", "#123ABC", "#00FF7F"] {
+            let color = parse_hex_color(hex).expect("valid hex");
+            assert_eq!(format_hex_color(color), hex);
+        }
+        assert_eq!(
+            parse_hex_color("#FF8800"),
+            Some(egui::Color32::from_rgb(0xFF, 0x88, 0x00))
+        );
+        // `#` optional, case-insensitive digits.
+        assert_eq!(parse_hex_color("ff8800"), parse_hex_color("#FF8800"));
+        assert_eq!(parse_hex_color("#ff8800"), parse_hex_color("#FF8800"));
+        for bad in [
+            "", "#12345", "#1234567", "#GGGGGG", "red", "#12 456", "#-12345",
+        ] {
+            assert_eq!(parse_hex_color(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cell_address_parse_roundtrip() {
+        assert_eq!(cell_address(0, 0), "A1");
+        assert_eq!(cell_address(1, 6), "B7");
+        assert_eq!(cell_address(26, 9), "AA10");
+        assert_eq!(cell_address(27, 0), "AB1");
+        assert_eq!(parse_cell_address("A1"), Some((0, 0)));
+        assert_eq!(parse_cell_address("b7"), Some((6, 1)));
+        assert_eq!(parse_cell_address(" AA10 "), Some((9, 26)));
+        assert_eq!(parse_cell_address("zz999"), Some((998, 701)));
+        for bad in ["", "A", "1", "1A", "A0", "A1B", "A-1", "A 1", "#A1"] {
+            assert_eq!(parse_cell_address(bad), None, "{bad:?}");
+        }
+        for (row, col) in [(0, 0), (6, 1), (99, 52)] {
+            assert_eq!(
+                parse_cell_address(&cell_address(col, row)),
+                Some((row, col))
+            );
+        }
+    }
+
+    #[test]
+    fn format_number_trim_cases() {
+        assert_eq!(format_number_trim(0.0), "0");
+        assert_eq!(format_number_trim(-0.0), "0");
+        assert_eq!(format_number_trim(3.0), "3");
+        assert_eq!(format_number_trim(-42.0), "-42");
+        assert_eq!(format_number_trim(2.5), "2.5");
+        assert_eq!(format_number_trim(2.567), "2.57");
+        assert_eq!(format_number_trim(2.501), "2.5");
+        assert_eq!(format_number_trim(0.004), "0");
+        assert_eq!(format_number_trim(1234.5), "1234.5");
+    }
+
+    #[test]
+    fn docx_para_dirty_compares_saved_fields_only() {
+        let base = DocxParagraph {
+            text: "body".to_string(),
+            heading_level: None,
+            in_table: false,
+            style_id: None,
+            bold: false,
+            italic: false,
+            underline: false,
+            font_name: None,
+            font_size_pt: None,
+            alignment: DocxAlignment::Left,
+        };
+        assert!(!docx_para_dirty(&base, &base.clone()));
+        // Load-derived fields never count.
+        let mut derived = base.clone();
+        derived.heading_level = Some(1);
+        derived.in_table = true;
+        assert!(!docx_para_dirty(&base, &derived));
+        let mut changed = base.clone();
+        changed.text = "other".to_string();
+        assert!(docx_para_dirty(&base, &changed));
+        let mut styled = base.clone();
+        styled.style_id = Some("Heading1".to_string());
+        styled.heading_level = Some(1);
+        assert!(docx_para_dirty(&base, &styled));
+        let mut fmt = base.clone();
+        fmt.bold = true;
+        assert!(docx_para_dirty(&base, &fmt));
+        let mut fmt = base.clone();
+        fmt.italic = true;
+        assert!(docx_para_dirty(&base, &fmt));
+        let mut fmt = base.clone();
+        fmt.underline = true;
+        assert!(docx_para_dirty(&base, &fmt));
+        let mut fmt = base.clone();
+        fmt.font_name = Some("Serif".to_string());
+        assert!(docx_para_dirty(&base, &fmt));
+        let mut fmt = base.clone();
+        fmt.font_size_pt = Some(14.0);
+        assert!(docx_para_dirty(&base, &fmt));
+        let mut fmt = base.clone();
+        fmt.alignment = DocxAlignment::Center;
+        assert!(docx_para_dirty(&base, &fmt));
+        // Whole-document compare: length mismatch is dirty.
+        assert!(docx_dirty(&[base.clone()], &[]));
+        assert!(!docx_dirty(&[base.clone()], &[base]));
+    }
+
+    #[test]
+    fn range_aggregates_numeric_only() {
+        let cell = |value: &str, formula: Option<&str>| XlsxCell {
+            value: value.to_string(),
+            formula: formula.map(str::to_string),
+            ..Default::default()
+        };
+        let sheet = XlsxSheet {
+            name: "S".to_string(),
+            rows: vec![
+                vec![
+                    cell("1.5", None),
+                    cell("text", None),
+                    cell("2.5", Some("=B1")),
+                ],
+                vec![cell("-4", None), cell("", None)],
+            ],
+        };
+        assert_eq!(range_aggregates(&sheet, (0, 0, 1, 2)), (0.0, 0.0, 3));
+        assert_eq!(range_aggregates(&sheet, (0, 0, 0, 0)), (1.5, 1.5, 1));
+        assert_eq!(range_aggregates(&sheet, (1, 1, 1, 1)), (0.0, 0.0, 0));
+        // Out-of-bounds rect clamps by iteration.
+        assert_eq!(range_aggregates(&sheet, (0, 0, 99, 99)), (0.0, 0.0, 3));
+        assert_eq!(
+            range_status_text(&sheet, Some((0, 0, 1, 2))),
+            "Sum: 0 \u{00B7} Average: 0 \u{00B7} Count: 3"
+        );
+        assert_eq!(range_status_text(&sheet, Some((1, 1, 1, 1))), "Count: 0");
+        assert_eq!(range_status_text(&sheet, None), "");
+    }
+
+    #[test]
+    fn apply_xlsx_style_reports_only_real_changes() {
+        let mut sheet = XlsxSheet {
+            name: "S".to_string(),
+            rows: vec![vec![XlsxCell::default(), XlsxCell::default()]],
+        };
+        assert!(apply_xlsx_style(&mut sheet, (0, 0, 0, 1), |c| c.bold = true));
+        assert!(!apply_xlsx_style(&mut sheet, (0, 0, 0, 1), |c| c.bold = true));
+        assert!(sheet.rows[0].iter().all(|c| c.bold));
+        assert!(apply_xlsx_style(&mut sheet, (0, 0, 0, 0), |c| {
+            c.fill_color = Some("#FF0000".to_string())
+        }));
+        assert_eq!(sheet.rows[0][1].fill_color, None);
+    }
+
+    #[test]
+    fn preseed_formula_commit_stages_uncommitted_bar_draft() {
+        let doc = XlsxDocument {
+            sheets: vec![XlsxSheet {
+                name: "S".to_string(),
+                rows: vec![vec![XlsxCell {
+                    value: "1".to_string(),
+                    ..Default::default()
+                }]],
+            }],
+        };
+        let mut grid = GridState::default();
+        preseed_formula_commit(&mut grid, &doc, 0, &Some((0, 0)), "=A1+1");
+        assert_eq!(grid.editing, Some((0, 0)));
+        assert_eq!(grid.draft, "=A1+1");
+        // An active grid draft wins: preseed is a no-op.
+        let mut grid = GridState {
+            editing: Some((0, 0)),
+            draft: "grid".to_string(),
+            ..Default::default()
+        };
+        preseed_formula_commit(&mut grid, &doc, 0, &Some((0, 0)), "=A1+1");
+        assert_eq!(grid.draft, "grid");
+        // Out-of-bounds bar target stages nothing.
+        let mut grid = GridState::default();
+        preseed_formula_commit(&mut grid, &doc, 0, &Some((9, 9)), "x");
+        assert_eq!(grid.editing, None);
     }
 
     #[test]
