@@ -153,6 +153,29 @@ permission-denied folders or unreadable files.
    or discarding with unsaved changes asks first. Truncated (>2 MiB)
    and binary previews stay read-only — editing a partial buffer must
    never overwrite the full file. Images/PDF stay read-only.
+10. **Performance for large files (owner, 2026-12-13):** opening and
+    scrolling large text, DOCX, CSV/XLSX grids, images, and PDFs must
+    stay responsive. Rendering is virtualized (only visible rows/cells
+    are built), PDF pages render on a background thread with a small
+    page cache and prefetch, images are downscaled for display, and
+    syntax highlighting switches off above a size cap (plain editing
+    instead) rather than stalling keystrokes.
+11. **Run code from the Reader (owner, 2026-12-13):** text/code files
+    can be compiled/run from inside Folder using toolchains found on
+    the system (rustc/cargo, cc/g++, python3, node, go, java, bash, and
+    other interpreters by extension). Output streams into a panel in
+    the Reader with Stop. If a toolchain is missing, a dialog offers
+    to open the official download page and copy the install command —
+    Folder never downloads or executes installers by itself. A dirty
+    buffer is saved before running.
+12. **Office-style editing surfaces (owner, 2026-12-13):** DOCX and
+    XLSX editing presents ribbon-style toolbars like Microsoft Office:
+    DOCX gains paragraph formatting (bold/italic/underline, font name
+    and size, alignment, paragraph styles) applied in place; XLSX
+    gains a formula bar, name box, cell styles (bold/italic/underline,
+    font, fill, alignment, number formats), and a status bar. Grid
+    cells show computed values like Excel, formulas live in the
+    formula bar.
 
 ## Left to the builder
 
