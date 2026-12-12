@@ -3,10 +3,13 @@ use crate::fs_ops::{
     copy_entry, create_dir, create_empty_file, delete_permanent, filter_entries, find_collisions,
     format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
 };
+use crate::csv_model::{load_csv, save_csv, CsvDocument};
+use crate::docx::{load_docx, save_docx, DocxParagraph};
 use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
     TextPreview,
 };
+use crate::xlsx::{load_xlsx, save_xlsx, XlsxCell, XlsxDocument, XlsxSheet};
 use crate::search::{start_search, SearchBatch, SearchHit, MAX_RESULTS};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -208,11 +211,59 @@ pub enum ReaderState {
         pages: u32,
         texture: Option<egui::TextureHandle>,
     },
+    Docx {
+        path: PathBuf,
+        paragraphs: Vec<DocxParagraph>,
+        /// Paragraph texts at load (updated on successful save).
+        original_texts: Vec<String>,
+        editing: bool,
+        save_error: Option<String>,
+        confirm_close: bool,
+    },
+    Csv {
+        path: PathBuf,
+        doc: CsvDocument,
+        original_rows: Vec<Vec<String>>,
+        original_delimiter: u8,
+        save_error: Option<String>,
+        confirm_close: bool,
+        grid: GridState,
+    },
+    Xlsx {
+        path: PathBuf,
+        doc: XlsxDocument,
+        /// Snapshot at load (updated on successful save).
+        original: XlsxDocument,
+        active_sheet: usize,
+        save_error: Option<String>,
+        confirm_close: bool,
+        grid: GridState,
+        /// Sheet index being renamed inline, with its draft name.
+        renaming_sheet: Option<usize>,
+        rename_draft: String,
+    },
     Error {
         path: PathBuf,
         message: String,
     },
 }
+
+/// Shared spreadsheet-grid interaction state (CSV and XLSX). The editing
+/// draft lives here, copied out of the model when editing starts and
+/// copied back only on commit (Enter/Tab), so Esc and Ctrl+S never
+/// mutate the model from an uncommitted draft.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GridState {
+    selected: Option<(usize, usize)>,
+    editing: Option<(usize, usize)>,
+    draft: String,
+    /// A newly started edit asks its TextEdit for focus that frame.
+    edit_focus_requested: bool,
+}
+
+/// Max spreadsheet rows rendered at once; beyond this a notice row is
+/// shown instead of virtualising (see the grid renderer notes).
+const MAX_RENDERED_GRID_ROWS: usize = 1000;
 
 pub struct FileManagerApp {
     navigator: Navigator,
@@ -499,8 +550,8 @@ impl FileManagerApp {
     }
 
     /// App-quit guard (Decision 9, extended to the main window):
-    /// closing the main window / OS quit while a dirty, non-truncated
-    /// text buffer is open in the Reader cancels the close and arms the
+    /// closing the main window / OS quit while a dirty reader is
+    /// open in the Reader cancels the close and arms the
     /// Reader's dirty confirmation with `quit_after_reader_confirm`, so
     /// its Save & Close saves then exits, Discard exits without saving,
     /// and Batal stays with edits intact. Repeated close requests while
@@ -517,8 +568,8 @@ impl FileManagerApp {
             // Reader-window X while its confirmation shows): the
             // confirmation becomes a plain quit confirmation.
             self.pending_reader_request = None;
-            if let Some(ReaderState::Text { confirm_close, .. }) = &mut self.reader {
-                *confirm_close = true;
+            if let Some(state) = &mut self.reader {
+                reader_set_confirm_close(state, true);
             }
         }
     }
@@ -537,6 +588,9 @@ impl FileManagerApp {
             && matches!(
                 self.reader,
                 Some(ReaderState::Text { editing: true, .. })
+                    | Some(ReaderState::Docx { editing: true, .. })
+                    | Some(ReaderState::Csv { .. })
+                    | Some(ReaderState::Xlsx { .. })
             );
         if ctrl_l && !reader_focus {
             self.path_focus = true;
@@ -1612,6 +1666,63 @@ impl FileManagerApp {
                     path,
                 },
             },
+            ReaderKind::Docx => match load_docx(&path) {
+                Ok(doc) => {
+                    let original_texts: Vec<String> =
+                        doc.paragraphs.iter().map(|p| p.text.clone()).collect();
+                    ReaderState::Docx {
+                        path,
+                        paragraphs: doc.paragraphs,
+                        original_texts,
+                        editing: false,
+                        save_error: None,
+                        confirm_close: false,
+                    }
+                }
+                Err(err) => ReaderState::Error {
+                    message: wrap_reader_error(ReaderKind::Docx, &err),
+                    path,
+                },
+            },
+            ReaderKind::Csv => match load_csv(&path) {
+                Ok(doc) => {
+                    let original_rows = doc.rows.clone();
+                    let original_delimiter = doc.delimiter;
+                    ReaderState::Csv {
+                        path,
+                        doc,
+                        original_rows,
+                        original_delimiter,
+                        save_error: None,
+                        confirm_close: false,
+                        grid: GridState::default(),
+                    }
+                }
+                Err(err) => ReaderState::Error {
+                    message: wrap_reader_error(ReaderKind::Csv, &err),
+                    path,
+                },
+            },
+            ReaderKind::Xlsx => match load_xlsx(&path) {
+                Ok(doc) => {
+                    let original = doc.clone();
+                    ReaderState::Xlsx {
+                        path,
+                        doc,
+                        original,
+                        active_sheet: 0,
+                        save_error: None,
+                        confirm_close: false,
+                        grid: GridState::default(),
+                        renaming_sheet: None,
+                        rename_draft: String::new(),
+                    }
+                }
+                Err(err) => ReaderState::Error {
+                    message: wrap_reader_error(ReaderKind::Xlsx, &err),
+                    path,
+                },
+            },
             ReaderKind::Unsupported => ReaderState::Error {
                 message: wrap_reader_error(ReaderKind::Unsupported, ""),
                 path,
@@ -1622,13 +1733,7 @@ impl FileManagerApp {
     fn show_reader(&mut self, ctx: &egui::Context) {
         // Whether the dirty confirmation was already showing before this
         // frame's routing (an open requested this frame does not count).
-        let confirm_was_showing = matches!(
-            self.reader,
-            Some(ReaderState::Text {
-                confirm_close: true,
-                ..
-            })
-        );
+        let confirm_was_showing = reader_confirm_showing(self.reader.as_ref());
         if let Some(path) = self.reader_request.take() {
             if reader_needs_open_confirm(self.reader.as_ref()) {
                 // Opening the requested file now would silently discard
@@ -1638,9 +1743,9 @@ impl FileManagerApp {
                 self.pending_reader_request = Some(path);
                 // The newer open intent supersedes a pending app quit.
                 self.quit_after_reader_confirm = false;
-                if let Some(ReaderState::Text { confirm_close, .. }) = &mut self.reader {
-                    *confirm_close = true;
-                }
+                if let Some(state) = &mut self.reader {
+                reader_set_confirm_close(state, true);
+            }
             } else {
                 self.open_reader(ctx, path);
             }
@@ -1656,8 +1761,13 @@ impl FileManagerApp {
             ReaderState::Text { path, .. }
             | ReaderState::Image { path, .. }
             | ReaderState::Pdf { path, .. }
+            | ReaderState::Docx { path, .. }
+            | ReaderState::Csv { path, .. }
+            | ReaderState::Xlsx { path, .. }
             | ReaderState::Error { path, .. } => path.clone(),
         };
+        let spreadsheet_sized = matches!(state, ReaderState::Csv { .. } | ReaderState::Xlsx { .. });
+        let no_dialog_open = self.pending_op.is_none();
         let title = format!(
             "Reader — {}",
             state_path
@@ -1680,10 +1790,13 @@ impl FileManagerApp {
         let mut confirm_action = ConfirmAction::None;
         let mut dirty_close_attempted = false;
         let mut reader_editor_focus = false;
-        egui::Window::new(title)
+        let mut window = egui::Window::new(title)
             .open(&mut open)
-            .default_size([760.0, 560.0])
-            .show(ctx, |ui| match &mut state {
+            .default_size([760.0, 560.0]);
+        if spreadsheet_sized {
+            window = window.min_width(720.0).min_height(480.0);
+        }
+        window.show(ctx, |ui| match &mut state {
                 ReaderState::Text {
                     path,
                     preview,
@@ -1842,6 +1955,403 @@ impl FileManagerApp {
                         });
                     }
                 }
+                ReaderState::Docx {
+                    path,
+                    paragraphs,
+                    original_texts,
+                    editing,
+                    save_error,
+                    confirm_close,
+                } => {
+                    let dirty = docx_dirty(paragraphs, original_texts);
+                    // Toolbar mirrors Text mode: Edit/View only switches
+                    // rendering; paragraph texts stay in memory either
+                    // way, so the dirty-close guard still applies in
+                    // view mode.
+                    ui.horizontal(|ui| {
+                        if *editing {
+                            let save_clicked = ui
+                                .add_enabled(dirty, egui::Button::new("Save"))
+                                .clicked();
+                            if ui.button("View").clicked() {
+                                *editing = false;
+                            }
+                            if save_clicked {
+                                match save_docx(path, paragraphs) {
+                                    Ok(()) => {
+                                        *original_texts = paragraphs
+                                            .iter()
+                                            .map(|p| p.text.clone())
+                                            .collect();
+                                        *save_error = None;
+                                    }
+                                    Err(err) => {
+                                        *save_error = Some(format!(
+                                            "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                        } else if ui.button("Edit").clicked() {
+                            *editing = true;
+                        }
+                        if dirty {
+                            ui.label("\u{2022} modified");
+                        }
+                        if ui.button("Close").clicked() {
+                            if dirty {
+                                *confirm_close = true;
+                                dirty_close_attempted = true;
+                            } else {
+                                close_clicked = true;
+                            }
+                        }
+                    });
+                    if let Some(err) = save_error.clone() {
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
+                    // Ctrl+S mirrors Text mode: checked before the
+                    // editors render below, only in edit mode + dirty.
+                    if *editing && dirty {
+                        let ctrl_s = ui.input(|i| {
+                            i.modifiers.ctrl && i.key_pressed(egui::Key::S)
+                        });
+                        if ctrl_s {
+                            match save_docx(path, paragraphs) {
+                                Ok(()) => {
+                                    *original_texts = paragraphs
+                                        .iter()
+                                        .map(|p| p.text.clone())
+                                        .collect();
+                                    *save_error = None;
+                                }
+                                Err(err) => {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if paragraphs.is_empty() {
+                            ui.label("(dokumen kosong)");
+                        }
+                        for (para_idx, para) in paragraphs.iter_mut().enumerate() {
+                            let text_owned;
+                            let display: &str = if para.text.is_empty() {
+                                text_owned = " ".to_string();
+                                &text_owned
+                            } else {
+                                &para.text
+                            };
+                            let rich = match para.heading_level {
+                                Some(1) => egui::RichText::new(display).size(22.0).strong(),
+                                Some(2) => egui::RichText::new(display).size(18.0).strong(),
+                                Some(_) => egui::RichText::new(display).strong(),
+                                None => egui::RichText::new(display),
+                            };
+                            if *editing {
+                                let mut edit = |ui: &mut egui::Ui, text: &mut String| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::multiline(text)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    if resp.has_focus() {
+                                        reader_editor_focus = true;
+                                    }
+                                };
+                                if para.in_table {
+                                    ui.indent(para_idx, |ui| edit(ui, &mut para.text));
+                                } else {
+                                    edit(ui, &mut para.text);
+                                }
+                            } else if para.in_table {
+                                ui.indent(para_idx, |ui| {
+                                    ui.label(rich);
+                                });
+                            } else {
+                                ui.label(rich);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                }
+                ReaderState::Csv {
+                    path,
+                    doc,
+                    original_rows,
+                    original_delimiter,
+                    save_error,
+                    confirm_close,
+                    grid,
+                } => {
+                    let mut dirty = doc.rows != *original_rows
+                        || doc.delimiter != *original_delimiter;
+                    // An uncommitted draft counts for the toolbar (Save
+                    // enable / modified label); it is committed into
+                    // the model on Save/Close/Ctrl+S below.
+                    let draft_dirty = grid_has_dirty_draft(grid, &CsvGridAdapter { doc });
+                    let toolbar_dirty = dirty || draft_dirty;
+                    let mut save_clicked = false;
+                    let mut close_button_clicked = false;
+                    ui.horizontal(|ui| {
+                        save_clicked = ui
+                            .add_enabled(toolbar_dirty, egui::Button::new("Save"))
+                            .clicked();
+                        if toolbar_dirty {
+                            ui.label("\u{2022} modified");
+                        }
+                        close_button_clicked = ui.button("Close").clicked();
+                    });
+                    if save_clicked || close_button_clicked {
+                        commit_grid_draft(grid, &mut CsvGridAdapter { doc });
+                        dirty = doc.rows != *original_rows
+                            || doc.delimiter != *original_delimiter;
+                    }
+                    if close_button_clicked {
+                        if dirty {
+                            *confirm_close = true;
+                            dirty_close_attempted = true;
+                        } else {
+                            close_clicked = true;
+                        }
+                    }
+                    if save_clicked && dirty {
+                        match save_csv(path, doc) {
+                            Ok(()) => {
+                                *original_rows = doc.rows.clone();
+                                *original_delimiter = doc.delimiter;
+                                *save_error = None;
+                            }
+                            Err(err) => {
+                                *save_error = Some(format!(
+                                    "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(err) = save_error.clone() {
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
+                    // Grid row/column ops (model-only until save).
+                    if let Some(op) = render_grid_ops(ui, grid) {
+                        apply_grid_op(op, grid, &mut CsvGridAdapter { doc });
+                    }
+                    // Ctrl+S: checked before any cell TextEdit renders,
+                    // so a focused cell editor cannot swallow it; the
+                    // editing draft is committed first, then saved.
+                    if toolbar_dirty && no_dialog_open {
+                        let ctrl_s =
+                            ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                        if ctrl_s {
+                            commit_grid_draft(grid, &mut CsvGridAdapter { doc });
+                            match save_csv(path, doc) {
+                                Ok(()) => {
+                                    *original_rows = doc.rows.clone();
+                                    *original_delimiter = doc.delimiter;
+                                    *save_error = None;
+                                }
+                                Err(err) => {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let mut adapter = CsvGridAdapter { doc };
+                    if render_grid(ui, &mut adapter, grid, true) {
+                        reader_editor_focus = true;
+                    }
+                }
+                ReaderState::Xlsx {
+                    path,
+                    doc,
+                    original,
+                    active_sheet,
+                    save_error,
+                    confirm_close,
+                    grid,
+                    renaming_sheet,
+                    rename_draft,
+                } => {
+                    if doc.sheets.is_empty() {
+                        doc.sheets.push(XlsxSheet {
+                            name: "Sheet1".to_string(),
+                            rows: Vec::new(),
+                        });
+                        *original = doc.clone();
+                    }
+                    if *active_sheet >= doc.sheets.len() {
+                        *active_sheet = 0;
+                    }
+                    let mut dirty = *doc != *original;
+                    let draft_dirty = grid_has_dirty_draft(
+                        grid,
+                        &XlsxGridAdapter {
+                            sheet: &mut doc.sheets[*active_sheet],
+                        },
+                    );
+                    let toolbar_dirty = dirty || draft_dirty;
+                    let mut save_clicked = false;
+                    let mut close_button_clicked = false;
+                    ui.horizontal(|ui| {
+                        save_clicked = ui
+                            .add_enabled(toolbar_dirty, egui::Button::new("Save"))
+                            .clicked();
+                        if toolbar_dirty {
+                            ui.label("\u{2022} modified");
+                        }
+                        close_button_clicked = ui.button("Close").clicked();
+                    });
+                    if save_clicked || close_button_clicked {
+                        commit_grid_draft(
+                            grid,
+                            &mut XlsxGridAdapter {
+                                sheet: &mut doc.sheets[*active_sheet],
+                            },
+                        );
+                        dirty = *doc != *original;
+                    }
+                    if close_button_clicked {
+                        if dirty {
+                            *confirm_close = true;
+                            dirty_close_attempted = true;
+                        } else {
+                            close_clicked = true;
+                        }
+                    }
+                    if save_clicked && dirty {
+                        match save_xlsx(path, doc) {
+                            Ok(()) => {
+                                *original = doc.clone();
+                                *save_error = None;
+                            }
+                            Err(err) => {
+                                *save_error = Some(format!(
+                                    "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(err) = save_error.clone() {
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
+                    // Sheet tabs: click selects, double-click renames
+                    // inline (validation surfaces on save).
+                    let only_sheet = doc.sheets.len() <= 1;
+                    let mut switch_to: Option<usize> = None;
+                    let mut add_sheet_clicked = false;
+                    let mut delete_sheet_clicked = false;
+                    ui.horizontal_wrapped(|ui| {
+                        for idx in 0..doc.sheets.len() {
+                            let label = doc.sheets[idx].name.clone();
+                            if *renaming_sheet == Some(idx) {
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(rename_draft)
+                                        .desired_width(120.0),
+                                );
+                                if resp.has_focus() {
+                                    reader_editor_focus = true;
+                                }
+                                let (enter, esc) = ui.input(|i| {
+                                    (
+                                        i.key_pressed(egui::Key::Enter),
+                                        i.key_pressed(egui::Key::Escape),
+                                    )
+                                });
+                                if enter {
+                                    doc.sheets[idx].name = rename_draft.clone();
+                                    *renaming_sheet = None;
+                                } else if esc {
+                                    *renaming_sheet = None;
+                                }
+                            } else {
+                                let btn = egui::Button::new(label)
+                                    .selected(idx == *active_sheet);
+                                let resp = ui.add(btn);
+                                if resp.double_clicked() {
+                                    *renaming_sheet = Some(idx);
+                                    *rename_draft = doc.sheets[idx].name.clone();
+                                } else if resp.clicked() {
+                                    switch_to = Some(idx);
+                                }
+                            }
+                        }
+                        if ui.button("+ Sheet").clicked() {
+                            add_sheet_clicked = true;
+                        }
+                        if ui
+                            .add_enabled(!only_sheet, egui::Button::new("Delete Sheet"))
+                            .clicked()
+                        {
+                            delete_sheet_clicked = true;
+                        }
+                    });
+                    if let Some(idx) = switch_to {
+                        if idx != *active_sheet {
+                            *active_sheet = idx;
+                            reset_grid_editing(grid);
+                        }
+                    }
+                    if add_sheet_clicked {
+                        let name = unique_sheet_name(doc);
+                        doc.sheets.push(XlsxSheet {
+                            name,
+                            rows: Vec::new(),
+                        });
+                        *active_sheet = doc.sheets.len() - 1;
+                        reset_grid_editing(grid);
+                    }
+                    if delete_sheet_clicked && doc.sheets.len() > 1 {
+                        doc.sheets.remove(*active_sheet);
+                        if *active_sheet >= doc.sheets.len() {
+                            *active_sheet = doc.sheets.len() - 1;
+                        }
+                        *renaming_sheet = None;
+                        reset_grid_editing(grid);
+                    }
+                    if let Some(op) = render_grid_ops(ui, grid) {
+                        apply_grid_op(
+                            op,
+                            grid,
+                            &mut XlsxGridAdapter {
+                                sheet: &mut doc.sheets[*active_sheet],
+                            },
+                        );
+                    }
+                    // Ctrl+S before cell editors render (see Csv arm).
+                    if toolbar_dirty && no_dialog_open {
+                        let ctrl_s =
+                            ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                        if ctrl_s {
+                            commit_grid_draft(
+                                grid,
+                                &mut XlsxGridAdapter {
+                                    sheet: &mut doc.sheets[*active_sheet],
+                                },
+                            );
+                            match save_xlsx(path, doc) {
+                                Ok(()) => {
+                                    *original = doc.clone();
+                                    *save_error = None;
+                                }
+                                Err(err) => {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let mut adapter = XlsxGridAdapter {
+                        sheet: &mut doc.sheets[*active_sheet],
+                    };
+                    if render_grid(ui, &mut adapter, grid, false) {
+                        reader_editor_focus = true;
+                    }
+                }
                 ReaderState::Image { texture, size, zoom, .. } => {
                     ui.horizontal(|ui| {
                         if ui.button("Zoom -").clicked() {
@@ -1904,59 +2414,49 @@ impl FileManagerApp {
             });
         self.reader_has_focus = reader_editor_focus;
         // Dirty-close guard: a close attempt (window X or the Close
-        // button) on a dirty text buffer arms the confirmation instead
-        // of closing; the reader state (and buffer) is kept either way.
-        let mut text_dirty_now = false;
-        if let ReaderState::Text {
-            buffer,
-            original,
-            preview,
-            confirm_close,
-            ..
-        } = &mut state
+        // button) on a dirty reader arms the confirmation instead
+        // of closing; the reader state (and edits) is kept either way.
+        // A close attempt (window X / Close button / dirty latch)
+        // first commits any spreadsheet cell draft, so the dirty
+        // check below sees it instead of silently discarding it.
+        if !open || close_clicked || dirty_close_attempted {
+            commit_reader_draft(&mut state);
+        }
+        let dirty_now = reader_is_dirty(&state);
+        // Stale confirmation: the state became clean while armed
+        // (reverted to `original` in an editor, or a toolbar/Ctrl+S
+        // save refreshed the snapshot), so disarm the confirmation and
+        // any pending app quit. Clean-only, so a just-armed same-frame
+        // close (armed only when dirty) is never fought; a held open
+        // request keeps its confirmation so the Save & Open
+        // reverted-clean path still opens that file.
+        if !dirty_now
+            && reader_confirm_showing(Some(&state))
+            && self.pending_reader_request.is_none()
         {
-            text_dirty_now = !preview.truncated && text_dirty(buffer, original);
-            // Stale confirmation: the buffer became clean while armed
-            // (reverted to `original` in the editor, or a toolbar/Ctrl+S
-            // save updated `original`), so disarm the confirmation and
-            // any pending app quit. Clean-only, so a just-armed
-            // same-frame close (armed only when dirty) is never fought;
-            // a held open request keeps its confirmation so the
-            // Save & Open reverted-clean path still opens that file.
-            if !text_dirty_now && *confirm_close && self.pending_reader_request.is_none() {
-                *confirm_close = false;
+            reader_set_confirm_close(&mut state, false);
+            self.quit_after_reader_confirm = false;
+        }
+        if (!open || close_clicked || dirty_close_attempted) && dirty_now {
+            // Closing the reader window itself while an open
+            // confirmation is showing counts as Batal for the held
+            // request: the request is dropped and the edits stay.
+            // The confirmation remains armed, now as a plain
+            // dirty-close confirmation for this close attempt.
+            if confirm_was_showing && self.pending_reader_request.is_some() {
+                self.pending_reader_request = None;
+            }
+            if confirm_was_showing {
+                // A reader-window close attempt is the newer intent
+                // and supersedes a pending app quit: Discard then
+                // only closes the reader, as before.
                 self.quit_after_reader_confirm = false;
             }
-            if (!open || close_clicked || dirty_close_attempted) && text_dirty_now {
-                // Closing the reader window itself while an open
-                // confirmation is showing counts as Batal for the held
-                // request: the request is dropped and the edits stay.
-                // The confirmation remains armed, now as a plain
-                // dirty-close confirmation for this close attempt.
-                if confirm_was_showing && self.pending_reader_request.is_some() {
-                    self.pending_reader_request = None;
-                }
-                if confirm_was_showing {
-                    // A reader-window close attempt is the newer intent
-                    // and supersedes a pending app quit: Discard then
-                    // only closes the reader, as before.
-                    self.quit_after_reader_confirm = false;
-                }
-                *confirm_close = true;
-            }
+            reader_set_confirm_close(&mut state, true);
         }
-        let show_confirm = matches!(
-            &state,
-            ReaderState::Text {
-                confirm_close: true,
-                ..
-            }
-        );
+        let show_confirm = reader_confirm_showing(Some(&state));
         if show_confirm {
-            let confirm_error = match &state {
-                ReaderState::Text { save_error, .. } => save_error.clone(),
-                _ => None,
-            };
+            let confirm_error = reader_save_error(&state);
             // Same confirmation as a dirty close, but with a held open
             // request it asks about opening that file instead.
             let has_pending_open = self.pending_reader_request.is_some();
@@ -2024,128 +2524,87 @@ impl FileManagerApp {
                 return;
             }
             ConfirmAction::SaveAndOpen => {
-                let save_target = match &state {
-                    ReaderState::Text {
-                        path,
-                        buffer,
-                        original,
-                        preview,
-                        ..
-                    } => Some((
-                        path.clone(),
-                        buffer.clone(),
-                        !preview.truncated && text_dirty(buffer, original),
-                    )),
-                    _ => None,
-                };
-                match save_target {
-                    Some((path, buffer, true)) => {
-                        match save_text_file(&path, &buffer) {
-                            Ok(()) => {
-                                self.reader_page_error = None;
-                                if let Some(next) = self.pending_reader_request.take() {
-                                    self.open_reader(ctx, next);
-                                }
-                                return;
+                if reader_is_dirty(&state) {
+                    match save_reader(&mut state) {
+                        Ok(()) => {
+                            self.reader_page_error = None;
+                            if let Some(next) = self.pending_reader_request.take() {
+                                self.open_reader(ctx, next);
                             }
-                            Err(err) => {
-                                // Stay on the current file: the pending
-                                // request is kept and the error is shown
-                                // in both windows via `save_error`.
-                                if let ReaderState::Text { save_error, .. } = &mut state {
-                                    *save_error = Some(format!(
-                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
-                                    ));
-                                }
-                            }
+                            return;
+                        }
+                        Err(err) => {
+                            // Stay on the current file: the pending
+                            // request is kept and the error is shown
+                            // in both windows via `save_error`.
+                            reader_set_save_error(
+                                &mut state,
+                                format!("File-nya gagal disimpan, ya.\nDetail: {err}"),
+                            );
                         }
                     }
+                } else {
                     // Reverted to clean while asking: nothing to write,
                     // just open the pending file.
-                    Some(_) => {
-                        self.reader_page_error = None;
-                        if let Some(next) = self.pending_reader_request.take() {
-                            self.open_reader(ctx, next);
-                        }
-                        return;
+                    self.reader_page_error = None;
+                    if let Some(next) = self.pending_reader_request.take() {
+                        self.open_reader(ctx, next);
                     }
-                    None => {}
+                    return;
                 }
                 open = true;
                 close_clicked = false;
             }
             ConfirmAction::SaveAndClose => {
-                let save_target = match &state {
-                    ReaderState::Text {
-                        path,
-                        buffer,
-                        original,
-                        preview,
-                        ..
-                    } => Some((
-                        path.clone(),
-                        buffer.clone(),
-                        !preview.truncated && text_dirty(buffer, original),
-                    )),
-                    _ => None,
-                };
-                match save_target {
-                    Some((path, buffer, true)) => {
-                        match save_text_file(&path, &buffer) {
-                            Ok(()) => {
-                                self.reader_page_error = None;
-                                self.pending_reader_request = None;
-                                // A pending app quit exits once saved;
-                                // on failure below we stay open instead.
-                                if self.quit_after_reader_confirm {
-                                    self.quit_after_reader_confirm = false;
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                                }
-                                return;
+                if reader_is_dirty(&state) {
+                    match save_reader(&mut state) {
+                        Ok(()) => {
+                            self.reader_page_error = None;
+                            self.pending_reader_request = None;
+                            // A pending app quit exits once saved;
+                            // on failure below we stay open instead.
+                            if self.quit_after_reader_confirm {
+                                self.quit_after_reader_confirm = false;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
-                            Err(err) => {
-                                if let ReaderState::Text { save_error, .. } = &mut state {
-                                    *save_error = Some(format!(
-                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
-                                    ));
-                                }
-                            }
+                            return;
+                        }
+                        Err(err) => {
+                            reader_set_save_error(
+                                &mut state,
+                                format!("File-nya gagal disimpan, ya.\nDetail: {err}"),
+                            );
                         }
                     }
-                    // Not dirty (or truncated, which can never be dirty):
-                    // nothing to write, just close.
-                    Some(_) => {
-                        self.reader_page_error = None;
-                        self.pending_reader_request = None;
-                        if self.quit_after_reader_confirm {
-                            self.quit_after_reader_confirm = false;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                        return;
+                } else {
+                    // Not dirty: nothing to write, just close.
+                    self.reader_page_error = None;
+                    self.pending_reader_request = None;
+                    if self.quit_after_reader_confirm {
+                        self.quit_after_reader_confirm = false;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
-                    None => {}
+                    return;
                 }
                 open = true;
                 close_clicked = false;
             }
             ConfirmAction::Cancel => {
                 // Batal drops a held open request; the current reader
-                // and its buffer stay untouched. A pending app quit is
+                // and its edits stay untouched. A pending app quit is
                 // likewise cancelled: the app stays open.
                 self.pending_reader_request = None;
                 self.quit_after_reader_confirm = false;
-                if let ReaderState::Text { confirm_close, .. } = &mut state {
-                    *confirm_close = false;
-                }
+                reader_set_confirm_close(&mut state, false);
                 open = true;
                 close_clicked = false;
             }
             ConfirmAction::None => {}
         }
-        // Dirty case (!open/close but text_dirty_now): keep the state;
+        // Dirty case (!open/close but dirty_now): keep the state;
         // the confirmation (armed above) is shown and the reader window
         // reopens next frame.
-        if (!open || close_clicked) && !text_dirty_now {
+        if (!open || close_clicked) && !dirty_now {
             // Closing the reader supersedes a held open request (the
             // buffer was saved or reverted clean, so nothing is lost).
             self.pending_reader_request = None;
@@ -2286,6 +2745,19 @@ fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
         ReaderKind::Image => format!(
             "Gambarnya nggak bisa dibaca, mungkin file-nya rusak atau formatnya nggak didukung.\nDetail: {err}"
         ),
+        ReaderKind::Docx if err.contains("word/document.xml") => format!(
+            "Dokumen DOCX-nya nggak bisa dibaca, mungkin file-nya rusak atau bukan DOCX yang valid.\nDetail: {err}"
+        ),
+        ReaderKind::Docx => format!(
+            "Dokumen DOCX-nya nggak bisa dibuka, mungkin file-nya rusak atau bukan DOCX yang valid.\nDetail: {err}"
+        ),
+        ReaderKind::Xlsx => format!(
+            "Workbook XLSX-nya nggak bisa dibaca, mungkin file-nya rusak atau bukan XLSX yang valid.\nDetail: {err}"
+        ),
+        ReaderKind::Csv if err.contains("UTF-8") => format!(
+            "File CSV ini bukan teks UTF-8, jadi nggak bisa dibaca, ya.\nDetail: {err}"
+        ),
+        ReaderKind::Csv => format!("CSV-nya nggak bisa dibuka.\nDetail: {err}"),
         ReaderKind::Text => format!("Teksnya nggak bisa dibuka.\nDetail: {err}"),
         ReaderKind::Unsupported => {
             "Jenis file ini belum didukung Reader, ya.".to_string()
@@ -2293,32 +2765,579 @@ fn wrap_reader_error(kind: ReaderKind, err: &str) -> String {
     }
 }
 
+/// One grid row/column operation requested from the toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridOp {
+    AddRow,
+    DeleteRow,
+    AddColumn,
+    DeleteColumn,
+}
+
+/// String-cell adapter shared by the CSV and XLSX grids. Display text
+/// is the cell string for CSV, and `formula.unwrap_or(value)` for XLSX;
+/// committing a draft applies the format's own semantics.
+trait GridModel {
+    fn row_count(&self) -> usize;
+    fn col_count(&self) -> usize;
+    fn cell_display(&self, row: usize, col: usize) -> String;
+    fn set_cell(&mut self, row: usize, col: usize, draft: String);
+    fn add_row(&mut self);
+    fn delete_row(&mut self, row: usize);
+    fn add_column(&mut self);
+    fn delete_column(&mut self, col: usize);
+}
+
+struct CsvGridAdapter<'a> {
+    doc: &'a mut CsvDocument,
+}
+
+impl GridModel for CsvGridAdapter<'_> {
+    fn row_count(&self) -> usize {
+        self.doc.rows.len()
+    }
+    fn col_count(&self) -> usize {
+        self.doc.rows.iter().map(Vec::len).max().unwrap_or(0)
+    }
+    fn cell_display(&self, row: usize, col: usize) -> String {
+        self.doc
+            .rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn set_cell(&mut self, row: usize, col: usize, draft: String) {
+        while self.doc.rows.len() <= row {
+            self.doc.rows.push(Vec::new());
+        }
+        while self.doc.rows[row].len() <= col {
+            self.doc.rows[row].push(String::new());
+        }
+        self.doc.rows[row][col] = draft;
+    }
+    fn add_row(&mut self) {
+        let width = self.col_count().max(1);
+        self.doc.rows.push(vec![String::new(); width]);
+    }
+    fn delete_row(&mut self, row: usize) {
+        if row < self.doc.rows.len() {
+            self.doc.rows.remove(row);
+        }
+    }
+    fn add_column(&mut self) {
+        if self.doc.rows.is_empty() {
+            self.doc.rows.push(vec![String::new()]);
+        } else {
+            for row in &mut self.doc.rows {
+                row.push(String::new());
+            }
+        }
+    }
+    fn delete_column(&mut self, col: usize) {
+        for row in &mut self.doc.rows {
+            if col < row.len() {
+                row.remove(col);
+            }
+        }
+    }
+}
+
+struct XlsxGridAdapter<'a> {
+    sheet: &'a mut XlsxSheet,
+}
+
+impl GridModel for XlsxGridAdapter<'_> {
+    fn row_count(&self) -> usize {
+        self.sheet.rows.len()
+    }
+    fn col_count(&self) -> usize {
+        self.sheet.rows.iter().map(Vec::len).max().unwrap_or(0)
+    }
+    fn cell_display(&self, row: usize, col: usize) -> String {
+        self.sheet
+            .rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .map(|cell| cell.formula.clone().unwrap_or_else(|| cell.value.clone()))
+            .unwrap_or_default()
+    }
+    fn set_cell(&mut self, row: usize, col: usize, draft: String) {
+        while self.sheet.rows.len() <= row {
+            self.sheet.rows.push(Vec::new());
+        }
+        while self.sheet.rows[row].len() <= col {
+            self.sheet.rows[row].push(XlsxCell::default());
+        }
+        let cell = &mut self.sheet.rows[row][col];
+        if draft.starts_with('=') {
+            // Preserve the cached baseline value: core diff logic and
+            // the on-disk cached result both rely on it staying.
+            cell.formula = Some(draft);
+        } else {
+            cell.formula = None;
+            cell.value = draft;
+        }
+    }
+    fn add_row(&mut self) {
+        let width = self.col_count().max(1);
+        self.sheet.rows.push(vec![XlsxCell::default(); width]);
+    }
+    fn delete_row(&mut self, row: usize) {
+        if row < self.sheet.rows.len() {
+            self.sheet.rows.remove(row);
+        }
+    }
+    fn add_column(&mut self) {
+        if self.sheet.rows.is_empty() {
+            self.sheet.rows.push(vec![XlsxCell::default()]);
+        } else {
+            for row in &mut self.sheet.rows {
+                row.push(XlsxCell::default());
+            }
+        }
+    }
+    fn delete_column(&mut self, col: usize) {
+        for row in &mut self.sheet.rows {
+            if col < row.len() {
+                row.remove(col);
+            }
+        }
+    }
+}
+
+fn reset_grid_editing(grid: &mut GridState) {
+    grid.editing = None;
+    grid.draft.clear();
+    grid.edit_focus_requested = false;
+}
+
+fn start_grid_edit(grid: &mut GridState, row: usize, col: usize, display: String) {
+    grid.selected = Some((row, col));
+    grid.editing = Some((row, col));
+    grid.draft = display;
+    grid.edit_focus_requested = true;
+}
+
+/// Commit any in-progress cell draft into the model (used by
+/// Enter/Tab in the grid and by Ctrl+S before saving).
+fn commit_grid_draft(grid: &mut GridState, model: &mut dyn GridModel) {
+    if let Some((row, col)) = grid.editing.take() {
+        let draft = std::mem::take(&mut grid.draft);
+        model.set_cell(row, col, draft);
+    }
+    grid.edit_focus_requested = false;
+}
+
+/// Whether an in-progress draft differs from the cell's current
+/// display text (toolbar enable/label only; the model itself is
+/// untouched until commit).
+fn grid_has_dirty_draft(grid: &GridState, model: &dyn GridModel) -> bool {
+    match grid.editing {
+        Some((row, col)) => grid.draft != model.cell_display(row, col),
+        None => false,
+    }
+}
+
+/// Commit any spreadsheet cell draft held in a Reader state into its
+/// model (close attempts and confirm-dialog saves go through here so
+/// an uncommitted draft is never silently lost).
+fn commit_reader_draft(state: &mut ReaderState) {
+    match state {
+        ReaderState::Csv { doc, grid, .. } => {
+            commit_grid_draft(grid, &mut CsvGridAdapter { doc });
+        }
+        ReaderState::Xlsx {
+            doc,
+            active_sheet,
+            grid,
+            ..
+        } if *active_sheet < doc.sheets.len() => {
+            let sheet = &mut doc.sheets[*active_sheet];
+            commit_grid_draft(grid, &mut XlsxGridAdapter { sheet });
+        }
+        _ => {}
+    }
+}
+
+fn render_grid_ops(ui: &mut egui::Ui, grid: &GridState) -> Option<GridOp> {
+    let mut op = None;
+    ui.horizontal(|ui| {
+        if ui.button("Add Row").clicked() {
+            op = Some(GridOp::AddRow);
+        }
+        if ui
+            .add_enabled(grid.selected.is_some(), egui::Button::new("Delete Row"))
+            .clicked()
+        {
+            op = Some(GridOp::DeleteRow);
+        }
+        if ui.button("Add Column").clicked() {
+            op = Some(GridOp::AddColumn);
+        }
+        if ui
+            .add_enabled(grid.selected.is_some(), egui::Button::new("Delete Column"))
+            .clicked()
+        {
+            op = Some(GridOp::DeleteColumn);
+        }
+    });
+    op
+}
+
+fn apply_grid_op(op: GridOp, grid: &mut GridState, model: &mut dyn GridModel) {
+    match op {
+        GridOp::AddRow => model.add_row(),
+        GridOp::AddColumn => model.add_column(),
+        GridOp::DeleteRow => {
+            if let Some((row, _)) = grid.selected {
+                model.delete_row(row);
+                reset_grid_editing(grid);
+            }
+        }
+        GridOp::DeleteColumn => {
+            if let Some((_, col)) = grid.selected {
+                model.delete_column(col);
+                reset_grid_editing(grid);
+            }
+        }
+    }
+    // Keep the selection inside the (possibly shrunk) model.
+    if model.row_count() == 0 || model.col_count() == 0 {
+        if model.row_count() == 0 {
+            grid.selected = None;
+        }
+    } else if let Some((row, col)) = grid.selected {
+        grid.selected = Some((
+            row.min(model.row_count() - 1),
+            col.min(model.col_count() - 1),
+        ));
+    }
+}
+
+/// `Sheet{n}` by trying suffixes from 1 up, case-insensitively unique.
+fn unique_sheet_name(doc: &XlsxDocument) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("Sheet{n}");
+        if !doc
+            .sheets
+            .iter()
+            .any(|sheet| sheet.name.eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Spreadsheet column label: 0 -> "A", 25 -> "Z", 26 -> "AA".
+fn column_label(col: usize) -> String {
+    let mut n = col + 1;
+    let mut bytes = Vec::new();
+    while n > 0 {
+        n -= 1;
+        bytes.push(b'A' + (n % 26) as u8);
+        n /= 26;
+    }
+    bytes.reverse();
+    String::from_utf8(bytes).expect("column label bytes are ASCII")
+}
+
+/// Shared spreadsheet grid. Rows are capped at
+/// [`MAX_RENDERED_GRID_ROWS`] with a notice beyond that (inside a
+/// both-directions scroll area, so columns beyond the window scroll
+/// horizontally): `ScrollArea::show_rows` virtualisation does not
+/// compose here, because a vertically virtualised viewport cannot
+/// also scroll horizontally per aligned column while keeping the
+/// editing TextEdit mounted for the edited row. Returns whether a
+/// cell editor had focus this frame.
+fn render_grid(
+    ui: &mut egui::Ui,
+    model: &mut dyn GridModel,
+    grid: &mut GridState,
+    bold_first_row: bool,
+) -> bool {
+    const CELL_WIDTH: f32 = 110.0;
+    const CELL_HEIGHT: f32 = 20.0;
+    const GUTTER_WIDTH: f32 = 36.0;
+    let mut editor_focused = false;
+    let row_count = model.row_count();
+    let col_count = model.col_count();
+
+    // Enter/F2 on the selected cell starts editing it.
+    if grid.editing.is_none() {
+        if let Some((row, col)) = grid.selected {
+            if row < row_count && col < col_count {
+                let (enter, f2) = ui.input(|input| {
+                    (
+                        input.key_pressed(egui::Key::Enter),
+                        input.key_pressed(egui::Key::F2),
+                    )
+                });
+                if enter || f2 {
+                    let display = model.cell_display(row, col);
+                    start_grid_edit(grid, row, col, display);
+                }
+            }
+        }
+    }
+
+    egui::ScrollArea::both().show(ui, |ui| {
+        if row_count == 0 || col_count == 0 {
+            ui.label("Belum ada sel — pakai Add Row / Add Column, ya.");
+            return;
+        }
+        // Column header row (A, B, ..., Z, AA, ...).
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [GUTTER_WIDTH, CELL_HEIGHT],
+                egui::Label::new("").selectable(false),
+            );
+            for col in 0..col_count {
+                ui.add_sized(
+                    [CELL_WIDTH, CELL_HEIGHT],
+                    egui::Label::new(column_label(col)).selectable(false),
+                );
+            }
+        });
+        let rendered_rows = row_count.min(MAX_RENDERED_GRID_ROWS);
+        for row in 0..rendered_rows {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [GUTTER_WIDTH, CELL_HEIGHT],
+                    egui::Label::new(format!("{}", row + 1)).selectable(false),
+                );
+                for col in 0..col_count {
+                    if grid.editing == Some((row, col)) {
+                        // Keys are read before the TextEdit renders so
+                        // Enter/Tab/Esc commit here, not into egui's
+                        // focus traversal or single-line activation.
+                        let (enter, esc, tab) = ui.input(|input| {
+                            (
+                                input.key_pressed(egui::Key::Enter),
+                                input.key_pressed(egui::Key::Escape),
+                                input.key_pressed(egui::Key::Tab),
+                            )
+                        });
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut grid.draft)
+                                .desired_width(CELL_WIDTH),
+                        );
+                        if grid.edit_focus_requested {
+                            resp.request_focus();
+                            grid.edit_focus_requested = false;
+                        }
+                        if resp.has_focus() {
+                            editor_focused = true;
+                        }
+                        if esc {
+                            reset_grid_editing(grid);
+                        } else if enter || tab {
+                            let draft = std::mem::take(&mut grid.draft);
+                            model.set_cell(row, col, draft);
+                            grid.editing = None;
+                            grid.edit_focus_requested = false;
+                            grid.selected = Some(if enter {
+                                ((row + 1).min(row_count - 1), col)
+                            } else {
+                                (row, (col + 1).min(col_count - 1))
+                            });
+                        }
+                    } else {
+                        let display = model.cell_display(row, col);
+                        let text = if bold_first_row && row == 0 {
+                            egui::RichText::new(display).strong()
+                        } else {
+                            egui::RichText::new(display)
+                        };
+                        let resp = ui.add_sized(
+                            [CELL_WIDTH, CELL_HEIGHT],
+                            egui::Button::new(text)
+                                .selected(grid.selected == Some((row, col))),
+                        );
+                        if resp.double_clicked() {
+                            let display = model.cell_display(row, col);
+                            start_grid_edit(grid, row, col, display);
+                        } else if resp.clicked() {
+                            grid.selected = Some((row, col));
+                        }
+                    }
+                }
+            });
+        }
+        if row_count > MAX_RENDERED_GRID_ROWS {
+            ui.label(format!(
+                "Baris yang ditampilkan baru {MAX_RENDERED_GRID_ROWS} pertama dari {row_count} baris, ya."
+            ));
+        }
+    });
+    editor_focused
+}
+
 fn text_dirty(buffer: &str, original: &str) -> bool {
     buffer != original
 }
 
 /// `true` when closing the main window must be blocked behind the
-/// dirty-buffer confirmation: exactly a dirty, non-truncated text
-/// reader (truncated can never be dirty), mirroring
-/// [`reader_needs_open_confirm`].
+/// dirty confirmation: exactly a dirty reader (see
+/// [`reader_is_dirty`]), mirroring [`reader_needs_open_confirm`].
 fn reader_blocks_app_close(reader: Option<&ReaderState>) -> bool {
     reader_needs_open_confirm(reader)
 }
 
-/// `true` only for a dirty, non-truncated text reader — the one state
-/// where opening another file must be held behind the dirty
-/// confirmation instead of silently discarding the buffer. Truncated
-/// previews are never dirty; every other state opens immediately.
+/// `true` only for a dirty reader — the states where opening another
+/// file must be held behind the dirty confirmation instead of
+/// silently discarding edits. Truncated text previews are never
+/// dirty; Image/Pdf/Error open immediately.
 fn reader_needs_open_confirm(reader: Option<&ReaderState>) -> bool {
-    matches!(
-        reader,
-        Some(ReaderState::Text {
+    reader.is_some_and(reader_is_dirty)
+}
+
+/// The one dirty predicate for every editable Reader state. Text
+/// keeps its existing rule (truncated previews can never be dirty);
+/// Docx compares paragraph texts, Csv rows+delimiter, Xlsx the whole
+/// document against its load-time snapshot.
+fn reader_is_dirty(state: &ReaderState) -> bool {
+    match state {
+        ReaderState::Text {
             buffer,
             original,
             preview,
             ..
-        }) if !preview.truncated && text_dirty(buffer, original)
+        } => !preview.truncated && text_dirty(buffer, original),
+        ReaderState::Docx {
+            paragraphs,
+            original_texts,
+            ..
+        } => docx_dirty(paragraphs, original_texts),
+        ReaderState::Csv {
+            doc,
+            original_rows,
+            original_delimiter,
+            ..
+        } => doc.rows != *original_rows || doc.delimiter != *original_delimiter,
+        ReaderState::Xlsx { doc, original, .. } => doc != original,
+        ReaderState::Image { .. } | ReaderState::Pdf { .. } | ReaderState::Error { .. } => false,
+    }
+}
+
+fn docx_dirty(paragraphs: &[DocxParagraph], original_texts: &[String]) -> bool {
+    paragraphs.len() != original_texts.len()
+        || paragraphs
+            .iter()
+            .zip(original_texts)
+            .any(|(para, original)| para.text != *original)
+}
+
+/// Whether the dirty-close confirmation is armed on an editable state.
+fn reader_confirm_showing(reader: Option<&ReaderState>) -> bool {
+    matches!(
+        reader,
+        Some(ReaderState::Text {
+            confirm_close: true,
+            ..
+        }) | Some(ReaderState::Docx {
+            confirm_close: true,
+            ..
+        }) | Some(ReaderState::Csv {
+            confirm_close: true,
+            ..
+        }) | Some(ReaderState::Xlsx {
+            confirm_close: true,
+            ..
+        })
     )
+}
+
+fn reader_set_confirm_close(state: &mut ReaderState, value: bool) {
+    match state {
+        ReaderState::Text { confirm_close, .. }
+        | ReaderState::Docx { confirm_close, .. }
+        | ReaderState::Csv { confirm_close, .. }
+        | ReaderState::Xlsx { confirm_close, .. } => *confirm_close = value,
+        _ => {}
+    }
+}
+
+fn reader_save_error(state: &ReaderState) -> Option<String> {
+    match state {
+        ReaderState::Text { save_error, .. }
+        | ReaderState::Docx { save_error, .. }
+        | ReaderState::Csv { save_error, .. }
+        | ReaderState::Xlsx { save_error, .. } => save_error.clone(),
+        _ => None,
+    }
+}
+
+fn reader_set_save_error(state: &mut ReaderState, error: String) {
+    match state {
+        ReaderState::Text { save_error, .. }
+        | ReaderState::Docx { save_error, .. }
+        | ReaderState::Csv { save_error, .. }
+        | ReaderState::Xlsx { save_error, .. } => *save_error = Some(error),
+        _ => {}
+    }
+}
+
+/// Save the current Reader state's model through its core save fn and
+/// refresh the dirty snapshot on success. The only write path shared
+/// by toolbar Save, Ctrl+S and the dirty confirmation.
+fn save_reader(state: &mut ReaderState) -> Result<(), String> {
+    // A pending spreadsheet cell draft is part of what the user asked
+    // to save (confirm dialogs can be reached while editing a cell).
+    commit_reader_draft(state);
+    match state {
+        ReaderState::Text {
+            path,
+            buffer,
+            original,
+            ..
+        } => {
+            save_text_file(path, buffer)?;
+            *original = buffer.clone();
+            Ok(())
+        }
+        ReaderState::Docx {
+            path,
+            paragraphs,
+            original_texts,
+            save_error,
+            ..
+        } => {
+            save_docx(path, paragraphs)?;
+            *original_texts = paragraphs.iter().map(|p| p.text.clone()).collect();
+            *save_error = None;
+            Ok(())
+        }
+        ReaderState::Csv {
+            path,
+            doc,
+            original_rows,
+            original_delimiter,
+            save_error,
+            ..
+        } => {
+            save_csv(path, doc)?;
+            *original_rows = doc.rows.clone();
+            *original_delimiter = doc.delimiter;
+            *save_error = None;
+            Ok(())
+        }
+        ReaderState::Xlsx {
+            path,
+            doc,
+            original,
+            save_error,
+            ..
+        } => {
+            save_xlsx(path, doc)?;
+            *original = doc.clone();
+            *save_error = None;
+            Ok(())
+        }
+        _ => Err("reader ini nggak bisa disimpan".to_string()),
+    }
 }
 
 /// Writes exactly `text` to `path` (the only write path for Reader edit
@@ -2726,6 +3745,164 @@ mod tests {
         assert!(!reader_blocks_app_close(None));
         assert!(!reader_blocks_app_close(Some(&pdf)));
         assert!(!reader_blocks_app_close(Some(&error)));
+    }
+
+    #[test]
+    fn reader_dirty_covers_docx_csv_xlsx_states() {
+        let para = |text: &str| DocxParagraph {
+            text: text.to_string(),
+            heading_level: None,
+            in_table: false,
+        };
+        let docx_state = |texts: &[&str], originals: &[&str]| {
+            ReaderState::Docx {
+                path: PathBuf::from("/tmp/a.docx"),
+                paragraphs: texts.iter().map(|t| para(t)).collect(),
+                original_texts: originals.iter().map(|t| t.to_string()).collect(),
+                editing: true,
+                save_error: None,
+                confirm_close: false,
+            }
+        };
+        // Docx: any paragraph text differing from load-time texts is dirty.
+        assert!(reader_is_dirty(&docx_state(&["edited"], &["orig"])));
+        assert!(reader_is_dirty(&docx_state(&["same", "edited"], &["same", "orig"])));
+        assert!(reader_is_dirty(&docx_state(&["a", "b"], &["a"])));
+        assert!(!reader_is_dirty(&docx_state(&["orig"], &["orig"])));
+        assert!(!reader_is_dirty(&docx_state(&[], &[])));
+        assert!(reader_needs_open_confirm(Some(&docx_state(&["x"], &["y"]))));
+        assert!(reader_blocks_app_close(Some(&docx_state(&["x"], &["y"]))));
+        assert!(!reader_blocks_app_close(Some(&docx_state(&["x"], &["x"]))));
+
+        let csv_rows = |rows: &[&[&str]]| -> Vec<Vec<String>> {
+            rows.iter()
+                .map(|r| r.iter().map(|c| c.to_string()).collect())
+                .collect()
+        };
+        let csv_state = |rows: &[&[&str]], orig: &[&[&str]], delim: u8, orig_delim: u8| {
+            ReaderState::Csv {
+                path: PathBuf::from("/tmp/a.csv"),
+                doc: CsvDocument {
+                    rows: csv_rows(rows),
+                    delimiter: delim,
+                },
+                original_rows: csv_rows(orig),
+                original_delimiter: orig_delim,
+                save_error: None,
+                confirm_close: false,
+                grid: GridState::default(),
+            }
+        };
+        assert!(reader_is_dirty(&csv_state(&[&["x"]], &[&["y"]], b',', b',')));
+        assert!(reader_is_dirty(&csv_state(&[&["x"]], &[&["x"]], b';', b',')));
+        assert!(!reader_is_dirty(&csv_state(&[&["x"]], &[&["x"]], b',', b',')));
+        assert!(reader_needs_open_confirm(Some(&csv_state(
+            &[&["x"]],
+            &[&["y"]],
+            b',',
+            b','
+        ))));
+        assert!(!reader_needs_open_confirm(Some(&csv_state(
+            &[&["x"]],
+            &[&["x"]],
+            b',',
+            b','
+        ))));
+
+        let cell = |value: &str, formula: Option<&str>| XlsxCell {
+            value: value.to_string(),
+            formula: formula.map(str::to_string),
+        };
+        let xlsx_doc = |sheets: Vec<XlsxSheet>| XlsxDocument { sheets };
+        let sheet = |name: &str, rows: Vec<Vec<XlsxCell>>| XlsxSheet {
+            name: name.to_string(),
+            rows,
+        };
+        let base = xlsx_doc(vec![sheet("Sheet1", vec![vec![cell("1", None)]])]);
+        let mut state = ReaderState::Xlsx {
+            path: PathBuf::from("/tmp/a.xlsx"),
+            doc: base.clone(),
+            original: base.clone(),
+            active_sheet: 0,
+            save_error: None,
+            confirm_close: false,
+            grid: GridState::default(),
+            renaming_sheet: None,
+            rename_draft: String::new(),
+        };
+        assert!(!reader_is_dirty(&state));
+        assert!(!reader_needs_open_confirm(Some(&state)));
+        // Cell value edit -> dirty; formula-only edit -> dirty too.
+        if let ReaderState::Xlsx { doc, .. } = &mut state {
+            doc.sheets[0].rows[0][0].value = "2".to_string();
+        }
+        assert!(reader_is_dirty(&state));
+        assert!(reader_blocks_app_close(Some(&state)));
+        if let ReaderState::Xlsx { doc, .. } = &mut state {
+            doc.sheets[0].rows[0][0].value = "1".to_string();
+            doc.sheets[0].rows[0][0].formula = Some("=SUM(A1:A1)".to_string());
+        }
+        assert!(reader_is_dirty(&state));
+        // Sheet rename alone -> dirty (names are part of the snapshot compare).
+        if let ReaderState::Xlsx { doc, .. } = &mut state {
+            doc.sheets[0].rows[0][0].formula = None;
+            doc.sheets[0].name = "Renamed".to_string();
+        }
+        assert!(reader_is_dirty(&state));
+        // Back to the snapshot -> clean again.
+        if let ReaderState::Xlsx { doc, original, .. } = &mut state {
+            *doc = original.clone();
+        }
+        assert!(!reader_is_dirty(&state));
+        assert!(!reader_blocks_app_close(Some(&state)));
+    }
+
+    #[test]
+    fn wrap_reader_error_covers_docx_xlsx_csv() {
+        let docx = wrap_reader_error(
+            ReaderKind::Docx,
+            "missing word/document.xml in DOCX /tmp/a.docx: nope",
+        );
+        assert!(docx.contains("DOCX"), "unexpected: {docx}");
+        assert!(docx.contains("word/document.xml"), "detail kept: {docx}");
+
+        let xlsx = wrap_reader_error(
+            ReaderKind::Xlsx,
+            "failed to read xlsx workbook /tmp/a.xlsx: bad zip",
+        );
+        assert!(xlsx.contains("XLSX"), "unexpected: {xlsx}");
+        assert!(xlsx.contains("bad zip"), "detail kept: {xlsx}");
+
+        let csv = wrap_reader_error(
+            ReaderKind::Csv,
+            "/tmp/a.csv: file bukan teks UTF-8: invalid utf-8",
+        );
+        assert!(csv.contains("UTF-8"), "unexpected: {csv}");
+        assert!(csv.contains("invalid utf-8"), "detail kept: {csv}");
+    }
+
+    #[test]
+    fn grid_helpers_label_columns_and_unique_sheet_names() {
+        assert_eq!(column_label(0), "A");
+        assert_eq!(column_label(25), "Z");
+        assert_eq!(column_label(26), "AA");
+        assert_eq!(column_label(27), "AB");
+        assert_eq!(column_label(51), "AZ");
+        assert_eq!(column_label(52), "BA");
+
+        let doc = XlsxDocument {
+            sheets: vec![
+                XlsxSheet {
+                    name: "Sheet1".to_string(),
+                    rows: Vec::new(),
+                },
+                XlsxSheet {
+                    name: "sheet2".to_string(),
+                    rows: Vec::new(),
+                },
+            ],
+        };
+        assert_eq!(unique_sheet_name(&doc), "Sheet3");
     }
 
     #[test]

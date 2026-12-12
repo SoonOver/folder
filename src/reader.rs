@@ -10,6 +10,9 @@ pub enum ReaderKind {
     Text,
     Image,
     Pdf,
+    Docx,
+    Xlsx,
+    Csv,
     Unsupported,
 }
 
@@ -24,7 +27,7 @@ pub struct TextPreview {
 
 const TEXT_EXTENSIONS: &[&str] = &[
     "txt", "md", "rs", "toml", "json", "yaml", "yml", "xml", "html", "css", "js", "ts", "py", "c",
-    "h", "cpp", "java", "go", "sh", "log", "csv", "ini",
+    "h", "cpp", "java", "go", "sh", "log", "ini",
 ];
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
@@ -40,6 +43,9 @@ pub fn classify(path: &Path) -> ReaderKind {
         Some(ext) if TEXT_EXTENSIONS.contains(&ext) => ReaderKind::Text,
         Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => ReaderKind::Image,
         Some("pdf") => ReaderKind::Pdf,
+        Some("docx") => ReaderKind::Docx,
+        Some("xlsx") => ReaderKind::Xlsx,
+        Some("csv" | "tsv") => ReaderKind::Csv,
         Some(_) => ReaderKind::Unsupported,
         None if sniff_as_text(path) => ReaderKind::Text,
         None => ReaderKind::Unsupported,
@@ -193,6 +199,10 @@ mod tests {
         assert_eq!(classify(Path::new("x.PDF")), ReaderKind::Pdf);
         assert_eq!(classify(Path::new("p.Png")), ReaderKind::Image);
         assert_eq!(classify(Path::new("a.zip")), ReaderKind::Unsupported);
+        assert_eq!(classify(Path::new("d.DOCX")), ReaderKind::Docx);
+        assert_eq!(classify(Path::new("s.Xlsx")), ReaderKind::Xlsx);
+        assert_eq!(classify(Path::new("t.CSV")), ReaderKind::Csv);
+        assert_eq!(classify(Path::new("t.Tsv")), ReaderKind::Csv);
 
         let makefile = write_temp("Makefile", b"all:\n\techo hi\n");
         assert_eq!(classify(&makefile), ReaderKind::Text);
