@@ -12761,9 +12761,14 @@ fn poll_run_ui(state: &mut RunUiState, ctx: &egui::Context) {
 /// per click, file IO acceptable) the full `archive_kind` magic sniff
 /// promotes such a file to Archive. Grid icons still show Text for
 /// misnamed zips until clicked — accepted.
+///
+/// Only Text/Unsupported promote: DOCX/XLSX are zip-based by design,
+/// and Pdf/Image/Csv/Mermaid keep their claimed classification (a
+/// misnamed zip under those extensions surfaces as that reader's load
+/// error, per decision 16's claimed-extension rule).
 fn reader_kind_for_open(path: &Path) -> ReaderKind {
     let kind = classify(path);
-    if kind != ReaderKind::Archive
+    if matches!(kind, ReaderKind::Text | ReaderKind::Unsupported)
         && crate::archive::archive_kind(path) == Some(crate::archive::ArchiveKind::Zip)
     {
         ReaderKind::Archive
@@ -20747,6 +20752,40 @@ mod tests {
         let plain = dir.join("plain.txt");
         std::fs::write(&plain, b"hello\n").expect("write plain");
         assert_eq!(reader_kind_for_open(&plain), ReaderKind::Text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_kind_for_open_keeps_zip_based_docx_xlsx() {
+        // Regression: DOCX/XLSX are zip packages by design — the
+        // open-time zip sniff must never promote them to Archive.
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-zipkinds-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for (name, expected) in [
+            ("real.docx", ReaderKind::Docx),
+            ("real.xlsx", ReaderKind::Xlsx),
+            ("data.csv", ReaderKind::Csv),
+            ("deck.pptx", ReaderKind::Archive),
+        ] {
+            let p = dir.join(name);
+            {
+                use std::io::Write as _;
+                let file = std::fs::File::create(&p).expect("create");
+                let mut zip = zip::ZipWriter::new(file);
+                zip.start_file("inner.xml", zip::write::SimpleFileOptions::default())
+                    .expect("start");
+                zip.write_all(b"<x/>").expect("write");
+                zip.finish().expect("finish");
+            }
+            assert_eq!(reader_kind_for_open(&p), expected, "{name}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
