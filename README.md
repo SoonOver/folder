@@ -9,15 +9,32 @@ most opening, checking, and small editing happens without leaving the app.
 
 ## File operations
 
-- Starts at your home directory, with sidebar bookmarks for the XDG user
-  folders (Desktop, Documents, Downloads, Pictures, Music, Videos) and `/`.
+- Starts in the last folder you visited (your home directory on first
+  launch). View mode, sort order, the hidden-files toggle, and the search
+  and runner toggles persist in `~/.config/folder/config.json`. The
+  sidebar lists the XDG user folders (Desktop, Documents, Downloads,
+  Pictures, Music, Videos), `/`, and Trash.
 - Breadcrumbs, an editable path field, Back, Forward, and Up navigation.
 - List and grid views, folders first, sortable by name, size, or modified
   time. `Ctrl+F` filters the current folder by name. `Ctrl+H` toggles
   hidden files.
 - Create folders and empty files, rename, copy, cut, paste, and copy a
   path from the context menu.
-- Delete moves files to the trash. Permanent delete and overwriting an
+- Select several files at once (Ctrl+click toggles, Shift+click extends a
+  range, Ctrl+A selects all) and operate on the whole selection. The list
+  works from the keyboard: arrow keys, Home/End, PageUp/PageDown, Enter
+  to open, Space to toggle, F2 to rename, and typing jumps to matching
+  names. Ctrl+C, Ctrl+X, and Ctrl+V copy, cut, and paste, and copied
+  files also land on the system clipboard as a file list that other apps
+  can paste from; files copied elsewhere paste back in with Ctrl+V.
+- The context menu also has Open With (other registered apps for the
+  file type), Open Terminal Here, Compress (into a zip), Extract Here
+  for archives, Copy to and Move to a folder you pick, and Set as
+  Wallpaper for images when `swww` is installed.
+- Delete moves files to the trash. The Trash view in the sidebar lists
+  what is trashed with each file's original location and deletion date:
+  restore entries from there, delete permanently, or empty the trash.
+  Permanent delete and overwriting an
   existing file both ask first, and cancelling either changes nothing on
   disk.
 - Files open in their default application, except the types the Reader
@@ -34,7 +51,8 @@ the first 500 are rendered, and the status bar keeps the true total. This
 search matches names and paths only. It does not read file contents.
 Repeat searches use a cached filename index. When the cache is missing
 or older than a week, the search runs live and the index rebuilds in the
-background for next time.
+background for next time. Nothing is indexed at startup: a launch with
+no search does no disk-wide walk.
 
 ## Reader
 
@@ -154,8 +172,10 @@ When the current folder is inside a Git repository, a Git button appears
 in the toolbar. The panel lists working tree changes with staged marks,
 shows the diff for the selected file, and lists recent commits. Files can
 be staged and unstaged per entry, and staged changes can be committed
-from the panel message field. Global search can also respect the repo's
-`.gitignore` with the checkbox next to the search field.
+from the panel message field. The panel also shows how far the branch is
+ahead of or behind its upstream and can push to it (plain `git push`, no
+force flags). Global search can also respect the repo's `.gitignore`
+with the checkbox next to the search field.
 
 ## Build
 
@@ -202,7 +222,16 @@ binary over `~/.local/bin/folder` to update it.
 - Ctrl+F: focus search
 - Ctrl+H: toggle hidden files
 - Ctrl+L: focus the path field
+- Ctrl+A: select all in the current folder
+- Ctrl+C / Ctrl+X / Ctrl+V: copy, cut, paste (system clipboard aware)
+- Ctrl+Shift+N: new folder
+- Arrow keys, Home/End, PageUp/PageDown: move through the file list
+- Enter: open the selected file or folder
+- Space: toggle the current file in the selection
+- F2: rename the current file
 - Delete: send the selection to trash
+- Backspace: go to the parent folder
+- Typing a name: jump to the first file starting with it
 - Ctrl+S: save, while editing in the Reader
 
 ## License
