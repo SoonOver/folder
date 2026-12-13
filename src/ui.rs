@@ -204,6 +204,12 @@ enum TerminalTarget {
 /// one reader editor, so a fixed id is safe.
 const READER_EDITOR_ID: &str = "reader-text-editor";
 
+/// Stable egui id of the toolbar path field, so gaining focus (or
+/// Ctrl+L) can select all of its text via `TextEditState` (see
+/// `select_all_text_edit`). There is only ever one path field, so a
+/// fixed id is safe.
+const PATH_EDITOR_ID: &str = "path-text-editor";
+
 /// Loads JetBrains Mono from a system font path and points both the
 /// proportional and monospace families at it, so the whole UI (including
 /// future dialogs and the Reader) renders in JetBrains Mono. Falls back to
@@ -978,6 +984,13 @@ pub struct FileManagerApp {
     path_text: String,
     /// Set by Ctrl+L; consumed (and cleared) when the path field is next drawn.
     path_focus: bool,
+    /// Select-all owed to the path field: set by Ctrl+L and by the
+    /// focus-gain transition in `show_toolbar`; consumed (and
+    /// cleared) there once the field has focus, by storing a full
+    /// `0..len` cursor range under [`PATH_EDITOR_ID`] (the stored
+    /// state takes effect on the following frame, before the next
+    /// keystroke is processed).
+    path_select_all_pending: bool,
     /// Last `current` value `path_text` was synced from.
     synced_to: PathBuf,
     /// Focus state seen on the previous frame, for the Backspace shortcut.
@@ -1021,6 +1034,11 @@ pub struct FileManagerApp {
     global_search: bool,
     /// Streaming results of the current global search.
     search_results: Vec<SearchHit>,
+    /// Single-click-selected global result (full-row highlight in
+    /// `show_global_results`); `None` until a row is clicked. A stale
+    /// value matching nothing in a later result set simply highlights
+    /// no row.
+    search_selected: Option<PathBuf>,
     search_rx: Option<mpsc::Receiver<SearchBatch>>,
     search_cancel: Option<Arc<AtomicBool>>,
     search_scanning: bool,
@@ -1185,6 +1203,7 @@ impl Default for FileManagerApp {
             last_load_error: None,
             path_text: start.display().to_string(),
             path_focus: false,
+            path_select_all_pending: false,
             synced_to: start,
             path_has_focus: false,
             search_has_focus: false,
@@ -1202,6 +1221,7 @@ impl Default for FileManagerApp {
             pdf_pending_results: VecDeque::new(),
             global_search: false,
             search_results: Vec::new(),
+            search_selected: None,
             search_rx: None,
             search_cancel: None,
             search_scanning: false,
@@ -2464,6 +2484,10 @@ impl FileManagerApp {
         let run_input_focus = run_input_focus || capture_active;
         if ctrl_l && !reader_focus && !run_input_focus {
             self.path_focus = true;
+            // Select-all rides along: consumed in `show_toolbar`
+            // once the field actually has focus (same frame the
+            // focus request lands; selection paints next frame).
+            self.path_select_all_pending = true;
         }
         if ctrl_f && !reader_focus && !run_input_focus {
             self.search_focus = true;
@@ -2503,151 +2527,234 @@ impl FileManagerApp {
     }
 
     fn show_toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Back").clicked() {
-                if self.navigator.go_back() {
-                    self.exit_global_search();
-                    self.selected = None;
-                    self.search_text.clear();
-                    self.refresh();
-                }
-            }
-            if ui.button("Forward").clicked() {
-                if self.navigator.go_forward() {
-                    self.exit_global_search();
-                    self.selected = None;
-                    self.search_text.clear();
-                    self.refresh();
-                }
-            }
-            if ui.button("Up").clicked() {
-                if self.navigator.go_up() {
-                    self.exit_global_search();
-                    self.selected = None;
-                    self.search_text.clear();
-                    self.refresh();
-                }
-            }
-
-            self.show_breadcrumbs(ui);
-
-            // Editable path field; Enter commits.
-            let path_response = ui.add(
-                egui::TextEdit::singleline(&mut self.path_text)
-                    .hint_text("/")
-                    .desired_width(180.0),
-            );
-            if self.path_focus {
-                path_response.request_focus();
-                self.path_focus = false;
-            }
-            self.path_has_focus = path_response.has_focus();
-            if path_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                self.commit_path();
-            }
-
-            if ui.button("Refresh").clicked() {
-                self.refresh();
-            }
-            if self.repo_info.is_some() {
-                let toggled = ui.selectable_label(self.git_panel_open, "Git").clicked();
-                if toggled {
-                    self.git_panel_open = !self.git_panel_open;
-                    if self.git_panel_open {
-                        self.sync_repo();
-                        self.refresh_git_data();
-                    } else {
-                        self.git_commit_has_focus = false;
+        // Single stable row, never rewrapped by path length: the
+        // whole row lives in one horizontal ScrollArea (the chosen
+        // narrow-width strategy — flex fields keep their computed
+        // widths via `add_sized`, fixed controls keep natural sizes,
+        // and anything past the right edge stays on this row,
+        // reachable by scrolling the row itself). There is no
+        // window minimum size (`eframe::NativeOptions::default()` in
+        // `main.rs` sets none), so at extreme widths the row simply
+        // scrolls instead of reflowing checkboxes/buttons to a
+        // second row. Flex widths are computed once from the outer
+        // width: breadcrumbs get a bounded share (~24%, clamped
+        // 80..400px, internally scrollable with the tail pinned),
+        // the path field ~18% (min 140px), search ~13% (min 110px);
+        // the Search/Stop buttons that appear in global mode sit at
+        // the very end of the row, so they appear/disappear in place
+        // without shifting anything else.
+        let outer_width = ui.available_width();
+        let crumbs_w = (outer_width * 0.24).clamp(80.0, 400.0);
+        let path_w = (outer_width * 0.18).clamp(140.0, 360.0);
+        let search_w = (outer_width * 0.13).clamp(110.0, 240.0);
+        let field_h = 30.0;
+        egui::ScrollArea::horizontal()
+            .id_salt("toolbar-row")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Back").clicked() {
+                        if self.navigator.go_back() {
+                            self.exit_global_search();
+                            self.selected = None;
+                            self.search_text.clear();
+                            self.refresh();
+                        }
                     }
-                }
-            }
-            // Terminal toggle is always visible (the shell works in
-            // any folder, repo or not). Opening spawns the session
-            // (or keeps a live one); closing the panel ends it.
-            {
-                let toggled = ui
-                    .selectable_label(self.shell_panel_open, "Terminal")
-                    .clicked();
-                if toggled {
-                    if self.shell_panel_open {
-                        self.shell_panel_open = false;
-                        self.shell_input_has_focus = false;
-                        self.stop_shell();
-                    } else {
-                        self.shell_panel_open = true;
-                        self.ensure_shell_state();
+                    if ui.button("Forward").clicked() {
+                        if self.navigator.go_forward() {
+                            self.exit_global_search();
+                            self.selected = None;
+                            self.search_text.clear();
+                            self.refresh();
+                        }
                     }
-                }
-            }
-            if ui.button("New Folder").clicked() {
-                self.name_prompt_error = None;
-                self.pending_op = Some(PendingOp::NamePrompt {
-                    mode: NamePromptMode::NewFolder {
-                        dest_dir: self.navigator.current.clone(),
-                    },
-                    text: String::new(),
+                    if ui.button("Up").clicked() {
+                        if self.navigator.go_up() {
+                            self.exit_global_search();
+                            self.selected = None;
+                            self.search_text.clear();
+                            self.refresh();
+                        }
+                    }
+
+                    // Breadcrumbs in a bounded share of the row: internally
+                    // horizontally scrollable, pinned to the tail (current
+                    // folder) via `stick_to_right`, scrollbar hidden so the
+                    // row stays one line tall. The chips coexist with the
+                    // editable path field on purpose (click a segment to
+                    // jump, or type a whole path).
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(crumbs_w, field_h),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            egui::ScrollArea::horizontal()
+                        .id_salt("toolbar-breadcrumbs")
+                        .max_width(crumbs_w)
+                        .stick_to_right(true)
+                        .scroll_bar_visibility(
+                            egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                self.show_breadcrumbs(ui);
+                            });
+                        });
+                        },
+                    );
+
+                    // Editable path field; Enter commits. Gaining focus —
+                    // by click or by Ctrl+L — selects all existing text, so
+                    // typing replaces the whole path instead of inserting
+                    // mid-path. The selection is stored under the field's
+                    // stable id after the widget was drawn, so it takes
+                    // effect next frame, before the next keystroke lands.
+                    let path_response = ui.add_sized(
+                        [path_w, field_h],
+                        egui::TextEdit::singleline(&mut self.path_text)
+                            .id(egui::Id::new(PATH_EDITOR_ID))
+                            .hint_text("/")
+                            .desired_width(path_w),
+                    );
+                    let focus_requested = self.path_focus;
+                    if focus_requested {
+                        path_response.request_focus();
+                        self.path_focus = false;
+                    }
+                    if path_response.has_focus() && !self.path_has_focus {
+                        self.path_select_all_pending = true;
+                    }
+                    if self.path_select_all_pending
+                        && (path_response.has_focus() || focus_requested)
+                    {
+                        select_all_text_edit(
+                            ui.ctx(),
+                            egui::Id::new(PATH_EDITOR_ID),
+                            &self.path_text.clone(),
+                        );
+                        self.path_select_all_pending = false;
+                    }
+                    self.path_has_focus = path_response.has_focus() || focus_requested;
+                    if path_response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.commit_path();
+                    } else if path_response.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        // Esc surrenders focus (egui default); cancel the
+                        // edit by restoring the current path text. Other
+                        // lost-focus paths keep their existing behavior.
+                        self.path_text = self.navigator.current.display().to_string();
+                        self.synced_to = self.navigator.current.clone();
+                    }
+
+                    if ui.button("Refresh").clicked() {
+                        self.refresh();
+                    }
+                    if self.repo_info.is_some() {
+                        let toggled = ui.selectable_label(self.git_panel_open, "Git").clicked();
+                        if toggled {
+                            self.git_panel_open = !self.git_panel_open;
+                            if self.git_panel_open {
+                                self.sync_repo();
+                                self.refresh_git_data();
+                            } else {
+                                self.git_commit_has_focus = false;
+                            }
+                        }
+                    }
+                    // Terminal toggle is always visible (the shell works in
+                    // any folder, repo or not). Opening spawns the session
+                    // (or keeps a live one); closing the panel ends it.
+                    {
+                        let toggled = ui
+                            .selectable_label(self.shell_panel_open, "Terminal")
+                            .clicked();
+                        if toggled {
+                            if self.shell_panel_open {
+                                self.shell_panel_open = false;
+                                self.shell_input_has_focus = false;
+                                self.stop_shell();
+                            } else {
+                                self.shell_panel_open = true;
+                                self.ensure_shell_state();
+                            }
+                        }
+                    }
+                    if ui.button("New Folder").clicked() {
+                        self.name_prompt_error = None;
+                        self.pending_op = Some(PendingOp::NamePrompt {
+                            mode: NamePromptMode::NewFolder {
+                                dest_dir: self.navigator.current.clone(),
+                            },
+                            text: String::new(),
+                        });
+                    }
+                    if ui.button("New File").clicked() {
+                        self.name_prompt_error = None;
+                        self.pending_op = Some(PendingOp::NamePrompt {
+                            mode: NamePromptMode::NewFile {
+                                dest_dir: self.navigator.current.clone(),
+                            },
+                            text: String::new(),
+                        });
+                    }
+
+                    ui.selectable_value(&mut self.view_mode, ViewMode::List, "List");
+                    ui.selectable_value(&mut self.view_mode, ViewMode::Grid, "Grid");
+
+                    let search_response = ui.add_sized(
+                        [search_w, field_h],
+                        egui::TextEdit::singleline(&mut self.search_text)
+                            .hint_text("Search")
+                            .desired_width(search_w),
+                    );
+                    if self.search_focus {
+                        search_response.request_focus();
+                        self.search_focus = false;
+                    }
+                    self.search_has_focus = search_response.has_focus();
+
+                    // Global whole-disk search: Enter (or the Search button) runs
+                    // it from `/` instead of filtering the current folder.
+                    if self.global_search
+                        && search_response.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        self.start_global_search();
+                    }
+
+                    let global_response = ui.checkbox(&mut self.global_search, "Global");
+                    // Only takes effect with Global on, this checked, and the
+                    // current folder inside a repo (see gitignore_include_filter).
+                    ui.checkbox(&mut self.respect_gitignore, "Respect .gitignore");
+                    if global_response.changed() && !self.global_search {
+                        self.exit_global_search();
+                    }
+
+                    let hidden_response = ui.checkbox(&mut self.show_hidden, "Hidden");
+                    if hidden_response.changed() {
+                        self.refresh();
+                    }
+
+                    // Search/Stop sit at the very end of the row: appearing
+                    // or disappearing with global mode / an active scan
+                    // never shifts any other control.
+                    if self.global_search {
+                        if ui.button("Search").clicked() {
+                            self.start_global_search();
+                        }
+                        if self.search_scanning && ui.button("Stop").clicked() {
+                            self.stop_global_search();
+                        }
+                    }
+                    if self.search_scanning {
+                        // Kick off (and keep throttling) the poll loop; without
+                        // this the frame that started the search could be the
+                        // last one until the next input event.
+                        ui.ctx().request_repaint_after(SEARCH_REPAINT_INTERVAL);
+                    }
                 });
-            }
-            if ui.button("New File").clicked() {
-                self.name_prompt_error = None;
-                self.pending_op = Some(PendingOp::NamePrompt {
-                    mode: NamePromptMode::NewFile {
-                        dest_dir: self.navigator.current.clone(),
-                    },
-                    text: String::new(),
-                });
-            }
-
-            ui.selectable_value(&mut self.view_mode, ViewMode::List, "List");
-            ui.selectable_value(&mut self.view_mode, ViewMode::Grid, "Grid");
-
-            let search_response = ui.add(
-                egui::TextEdit::singleline(&mut self.search_text)
-                    .hint_text("Search")
-                    .desired_width(140.0),
-            );
-            if self.search_focus {
-                search_response.request_focus();
-                self.search_focus = false;
-            }
-            self.search_has_focus = search_response.has_focus();
-
-            // Global whole-disk search: Enter (or the Search button) runs
-            // it from `/` instead of filtering the current folder.
-            if self.global_search
-                && search_response.lost_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-            {
-                self.start_global_search();
-            }
-
-            let global_response = ui.checkbox(&mut self.global_search, "Global");
-            // Only takes effect with Global on, this checked, and the
-            // current folder inside a repo (see gitignore_include_filter).
-            ui.checkbox(&mut self.respect_gitignore, "Respect .gitignore");
-            if global_response.changed() && !self.global_search {
-                self.exit_global_search();
-            }
-            if self.global_search {
-                if ui.button("Search").clicked() {
-                    self.start_global_search();
-                }
-                if self.search_scanning && ui.button("Stop").clicked() {
-                    self.stop_global_search();
-                }
-            }
-            if self.search_scanning {
-                // Kick off (and keep throttling) the poll loop; without
-                // this the frame that started the search could be the
-                // last one until the next input event.
-                ui.ctx().request_repaint_after(SEARCH_REPAINT_INTERVAL);
-            }
-
-            let hidden_response = ui.checkbox(&mut self.show_hidden, "Hidden");
-            if hidden_response.changed() {
-                self.refresh();
-            }
-        });
+            });
     }
 
     fn show_breadcrumbs(&mut self, ui: &mut egui::Ui) {
@@ -2660,7 +2767,10 @@ impl FileManagerApp {
         prefixes.reverse();
         for (index, prefix) in prefixes.iter().enumerate() {
             if index > 0 {
-                ui.label("/");
+                // Separator labels only between chips (the root
+                // chip carries the leading "/"): ` / ` joins, never
+                // doubled up against a segment's own slash.
+                ui.label(" / ");
             }
             let label = if prefix.as_path() == Path::new("/") {
                 "/".to_string()
@@ -2935,7 +3045,39 @@ impl FileManagerApp {
         ui.separator();
         for (label, path) in bookmarks() {
             let is_current = self.navigator.current == path;
-            if ui.selectable_label(is_current, label).clicked() {
+            // Full-row places entries: the interact rect spans the
+            // whole sidebar width (highlight and click target
+            // included), with the label drawn left-aligned inside
+            // it (non-interactive) over the selection fill.
+            let row_h = 24.0;
+            let (row_rect, row_response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_h),
+                egui::Sense::click(),
+            );
+            if is_current {
+                ui.painter().rect_filled(
+                    row_rect,
+                    egui::CornerRadius::same(4),
+                    ui.visuals().selection.bg_fill,
+                );
+            } else if row_response.hovered() {
+                ui.painter().rect_filled(
+                    row_rect,
+                    egui::CornerRadius::same(4),
+                    ui.visuals().widgets.hovered.weak_bg_fill,
+                );
+            }
+            let pad = ui.spacing().button_padding.x;
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(row_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.add_space(pad);
+                    ui.add(egui::Label::new(label).selectable(false));
+                },
+            );
+            if row_response.clicked() {
                 self.go_to(path);
             }
         }
@@ -3251,7 +3393,8 @@ impl FileManagerApp {
         }
         let rendered = self.search_results.len().min(MAX_RENDERED_SEARCH_ROWS);
         let mut pending_open: Option<SearchHit> = None;
-        for hit in self.search_results.iter().take(rendered) {
+        let mut pending_select: Option<PathBuf> = None;
+        for (index, hit) in self.search_results.iter().take(rendered).enumerate() {
             let badge_text = badge_for_path(&hit.path, hit.is_dir);
             let name = hit
                 .path
@@ -3259,17 +3402,52 @@ impl FileManagerApp {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| hit.path.display().to_string());
             let path_text = hit.path.display().to_string();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(badge_text);
-                let response = ui.selectable_label(false, name);
-                ui.label(egui::RichText::new(path_text).color(egui::Color32::from_gray(145)));
-                if response.double_clicked() {
-                    pending_open = Some(hit.clone());
-                }
+            // Full-row click area: the wrapped row's rect expanded
+            // to the full available width (inner labels are
+            // non-interactive). Single click selects the hit (row
+            // highlight), double-click opens it.
+            let row_inner = ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Label::new(badge_text).selectable(false));
+                ui.add(egui::Label::new(name).selectable(false));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(path_text).color(egui::Color32::from_gray(145)),
+                    )
+                    .selectable(false),
+                );
             });
+            let mut row_rect = row_inner.response.rect;
+            let right_edge = ui.max_rect().max.x;
+            if row_rect.max.x < right_edge {
+                row_rect.max.x = right_edge;
+            }
+            let row_response = ui.interact(
+                row_rect.expand(2.0),
+                egui::Id::new(("search-hit-row", index)),
+                egui::Sense::click(),
+            );
+            row_response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if self.search_selected.as_ref() == Some(&hit.path) {
+                ui.painter().rect_filled(
+                    row_rect,
+                    egui::CornerRadius::same(4),
+                    ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+                );
+            }
+            if row_response.clicked() {
+                pending_select = Some(hit.path.clone());
+            }
+            if row_response.double_clicked() {
+                pending_open = Some(hit.clone());
+            }
             if pending_open.is_some() {
                 break;
             }
+        }
+        if let Some(path) = pending_select {
+            self.search_selected = Some(path);
         }
         let unrendered = self.search_results.len() - rendered;
         if unrendered > 0 && pending_open.is_none() {
@@ -3286,36 +3464,120 @@ impl FileManagerApp {
             self.show_empty_message(ui);
             return;
         }
-        egui::Grid::new("file-list")
-            .num_columns(4)
-            .spacing([8.0, 4.0])
-            .striped(true)
-            .show(ui, |ui| {
-                ui.label("");
-                if ui.button(self.sort_label("Name", SortKey::Name)).clicked() {
-                    self.toggle_sort(SortKey::Name);
-                }
-                if ui.button(self.sort_label("Size", SortKey::Size)).clicked() {
-                    self.toggle_sort(SortKey::Size);
-                }
-                if ui
-                    .button(self.sort_label("Modified", SortKey::Modified))
-                    .clicked()
-                {
-                    self.toggle_sort(SortKey::Modified);
-                }
-                ui.end_row();
+        // Manual rows (not `egui::Grid`) so each row's full-width
+        // rect can be reserved with `Sense::click` BEFORE its cells
+        // are drawn: single click anywhere on the row selects,
+        // double-click anywhere opens, right-click anywhere gets
+        // the context menu (`handle_entry_response`). Inner labels
+        // are non-interactive and never steal those clicks.
+        let badge_w = 52.0;
+        let size_w = 110.0;
+        let modified_w = 150.0;
+        let gap = 8.0;
+        let row_h = 24.0;
+        let name_w = (ui.available_width() - badge_w - size_w - modified_w - 3.0 * gap).max(80.0);
 
-                for entry in &visible {
-                    let is_selected = self.selected.as_ref() == Some(&entry.path);
-                    ui.label(badge(entry));
-                    let name_response = ui.selectable_label(is_selected, &entry.name);
-                    ui.label(entry.size.map(format_size).unwrap_or_default());
-                    ui.label(format_modified(entry.modified));
-                    ui.end_row();
-                    self.handle_entry_response(name_response, entry);
-                }
-            });
+        // Header (sort buttons keep their click behavior).
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_sized([badge_w, row_h], egui::Label::new("").selectable(false));
+            ui.add_space(gap);
+            if ui
+                .add_sized(
+                    [name_w, row_h],
+                    egui::Button::new(self.sort_label("Name", SortKey::Name)),
+                )
+                .clicked()
+            {
+                self.toggle_sort(SortKey::Name);
+            }
+            ui.add_space(gap);
+            if ui
+                .add_sized(
+                    [size_w, row_h],
+                    egui::Button::new(self.sort_label("Size", SortKey::Size)),
+                )
+                .clicked()
+            {
+                self.toggle_sort(SortKey::Size);
+            }
+            ui.add_space(gap);
+            if ui
+                .add_sized(
+                    [modified_w, row_h],
+                    egui::Button::new(self.sort_label("Modified (UTC)", SortKey::Modified)),
+                )
+                .clicked()
+            {
+                self.toggle_sort(SortKey::Modified);
+            }
+        });
+        ui.add_space(4.0);
+
+        for (index, entry) in visible.iter().enumerate() {
+            let is_selected = self.selected.as_ref() == Some(&entry.path);
+            let (row_rect, row_response) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_h),
+                egui::Sense::click(),
+            );
+            // Row background first (selection wins over striping),
+            // then the non-interactive cells on top.
+            let bg = if is_selected {
+                Some(ui.visuals().selection.bg_fill)
+            } else if index % 2 == 1 {
+                Some(ui.visuals().faint_bg_color)
+            } else if row_response.hovered() {
+                Some(ui.visuals().widgets.hovered.weak_bg_fill)
+            } else {
+                None
+            };
+            if let Some(bg) = bg {
+                ui.painter()
+                    .rect_filled(row_rect, egui::CornerRadius::same(4), bg);
+            }
+            row_response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            // Folders have no size: a dim `-` instead of a blank cell.
+            let size_text = match entry.size {
+                Some(size) => format_size(size),
+                None => "-".to_string(),
+            };
+            let size_label = if entry.is_dir {
+                egui::Label::new(
+                    egui::RichText::new(size_text).color(egui::Color32::from_gray(145)),
+                )
+                .selectable(false)
+            } else {
+                egui::Label::new(size_text).selectable(false)
+            };
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(row_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_sized(
+                        [badge_w, row_h],
+                        egui::Label::new(badge(entry)).selectable(false),
+                    );
+                    ui.add_space(gap);
+                    ui.add_sized(
+                        [name_w, row_h],
+                        egui::Label::new(&entry.name).selectable(false).truncate(),
+                    );
+                    ui.add_space(gap);
+                    ui.add_sized([size_w, row_h], size_label);
+                    ui.add_space(gap);
+                    ui.add_sized(
+                        [modified_w, row_h],
+                        egui::Label::new(format_modified_list(entry.modified)).selectable(false),
+                    );
+                },
+            );
+            ui.add_space(4.0);
+            self.handle_entry_response(row_response, entry);
+        }
     }
 
     fn show_grid(&mut self, ui: &mut egui::Ui) {
@@ -3354,21 +3616,49 @@ impl FileManagerApp {
                                     ui.image((id, fitted));
                                 }
                                 None => {
-                                    ui.label(egui::RichText::new(badge(entry)).strong());
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(badge(entry)).strong(),
+                                        )
+                                        .selectable(false),
+                                    );
                                 }
                             }
-                            ui.selectable_label(is_selected, &entry.name)
+                            // Non-interactive: the whole card rect
+                            // (thumbnail, padding, label) carries
+                            // the click senses below.
+                            ui.add(egui::Label::new(&entry.name).selectable(false))
                         })
                         .inner
                     });
-                    let name_response = response.inner;
-                    if name_response.clicked() {
+                    // Full-card click area: interact over the whole
+                    // frame rect (thumbnail image and padding
+                    // included). Inner image/labels are
+                    // hover-only, so they never steal the click;
+                    // single click selects, double-click opens.
+                    let card_rect = response.response.rect;
+                    let card_response = ui.interact(
+                        card_rect,
+                        egui::Id::new(("grid-card", index)),
+                        egui::Sense::click(),
+                    );
+                    card_response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if is_selected {
+                        ui.painter().rect_filled(
+                            card_rect,
+                            egui::CornerRadius::same(6),
+                            ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+                        );
+                    }
+                    if card_response.clicked() {
                         self.selected = Some(entry.path.clone());
                     }
-                    if name_response.double_clicked() {
+                    if card_response.double_clicked() {
                         pending_open = Some(entry.clone());
                     }
-                    self.show_context_menu_on(name_response, entry);
+                    self.show_context_menu_on(card_response, entry);
                     if (index + 1) % columns == 0 {
                         ui.end_row();
                     }
@@ -9496,6 +9786,35 @@ fn line_char_offset(text: &str, line: usize) -> usize {
 /// paints the selection and scrolls the enclosing ScrollArea to
 /// the cursor while the editor has focus.
 fn set_editor_cursor(ctx: &egui::Context, buffer: &str, start_byte: usize, end_byte: usize) {
+    set_text_edit_cursor_range(
+        ctx,
+        egui::Id::new(READER_EDITOR_ID),
+        buffer,
+        start_byte,
+        end_byte,
+    );
+}
+
+/// Select all of `buffer` in the TextEdit drawn with the stable
+/// `id` (the path field; see [`PATH_EDITOR_ID`]): the whole-buffer
+/// cursor range, focusing the field. Shared core of
+/// [`set_editor_cursor`] so both editors use one state-storing path.
+fn select_all_text_edit(ctx: &egui::Context, id: egui::Id, buffer: &str) {
+    set_text_edit_cursor_range(ctx, id, buffer, 0, buffer.len());
+}
+
+/// Place the cursor of the TextEdit drawn with the stable `id` at
+/// byte range `[start_byte, end_byte)` of `buffer` (clamped to char
+/// boundaries) and focus it. Storing the state before the editor is
+/// drawn takes effect the same frame; after it, the next frame
+/// (see [`set_editor_cursor`]).
+fn set_text_edit_cursor_range(
+    ctx: &egui::Context,
+    id: egui::Id,
+    buffer: &str,
+    start_byte: usize,
+    end_byte: usize,
+) {
     use egui::text::{CCursor, CCursorRange};
     fn byte_to_char(text: &str, byte: usize) -> usize {
         let byte = byte.min(text.len());
@@ -9509,7 +9828,6 @@ fn set_editor_cursor(ctx: &egui::Context, buffer: &str, start_byte: usize, end_b
         };
         text[..byte].chars().count()
     }
-    let id = egui::Id::new(READER_EDITOR_ID);
     let start = byte_to_char(buffer, start_byte);
     let end = byte_to_char(buffer, end_byte.max(start_byte));
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
@@ -13112,8 +13430,21 @@ fn badge_for_path(path: &Path, is_dir: bool) -> String {
 
 /// Formats a timestamp as `YYYY-MM-DD HH:MM UTC` (no date crate
 /// available; the `UTC` suffix labels the zone explicitly). Missing
-/// timestamps render as an empty cell.
+/// timestamps render as an empty cell. Used by the Properties
+/// dialog, which keeps the explicit suffix; the file list drops it
+/// per-row (its header reads `Modified (UTC)`) via
+/// [`format_modified_list`].
 fn format_modified(modified: Option<SystemTime>) -> String {
+    format_modified_inner(modified, true)
+}
+
+/// List-row variant of [`format_modified`]: same `YYYY-MM-DD HH:MM`
+/// UTC wall time without the repeated suffix.
+fn format_modified_list(modified: Option<SystemTime>) -> String {
+    format_modified_inner(modified, false)
+}
+
+fn format_modified_inner(modified: Option<SystemTime>, utc_suffix: bool) -> String {
     let Some(modified) = modified else {
         return String::new();
     };
@@ -13126,7 +13457,11 @@ fn format_modified(modified: Option<SystemTime>) -> String {
     let hour = time_of_day / 3_600;
     let minute = (time_of_day % 3_600) / 60;
     let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+    if utc_suffix {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+    } else {
+        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    }
 }
 
 /// Days since 1970-01-01 -> (year, month, day); Howard Hinnant's algorithm.
@@ -15602,6 +15937,14 @@ mod tests {
         // 2026-01-15 12:30:00 UTC
         let stamp = UNIX_EPOCH + Duration::from_secs(1_768_480_200);
         assert_eq!(format_modified(Some(stamp)), "2026-01-15 12:30 UTC");
+    }
+
+    #[test]
+    fn format_modified_list_drops_utc_suffix() {
+        assert_eq!(format_modified_list(None), "");
+        assert_eq!(format_modified_list(Some(UNIX_EPOCH)), "1970-01-01 00:00");
+        let stamp = UNIX_EPOCH + Duration::from_secs(1_768_480_200);
+        assert_eq!(format_modified_list(Some(stamp)), "2026-01-15 12:30");
     }
 
     #[test]
