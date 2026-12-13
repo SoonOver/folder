@@ -5,12 +5,16 @@ use crate::fs_ops::{
     copy_entry, create_dir, create_empty_file, delete_permanent, filter_entries, find_collisions,
     format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
 };
+use crate::git::{
+    detect_repo, diff_for_file, load_ignore_matcher, recent_commits, status_entries, GitEntry,
+    IgnoreMatcher, RepoInfo,
+};
 use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
     TextPreview,
 };
 use crate::runner::{OutStream, RunEvent, RunHandle, RunPlan};
-use crate::search::{start_search, SearchBatch, SearchHit, MAX_RESULTS};
+use crate::search::{start_search_filtered, HitFilter, SearchBatch, SearchHit, MAX_RESULTS};
 use crate::xlsx::{load_xlsx, save_xlsx, XlsxAlign, XlsxCell, XlsxDocument, XlsxSheet};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -219,6 +223,37 @@ fn font_candidates(weight: &str) -> Vec<PathBuf> {
 enum ViewMode {
     List,
     Grid,
+}
+
+/// Which tab the Git panel shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitTab {
+    Changes,
+    Log,
+}
+
+/// Display color for a Git status char: `M` amber, `A` green, `D` red,
+/// `R` blue/purple, anything else (incl. `?` untracked) gray.
+fn git_status_color(status: char) -> egui::Color32 {
+    match status {
+        'M' => egui::Color32::from_rgb(217, 164, 65),
+        'A' => egui::Color32::from_rgb(110, 200, 110),
+        'D' => egui::Color32::from_rgb(230, 100, 100),
+        'R' => egui::Color32::from_rgb(130, 160, 255),
+        _ => egui::Color32::from_rgb(160, 160, 160),
+    }
+}
+
+/// Diff line color by first char: `+` green-ish, `-` red-ish, else dim.
+/// `+++`/`---` file headers stay dim so only content lines are colored.
+fn git_diff_line_color(line: &str) -> egui::Color32 {
+    if line.starts_with('+') && !line.starts_with("+++") {
+        egui::Color32::from_rgb(110, 200, 110)
+    } else if line.starts_with('-') && !line.starts_with("---") {
+        egui::Color32::from_rgb(230, 100, 100)
+    } else {
+        egui::Color32::from_gray(160)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -601,6 +636,28 @@ pub struct FileManagerApp {
     /// Whether the missing-toolchain dialog is open (its plan is read
     /// from the current Text reader's cached `run_plan`).
     show_missing_tools: bool,
+    /// Git panel (bottom section) open flag; only rendered when
+    /// `repo_info` is `Some` for the current folder.
+    git_panel_open: bool,
+    /// Repo containing the current folder, recomputed (via the
+    /// `repo_for_path` memo) whenever `navigator.current` changes.
+    repo_info: Option<RepoInfo>,
+    /// Last `navigator.current` value `repo_info` was computed for;
+    /// `None` until the first sync, so the first frame/refresh runs
+    /// detection exactly once instead of spawning `git` per frame.
+    repo_for_path: Option<PathBuf>,
+    git_entries: Vec<GitEntry>,
+    /// Selected entry's repo-relative path, if any.
+    git_selected: Option<PathBuf>,
+    git_diff_text: String,
+    git_log_lines: Vec<String>,
+    git_error: Option<String>,
+    git_tab: GitTab,
+    /// Toolbar `Respect .gitignore` checkbox (default unchecked).
+    respect_gitignore: bool,
+    /// Cached `.gitignore` matcher keyed by repo root; rebuilt when the
+    /// repo root changes.
+    gitignore_matcher: Option<(PathBuf, IgnoreMatcher)>,
 }
 
 impl Default for FileManagerApp {
@@ -642,6 +699,17 @@ impl Default for FileManagerApp {
             search_generation: 0,
             run_state: None,
             show_missing_tools: false,
+            git_panel_open: false,
+            repo_info: None,
+            repo_for_path: None,
+            git_entries: Vec::new(),
+            git_selected: None,
+            git_diff_text: String::new(),
+            git_log_lines: Vec::new(),
+            git_error: None,
+            git_tab: GitTab::Changes,
+            respect_gitignore: false,
+            gitignore_matcher: None,
         };
         app.refresh();
         app
@@ -657,7 +725,141 @@ fn home_dir() -> PathBuf {
 }
 
 impl FileManagerApp {
+    /// Recomputes `repo_info` when `navigator.current` changed since the
+    /// last sync (memoized on the path, so this never spawns `git` per
+    /// frame). Returns `true` when detection re-ran. Per-repo panel
+    /// state (entries/selection/diff/log/error, matcher cache) is reset
+    /// on a change, and the panel closes when the new folder is not in
+    /// a repo. Called from `update` (covers every navigation site,
+    /// including future ones like a terminal `cd`) and from `refresh`.
+    fn sync_repo(&mut self) -> bool {
+        if self.repo_for_path.as_deref() == Some(self.navigator.current.as_path()) {
+            return false;
+        }
+        self.repo_for_path = Some(self.navigator.current.clone());
+        let new_repo = detect_repo(&self.navigator.current);
+        // Keep the matcher cache when only the folder within the same
+        // repo changed; it is keyed by repo root.
+        let same_root = match (&self.repo_info, &new_repo) {
+            (Some(old), Some(new)) => old.root == new.root,
+            _ => false,
+        };
+        self.repo_info = new_repo;
+        self.git_entries.clear();
+        self.git_selected = None;
+        self.git_diff_text.clear();
+        self.git_log_lines.clear();
+        self.git_error = None;
+        if !same_root {
+            self.gitignore_matcher = None;
+        }
+        if self.repo_info.is_none() {
+            self.git_panel_open = false;
+        }
+        true
+    }
+
+    /// Reloads status entries, (selected) diff and log lines for the
+    /// current repo. Errors land in `git_error` (Indonesian) instead of
+    /// crashing; the listing/log simply render empty beside the error.
+    fn refresh_git_data(&mut self) {
+        let Some(info) = self.repo_info.clone() else {
+            return;
+        };
+        self.git_error = None;
+        match status_entries(&info.root) {
+            Ok(entries) => {
+                self.git_entries = entries;
+                let still_selected = self
+                    .git_selected
+                    .as_ref()
+                    .is_some_and(|sel| self.git_entries.iter().any(|e| &e.path == sel));
+                if !still_selected {
+                    self.git_selected = None;
+                    self.git_diff_text.clear();
+                }
+            }
+            Err(err) => {
+                self.git_entries.clear();
+                self.git_selected = None;
+                self.git_diff_text.clear();
+                self.git_error = Some(format!("status Git-nya nggak bisa dibaca: {err}"));
+            }
+        }
+        match recent_commits(&info.root, 50) {
+            Ok(lines) => self.git_log_lines = lines,
+            Err(err) => {
+                self.git_log_lines.clear();
+                if self.git_error.is_none() {
+                    // HEAD-less repos (no commits yet) land here.
+                    self.git_error = Some(format!("log Git-nya nggak bisa dibaca: {err}"));
+                }
+            }
+        }
+        if let Some(entry) = self
+            .git_selected
+            .as_ref()
+            .and_then(|sel| self.git_entries.iter().find(|e| &e.path == sel).cloned())
+        {
+            self.load_git_diff(&entry);
+        }
+    }
+
+    /// Loads the diff for one entry into `git_diff_text`. Untracked
+    /// entries show the `(untracked)` placeholder (core would return
+    /// `""`); a HEAD-less repo makes the core return `Err`, which
+    /// becomes `git_error`.
+    fn load_git_diff(&mut self, entry: &GitEntry) {
+        if entry.status == '?' {
+            self.git_diff_text = "(untracked)".to_string();
+            return;
+        }
+        let Some(info) = self.repo_info.clone() else {
+            return;
+        };
+        match diff_for_file(&info.root, &entry.path) {
+            Ok(diff) => {
+                self.git_diff_text = if diff.is_empty() {
+                    "(no diff)".to_string()
+                } else {
+                    diff
+                };
+            }
+            Err(err) => {
+                self.git_diff_text.clear();
+                self.git_error = Some(format!("diff-nya nggak bisa dimuat: {err}"));
+            }
+        }
+    }
+
+    /// Builds the include filter for global search when `.gitignore`
+    /// must be respected: only when the checkbox is on and the CURRENT
+    /// folder is inside a repo (matcher cached per repo root). Hits
+    /// outside that repo root are not ignored by the matcher (its
+    /// contract: absolute-outside → not ignored), so global search from
+    /// `/` respects this repo's gitignore for its files and leaves
+    /// everything else untouched.
+    fn gitignore_include_filter(&mut self) -> Option<HitFilter> {
+        if !self.respect_gitignore {
+            return None;
+        }
+        self.sync_repo();
+        let info = self.repo_info.clone()?;
+        let matcher = match &self.gitignore_matcher {
+            Some((root, matcher)) if *root == info.root => matcher.clone(),
+            _ => {
+                let matcher = load_ignore_matcher(&info.root);
+                self.gitignore_matcher = Some((info.root.clone(), matcher.clone()));
+                matcher
+            }
+        };
+        Some(Arc::new(move |path: &Path, is_dir: bool| {
+            !matcher.is_ignored(path, is_dir)
+        }))
+    }
+
     fn refresh(&mut self) {
+        self.sync_repo();
         match list_entries(&self.navigator.current, self.show_hidden) {
             Ok(mut entries) => {
                 sort_entries(&mut entries, self.sort_key, self.sort_ascending);
@@ -674,6 +876,12 @@ impl FileManagerApp {
                 self.selected = None;
                 self.error = Some(err);
             }
+        }
+        // Every file mutation in this app funnels through `refresh()`,
+        // so this also auto-refreshes the Git panel after main-window
+        // ops (and after navigation, which calls `refresh()` too).
+        if self.git_panel_open && self.repo_info.is_some() {
+            self.refresh_git_data();
         }
     }
 
@@ -713,10 +921,12 @@ impl FileManagerApp {
         self.search_results.clear();
         self.search_truncated = false;
         let cancel = Arc::new(AtomicBool::new(false));
-        self.search_rx = Some(start_search(
+        let include_filter = self.gitignore_include_filter();
+        self.search_rx = Some(start_search_filtered(
             PathBuf::from("/"),
             self.search_text.clone(),
             cancel.clone(),
+            include_filter,
         ));
         self.search_cancel = Some(cancel);
         self.search_scanning = true;
@@ -983,6 +1193,16 @@ impl FileManagerApp {
             if ui.button("Refresh").clicked() {
                 self.refresh();
             }
+            if self.repo_info.is_some() {
+                let toggled = ui.selectable_label(self.git_panel_open, "Git").clicked();
+                if toggled {
+                    self.git_panel_open = !self.git_panel_open;
+                    if self.git_panel_open {
+                        self.sync_repo();
+                        self.refresh_git_data();
+                    }
+                }
+            }
             if ui.button("New Folder").clicked() {
                 self.name_prompt_error = None;
                 self.pending_op = Some(PendingOp::NamePrompt {
@@ -1026,6 +1246,9 @@ impl FileManagerApp {
             }
 
             let global_response = ui.checkbox(&mut self.global_search, "Global");
+            // Only takes effect with Global on, this checked, and the
+            // current folder inside a repo (see gitignore_include_filter).
+            ui.checkbox(&mut self.respect_gitignore, "Respect .gitignore");
             if global_response.changed() && !self.global_search {
                 self.exit_global_search();
             }
@@ -1138,6 +1361,161 @@ impl FileManagerApp {
             ui.separator();
             ui.label(self.navigator.current.display().to_string());
         });
+    }
+
+    /// Read-only Git panel: header (branch/root name, Refresh, close),
+    /// Changes tab (status list + diff) and Log tab. Rendered in a
+    /// resizable bottom panel above the status bar when open.
+    fn show_git_panel(&mut self, ui: &mut egui::Ui) {
+        let Some(info) = self.repo_info.clone() else {
+            return;
+        };
+        let branch = info
+            .branch
+            .clone()
+            .unwrap_or_else(|| "detached HEAD".to_string());
+        let root_name = info
+            .root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| info.root.display().to_string());
+        let mut close = false;
+        let mut refresh = false;
+        ui.horizontal(|ui| {
+            ui.heading("Git");
+            ui.label(format!("{branch} \u{b7} {root_name}"));
+            if ui.button("Refresh").clicked() {
+                refresh = true;
+            }
+            if ui.button("X").clicked() {
+                close = true;
+            }
+            ui.separator();
+            ui.selectable_value(&mut self.git_tab, GitTab::Changes, "Changes");
+            ui.selectable_value(&mut self.git_tab, GitTab::Log, "Log");
+        });
+        if refresh {
+            self.refresh_git_data();
+        }
+        if close {
+            self.git_panel_open = false;
+            return;
+        }
+        if let Some(err) = &self.git_error {
+            ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(230, 100, 100)));
+        }
+        match self.git_tab {
+            GitTab::Log => {
+                if self.git_log_lines.is_empty() {
+                    ui.label("No commits yet.");
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("git-log")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for line in &self.git_log_lines {
+                            let shown = if line.is_empty() { " " } else { line.as_str() };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(shown)
+                                        .monospace()
+                                        .color(egui::Color32::LIGHT_GRAY),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Extend),
+                            );
+                        }
+                    });
+            }
+            GitTab::Changes => {
+                let avail = ui.available_size();
+                let left_width = (avail.x * 0.35).clamp(avail.x.min(120.0), avail.x.max(0.0));
+                let mut clicked: Option<GitEntry> = None;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_width, avail.y),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            if self.git_entries.is_empty() {
+                                ui.label("No changes.");
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("git-changes")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let total = self.git_entries.len();
+                                    for entry in self.git_entries.iter().take(1_000) {
+                                        let is_selected =
+                                            self.git_selected.as_ref() == Some(&entry.path);
+                                        let path_text = match &entry.orig_path {
+                                            Some(orig) => format!(
+                                                "{} \u{2192} {}",
+                                                orig.display(),
+                                                entry.path.display()
+                                            ),
+                                            None => entry.path.display().to_string(),
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(entry.status.to_string())
+                                                    .monospace()
+                                                    .color(git_status_color(entry.status)),
+                                            );
+                                            // Filled dot = staged, hollow = unstaged.
+                                            ui.label(if entry.staged { "\u{25CF}" } else { "\u{25CB}" });
+                                            if ui.selectable_label(is_selected, path_text).clicked() {
+                                                clicked = Some(entry.clone());
+                                            }
+                                        });
+                                    }
+                                    if total > 1_000 {
+                                        ui.label(format!(
+                                            "\u{2026} showing first 1,000 of {total} changes"
+                                        ));
+                                    }
+                                });
+                        },
+                    );
+                    ui.separator();
+                    let right_width = (avail.x - left_width - 16.0).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_width, avail.y),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            if self.git_selected.is_none() {
+                                ui.label("Select a change to see its diff.");
+                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("git-diff")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let total_lines = self.git_diff_text.lines().count();
+                                    for line in self.git_diff_text.lines().take(2_000) {
+                                        let shown = if line.is_empty() { " " } else { line };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(shown)
+                                                    .monospace()
+                                                    .color(git_diff_line_color(line)),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    }
+                                    if total_lines > 2_000 {
+                                        ui.label(format!(
+                                            "\u{2026} showing first 2,000 of {total_lines} diff lines"
+                                        ));
+                                    }
+                                });
+                        },
+                    );
+                });
+                if let Some(entry) = clicked {
+                    self.git_selected = Some(entry.path.clone());
+                    self.git_error = None;
+                    self.load_git_diff(&entry);
+                }
+            }
+        }
     }
 
     fn selected_entry(&self) -> Option<&Entry> {
@@ -4418,13 +4796,34 @@ impl eframe::App for FileManagerApp {
             self.synced_to = self.navigator.current.clone();
         }
 
+        // Repo memo sync: covers navigation sites that did not go
+        // through `refresh()` (their `sync_repo()` here is then a no-op
+        // because `refresh()` already synced). Reloads panel data only
+        // when detection actually re-ran.
+        if self.sync_repo() && self.git_panel_open && self.repo_info.is_some() {
+            self.refresh_git_data();
+        }
+
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             self.show_toolbar(ui);
         });
 
+        // First bottom panel added is outermost (closest to the screen
+        // edge), so the status bar goes first and the Git panel stacks
+        // directly above it.
         egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
             self.show_status_bar(ui);
         });
+
+        if self.git_panel_open && self.repo_info.is_some() {
+            egui::TopBottomPanel::bottom("git-panel")
+                .resizable(true)
+                .default_height(220.0)
+                .min_height(80.0)
+                .show(ctx, |ui| {
+                    self.show_git_panel(ui);
+                });
+        }
 
         egui::SidePanel::left("sidebar")
             .default_width(160.0)
@@ -10263,5 +10662,137 @@ mod tests {
             fit_size(egui::Vec2::ZERO, egui::vec2(100.0, 100.0)),
             egui::Vec2::ZERO
         );
+    }
+
+    #[test]
+    fn git_status_and_diff_line_colors_map_expected_chars() {
+        assert_eq!(git_status_color('M'), egui::Color32::from_rgb(217, 164, 65));
+        assert_eq!(
+            git_status_color('A'),
+            egui::Color32::from_rgb(110, 200, 110)
+        );
+        assert_eq!(
+            git_status_color('D'),
+            egui::Color32::from_rgb(230, 100, 100)
+        );
+        assert_eq!(
+            git_status_color('R'),
+            egui::Color32::from_rgb(130, 160, 255)
+        );
+        assert_eq!(
+            git_status_color('?'),
+            egui::Color32::from_rgb(160, 160, 160)
+        );
+        assert_eq!(
+            git_status_color('!'),
+            egui::Color32::from_rgb(160, 160, 160)
+        );
+
+        let green = egui::Color32::from_rgb(110, 200, 110);
+        let red = egui::Color32::from_rgb(230, 100, 100);
+        let dim = egui::Color32::from_gray(160);
+        assert_eq!(git_diff_line_color("+added"), green);
+        assert_eq!(git_diff_line_color("-removed"), red);
+        assert_eq!(git_diff_line_color("+++ b/file.txt"), dim);
+        assert_eq!(git_diff_line_color("--- a/file.txt"), dim);
+        assert_eq!(git_diff_line_color(" context"), dim);
+        assert_eq!(git_diff_line_color(""), dim);
+    }
+
+    #[test]
+    fn git_panel_state_syncs_and_gitignore_filter_excludes_ignored() {
+        use std::process::Command;
+        let git_available = Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !git_available {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-git-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp repo");
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("debug.log"), "x\n").unwrap();
+
+        let mut app = FileManagerApp::default();
+        app.go_to(dir.clone());
+        assert!(app.repo_info.is_some(), "repo must be detected after go_to");
+        assert_eq!(
+            app.repo_info.as_ref().unwrap().branch.as_deref(),
+            Some("main")
+        );
+
+        app.git_panel_open = true;
+        app.refresh_git_data();
+        assert!(
+            app.git_entries
+                .iter()
+                .any(|e| e.path == Path::new("a.txt") && e.status == 'M'),
+            "{:?}",
+            app.git_entries
+        );
+        assert_eq!(app.git_log_lines.len(), 1, "{:?}", app.git_log_lines);
+
+        // Render-drive one frame with the panel open (headless egui):
+        // must not panic and must keep the panel open above the repo.
+        use eframe::App as _;
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            app.update(ctx, &mut frame);
+        });
+        assert!(app.git_panel_open);
+        assert!(app.repo_info.is_some());
+
+        // Gitignore-aware global-search filter: ignored log excluded,
+        // regular file and outside-repo path included.
+        app.respect_gitignore = true;
+        let filter = app
+            .gitignore_include_filter()
+            .expect("filter active in repo");
+        assert!(!filter(&dir.join("debug.log"), false));
+        assert!(filter(&dir.join("a.txt"), false));
+        assert!(filter(Path::new("/etc/hosts"), false));
+
+        // Checkbox off -> no filter.
+        app.respect_gitignore = false;
+        assert!(app.gitignore_include_filter().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
