@@ -14,7 +14,10 @@ use crate::reader::{
     TextPreview,
 };
 use crate::runner::{OutStream, RunEvent, RunHandle, RunPlan};
-use crate::search::{start_search_filtered, HitFilter, SearchBatch, SearchHit, MAX_RESULTS};
+use crate::search::{
+    build_index, index_cache_path, index_is_stale, search_indexed_filtered, start_search_filtered,
+    HitFilter, SearchBatch, SearchHit, MAX_RESULTS,
+};
 use crate::xlsx::{load_xlsx, save_xlsx, XlsxAlign, XlsxCell, XlsxDocument, XlsxSheet};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -39,6 +42,11 @@ const EMPTY_STATE_ART: &str = r"  +------------+
 /// core (and starving the scan thread / making Stop laggy), while
 /// input events still repaint immediately so Stop stays responsive.
 const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Filename-index cache freshness window for global search: a cache
+/// younger than this is served from the index; older (or missing)
+/// falls back to a live walk plus a background rebuild.
+const INDEX_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
 /// How many global-result rows are built per frame. Hits themselves
 /// stay capped at `MAX_RESULTS` in the core; only rendering is
@@ -910,6 +918,20 @@ pub struct FileManagerApp {
     /// Bumped on every start/cancel so batches from a superseded search
     /// (whose receiver is dropped) can never be polled into the new one.
     search_generation: u64,
+    /// Cancel flag of a running background filename-index build
+    /// (`crate::search::build_index`); `Some` while a build runs.
+    /// Started alongside a live global search when the cache is
+    /// missing/stale, and kept running across searches (never
+    /// cancelled by exiting global mode) so repeat searches get the
+    /// near-instant indexed path once it lands.
+    index_build: Option<Arc<AtomicBool>>,
+    /// Receiver of the running index build, drained/discarded per
+    /// frame by `poll_index_build` until its `Done`/disconnect.
+    index_build_rx: Option<mpsc::Receiver<SearchBatch>>,
+    /// Whether the current global search was served from the cached
+    /// filename index (`true`) or a live walk (`false`); drives the
+    /// status-bar suffix.
+    search_used_index: bool,
     /// Active/last run shown in the Reader's output panel, if any.
     /// Stopped and dropped whenever the reader closes or is replaced.
     run_state: Option<RunUiState>,
@@ -1025,6 +1047,9 @@ impl Default for FileManagerApp {
             search_truncated: false,
             search_active: false,
             search_generation: 0,
+            index_build: None,
+            index_build_rx: None,
+            search_used_index: false,
             run_state: None,
             use_pty: true,
             shell_panel_open: false,
@@ -1647,6 +1672,7 @@ impl FileManagerApp {
         self.search_scanning = false;
         self.search_truncated = false;
         self.search_active = false;
+        self.search_used_index = false;
         self.search_results.clear();
         self.global_search = false;
         self.search_generation = self.search_generation.wrapping_add(1);
@@ -1665,12 +1691,40 @@ impl FileManagerApp {
         self.search_truncated = false;
         let cancel = Arc::new(AtomicBool::new(false));
         let include_filter = self.gitignore_include_filter();
-        self.search_rx = Some(start_search_filtered(
-            PathBuf::from("/"),
-            self.search_text.clone(),
-            cancel.clone(),
-            include_filter,
-        ));
+        // Cache policy: a fresh-enough index (exists and younger than
+        // INDEX_CACHE_MAX_AGE_SECS) serves this search near-instantly;
+        // otherwise stream live results as before AND kick off a
+        // background build (unless one is already running) so the
+        // NEXT search can use the index. The build never blocks or
+        // delays the live walk.
+        let cache_path = index_cache_path();
+        if cache_path.exists() && !index_is_stale(&cache_path, INDEX_CACHE_MAX_AGE_SECS) {
+            self.search_rx = Some(search_indexed_filtered(
+                &cache_path,
+                Path::new("/"),
+                self.search_text.clone(),
+                cancel.clone(),
+                include_filter,
+            ));
+            self.search_used_index = true;
+        } else {
+            self.search_rx = Some(start_search_filtered(
+                PathBuf::from("/"),
+                self.search_text.clone(),
+                cancel.clone(),
+                include_filter,
+            ));
+            self.search_used_index = false;
+            if self.index_build.is_none() {
+                let build_cancel = Arc::new(AtomicBool::new(false));
+                self.index_build_rx = Some(build_index(
+                    &cache_path,
+                    Path::new("/"),
+                    build_cancel.clone(),
+                ));
+                self.index_build = Some(build_cancel);
+            }
+        }
         self.search_cancel = Some(cancel);
         self.search_scanning = true;
         self.search_active = true;
@@ -1728,6 +1782,52 @@ impl FileManagerApp {
             // events still cause immediate repaints, so Stop stays
             // responsive during long scans.
             ctx.request_repaint_after(SEARCH_REPAINT_INTERVAL);
+        }
+    }
+
+    /// Cheap per-frame drain of the background index build while one
+    /// runs: events are discarded (the build sends no `Hits`, only
+    /// `Done`); `Done`/disconnect clears the build state so the next
+    /// stale-cache search may spawn a fresh build and the status-bar
+    /// suffix drops. No repaint is requested here on its own — while
+    /// a live search scans, `poll_search` already keeps the throttled
+    /// repaint loop going.
+    fn poll_index_build(&mut self) {
+        if self.index_build_rx.is_none() {
+            return;
+        }
+        let mut finished = false;
+        if let Some(rx) = &self.index_build_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(SearchBatch::Done { .. }) => {
+                        finished = true;
+                        break;
+                    }
+                    Ok(SearchBatch::Hits(_)) => continue,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if finished {
+            self.index_build = None;
+            self.index_build_rx = None;
+        }
+    }
+
+    /// Status-bar suffix for the current global search: which path
+    /// served it (cached index vs live walk still building one).
+    fn global_search_index_suffix(&self) -> &'static str {
+        if self.search_used_index {
+            " (cached index)"
+        } else if self.index_build.is_some() {
+            " (building index\u{2026})"
+        } else {
+            ""
         }
     }
 
@@ -2343,7 +2443,11 @@ impl FileManagerApp {
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         if self.global_results_active() {
             ui.horizontal(|ui| {
-                ui.label(format!("{} hits", self.search_results.len()));
+                ui.label(format!(
+                    "{} hits{}",
+                    self.search_results.len(),
+                    self.global_search_index_suffix()
+                ));
                 if self.search_scanning {
                     ui.label("Scanning\u{2026}");
                 }
@@ -6371,6 +6475,7 @@ impl eframe::App for FileManagerApp {
         self.handle_app_close_request(ctx);
         self.handle_keyboard(ctx);
         self.poll_search(ctx);
+        self.poll_index_build();
 
         if self.synced_to != self.navigator.current {
             self.path_text = self.navigator.current.display().to_string();

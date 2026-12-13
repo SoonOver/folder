@@ -455,7 +455,7 @@ fn send_hits(tx: &mpsc::Sender<SearchBatch>, hits: Vec<SearchHit>, truncated: bo
 /// when cancelled (checked at least every [`CANCEL_CHECK_EVERY`]
 /// entries): a partial list must never be cached or searched as if
 /// complete.
-fn build_index(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
+fn collect_index_paths(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
     let prune_root = walk_root.to_path_buf();
     let walk = jwalk::WalkDir::new(walk_root)
         .skip_hidden(false)
@@ -548,7 +548,7 @@ pub fn search_indexed_filtered(
                 // Cache miss: drop any poisoned v1 sibling (best effort)
                 // before rebuilding as v2. See `remove_stale_v1_cache`.
                 remove_stale_v1_cache(&cache_path);
-                let Some(built) = build_index(&walk_root, &cancel) else {
+                let Some(built) = collect_index_paths(&walk_root, &cancel) else {
                     // Cancelled during the build walk: send Done promptly.
                     let _ = tx.send(SearchBatch::Done { truncated: false });
                     return;
@@ -567,6 +567,56 @@ pub fn search_indexed_filtered(
             include_filter.as_ref(),
         );
         send_hits(&tx, hits, truncated);
+    });
+    rx
+}
+
+/// Build the filename-index cache at `cache_path` in the background
+/// (fire-and-forget): walk `walk_root` with the same rules as live
+/// search (see `collect_index_paths`), then write the cache
+/// atomically via `write_index_cache` — but ONLY on complete success.
+/// A cancelled build (cancel flag set before/during the walk, or set
+/// again before the write) leaves any existing cache file untouched,
+/// creates no new cache file, and the temp file (if the write ever
+/// started) is cleaned up by `write_index_cache` on failure. The
+/// stale v1 sibling is dropped best-effort just before writing,
+/// mirroring the rebuild path of [`search_indexed_filtered`].
+///
+/// This sends NO `Hits` batches — results are for callers to fetch
+/// later via [`search_indexed_filtered`] — just a single
+/// `Done { truncated: false }` on success, cancellation, or write
+/// failure (a write failure is swallowed: a missing cache is treated
+/// as stale and rebuilt next time). The UI spawns this alongside a
+/// live search when the cache is missing/stale, and drains/discards
+/// the receiver until `Done`/disconnect to know when to stop
+/// tracking the build.
+pub fn build_index(
+    cache_path: &Path,
+    walk_root: &Path,
+    cancel: Arc<AtomicBool>,
+) -> mpsc::Receiver<SearchBatch> {
+    let (tx, rx) = mpsc::channel();
+    let cache_path = cache_path.to_path_buf();
+    let walk_root = walk_root.to_path_buf();
+    std::thread::spawn(move || {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(SearchBatch::Done { truncated: false });
+            return;
+        }
+        let Some(built) = collect_index_paths(&walk_root, &cancel) else {
+            // Cancelled during the walk: no cache write at all.
+            let _ = tx.send(SearchBatch::Done { truncated: false });
+            return;
+        };
+        if cancel.load(Ordering::Relaxed) {
+            let _ = tx.send(SearchBatch::Done { truncated: false });
+            return;
+        }
+        remove_stale_v1_cache(&cache_path);
+        // Best effort: a write failure must not break the caller,
+        // and `write_index_cache` removes its temp file on error.
+        let _ = write_index_cache(&cache_path, &built);
+        let _ = tx.send(SearchBatch::Done { truncated: false });
     });
     rx
 }
@@ -897,6 +947,77 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         assert!(index_is_stale(&fresh, 0));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_index_writes_cache_then_search_indexed_finds_paths() {
+        let dir = temp_dir("build-index-root");
+        let cache_dir = temp_dir("build-index-cache");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::write(dir.join("alpha.txt"), b"x").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/beta.txt"), b"x").unwrap();
+
+        // build_index is fire-and-forget: no Hits, just Done.
+        let rx = build_index(&cache_path, &dir, Arc::new(AtomicBool::new(false)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "build_index timed out");
+            match rx.recv_timeout(remaining) {
+                Ok(SearchBatch::Hits(hits)) => {
+                    panic!("build_index must not send Hits: {hits:?}")
+                }
+                Ok(SearchBatch::Done { truncated }) => {
+                    assert!(!truncated);
+                    break;
+                }
+                Err(e) => panic!("build_index channel closed without Done: {e}"),
+            }
+        }
+
+        assert!(cache_path.exists(), "cache file not created");
+        let content = fs::read_to_string(&cache_path).unwrap();
+        assert!(content.contains("alpha.txt"), "{content:?}");
+        assert!(content.contains("beta.txt"), "{content:?}");
+
+        // The written cache is served by search_indexed.
+        let (hits, truncated) =
+            collect_indexed(&cache_path, &dir, "beta", Arc::new(AtomicBool::new(false)));
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("beta.txt"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn build_index_preset_cancelled_leaves_no_cache() {
+        let dir = temp_dir("build-index-cancel-root");
+        let cache_dir = temp_dir("build-index-cancel-cache");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::write(dir.join("alpha.txt"), b"x").unwrap();
+
+        let rx = build_index(&cache_path, &dir, Arc::new(AtomicBool::new(true)));
+        // Prompt Done (completion within the deadline is the assertion),
+        // and no cache file: a cancelled build must never write one.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "cancelled build_index timed out");
+            match rx.recv_timeout(remaining) {
+                Ok(SearchBatch::Done { .. }) => break,
+                Ok(SearchBatch::Hits(hits)) => {
+                    panic!("build_index must not send Hits: {hits:?}")
+                }
+                Err(e) => panic!("build_index channel closed without Done: {e}"),
+            }
+        }
+        assert!(!cache_path.exists(), "cancelled build must not write cache");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 
     #[test]
