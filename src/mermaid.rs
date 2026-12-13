@@ -280,8 +280,13 @@ fn clean_label(s: &str) -> String {
     if bytes.len() >= 2 {
         let first = bytes[0];
         let last = bytes[bytes.len() - 1];
-        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
-            return t[1..t.len() - 1].trim().to_string();
+        // Doubled quote inside a quoted label is one literal quote
+        // (`"a"";b"` → `a";b`, `'a''b'` → `a'b`).
+        if first == b'"' && last == b'"' {
+            return t[1..t.len() - 1].replace("\"\"", "\"").trim().to_string();
+        }
+        if first == b'\'' && last == b'\'' {
+            return t[1..t.len() - 1].replace("''", "'").trim().to_string();
         }
     }
     t.to_string()
@@ -1588,6 +1593,19 @@ Note LEFT OF Alice: yo
             (g.edges[0].from.as_str(), g.edges[0].to.as_str()),
             ("A", "B")
         );
+    }
+
+    #[test]
+    fn doubled_quotes_in_quoted_labels_collapse_to_one() {
+        // `""` inside a double-quoted label is one literal quote.
+        let Diagram::Flowchart(g) = parse_mermaid("flowchart LR\nA[\"a\"\";b\"] --> B\n") else {
+            panic!("expected flowchart");
+        };
+        assert_eq!(node(&g, "A").label, "a\";b");
+        assert_eq!(g.edges.len(), 1);
+        // Same rule for single-quoted labels (cleaning level).
+        assert_eq!(clean_label("'a'';b'"), "a';b");
+        assert_eq!(clean_label("\"a\"\"b\""), "a\"b");
     }
 
     #[test]

@@ -784,8 +784,14 @@ fn execute_steps(steps: &[RunStep], file_str: &str, exe_str: &str, ctx: &StepCtx
             }
         };
 
-        let _ = tx.send(RunEvent::StepStarted(step.label.clone()));
-
+        // `StepStarted` is emitted only AFTER the stdin/master and
+        // child slots are stored below (readers spawn right after
+        // the emission), so a UI reacting to it can immediately
+        // `write_stdin`/`resize_pty` instead of racing the spawn
+        // window; no `Line` can precede it either, because output
+        // readers start after the emission. A failed spawn
+        // therefore yields `Failed` with no `StepStarted` (same as
+        // the tool-not-found path above).
         if stop_requested.load(Ordering::SeqCst) {
             let _ = tx.send(RunEvent::Finished(None));
             return;
@@ -798,8 +804,10 @@ fn execute_steps(steps: &[RunStep], file_str: &str, exe_str: &str, ctx: &StepCtx
 
         let mut running_child: RunningChild;
         let stdin_handle: Option<StdinWriter>;
-        let out_handle: Option<thread::JoinHandle<()>>;
-        let err_handle: Option<thread::JoinHandle<()>>;
+        // Reader sources are collected here and spawned only after
+        // the slot stores + `StepStarted` emission below, so no
+        // output `Line` can overtake `StepStarted`.
+        let mut reader_sources: Vec<(Box<dyn Read + Send>, OutStream)> = Vec::new();
 
         if use_pty {
             let size = pty_size.expect("use_pty checked pty_size.is_some()");
@@ -869,8 +877,7 @@ fn execute_steps(steps: &[RunStep], file_str: &str, exe_str: &str, ctx: &StepCtx
             stdin_handle = Some(StdinWriter::Pty(pty_writer));
             // Merged stream: all PTY output is reported as Stdout;
             // the stdout/stderr distinction does not exist under a PTY.
-            out_handle = Some(spawn_reader(pty_reader, OutStream::Stdout, tx.clone()));
-            err_handle = None;
+            reader_sources.push((pty_reader, OutStream::Stdout));
         } else {
             let mut cmd = Command::new(&resolved);
             cmd.args(&args)
@@ -891,8 +898,12 @@ fn execute_steps(steps: &[RunStep], file_str: &str, exe_str: &str, ctx: &StepCtx
             let piped_stdin = child.stdin.take();
             running_child = RunningChild::Piped(child);
             stdin_handle = piped_stdin.map(StdinWriter::Pipe);
-            out_handle = stdout_pipe.map(|s| spawn_reader(s, OutStream::Stdout, tx.clone()));
-            err_handle = stderr_pipe.map(|s| spawn_reader(s, OutStream::Stderr, tx.clone()));
+            if let Some(s) = stdout_pipe {
+                reader_sources.push((Box::new(s), OutStream::Stdout));
+            }
+            if let Some(s) = stderr_pipe {
+                reader_sources.push((Box::new(s), OutStream::Stderr));
+            }
         }
 
         // Lock ordering: stdin-slot, child-slot and PTY-master locks
@@ -910,6 +921,14 @@ fn execute_steps(steps: &[RunStep], file_str: &str, exe_str: &str, ctx: &StepCtx
                 Err(poisoned) => poisoned.into_inner(),
             };
             *guard = Some(running_child);
+        }
+
+        // Slots are stored: announce the step, then start the
+        // output readers (see the `StepStarted` note above).
+        let _ = tx.send(RunEvent::StepStarted(step.label.clone()));
+        let mut reader_handles: Vec<thread::JoinHandle<()>> = Vec::new();
+        for (source, stream) in reader_sources {
+            reader_handles.push(spawn_reader(source, stream, tx.clone()));
         }
 
         // Poll try_wait so stop() can kill the child via the shared slot
@@ -993,10 +1012,7 @@ fn execute_steps(steps: &[RunStep], file_str: &str, exe_str: &str, ctx: &StepCtx
         clear_stdin_slot(stdin_slot);
         clear_pty_master_slot(pty_master_slot);
 
-        if let Some(h) = out_handle {
-            let _ = h.join();
-        }
-        if let Some(h) = err_handle {
+        for h in reader_handles {
             let _ = h.join();
         }
         {
@@ -1333,8 +1349,8 @@ mod tests {
         }
     }
 
-    /// `StepStarted` is sent just before spawn, so the stdin slot is
-    /// populated a moment later; retry the first write on
+    /// `StepStarted` is sent after the stdin slot is stored, but a
+    /// test may write before consuming it; retry the first write on
     /// "not running" until it lands (bounded, never hangs).
     fn write_stdin_ready(handle: &RunHandle, line: &str) {
         let deadline = Instant::now() + Duration::from_secs(10);

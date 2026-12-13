@@ -711,6 +711,14 @@ pub enum ReaderState {
         /// landed yet. Rendered by the single app-level PDF worker;
         /// this session never holds a worker sender.
         pending: HashSet<u32>,
+        /// Page whose render failure raised the current error
+        /// banner (`reader_page_error`); `None` until a failure, and
+        /// cleared on a successful current-page render, a Retry, or
+        /// a turn to a cached page. Lets the poll-arm ensure
+        /// re-enqueue a DIFFERENT target page while a stale banner
+        /// is still up (the banner only blocks its own page, whose
+        /// Retry owns re-enqueueing).
+        failed_page: Option<u32>,
     },
     Docx {
         path: PathBuf,
@@ -1745,6 +1753,8 @@ impl FileManagerApp {
             }
             Err(err) => {
                 self.git_diff_text.clear();
+                // Error and notice never co-display.
+                self.git_notice = None;
                 self.git_error = Some(format!("diff-nya nggak bisa dimuat: {err}"));
             }
         }
@@ -1800,15 +1810,22 @@ impl FileManagerApp {
         }
         self.git_notice = None;
         self.git_error = None;
-        match commit_staged(&info.root, &self.git_commit_msg) {
+        // The gate above trims for enablement; pass the trimmed
+        // subject so padding is not committed verbatim. The draft
+        // itself stays untouched on failure (only success clears).
+        match commit_staged(&info.root, self.git_commit_msg.trim()) {
             Ok(summary) => {
                 self.git_commit_msg.clear();
                 self.refresh_git_data();
-                self.git_notice = Some(if summary.is_empty() {
-                    "Commit berhasil, ya.".to_string()
-                } else {
-                    summary
-                });
+                // A refresh failure wins: never co-display the
+                // success notice beside a fresh `git_error`.
+                if self.git_error.is_none() {
+                    self.git_notice = Some(if summary.is_empty() {
+                        "Commit berhasil, ya.".to_string()
+                    } else {
+                        summary
+                    });
+                }
             }
             Err(err) => {
                 self.git_error = Some(format!("Commit gagal, ya.\nDetail: {err}"));
@@ -2316,6 +2333,22 @@ impl FileManagerApp {
         if pressed_outside {
             self.terminal_capture = None;
             return;
+        }
+        // Double-send guard: surrender egui focus from whichever
+        // widget holds it, on EVERY captured frame, before
+        // forwarding. Without this a still-focused TextEdit would
+        // process the same keystrokes during render (egui's
+        // SurrenderFocusOn::Clicks only saves ordinary
+        // click-release entries — press-drag-out/long-press entry
+        // has no qualifying click, and a compile-error-line click
+        // re-requests editor focus via `place_editor_cursor`).
+        // Frame order in `update()` is forwarding (here,
+        // pre-render) → renders (a render-phase widget such as the
+        // editor may request focus again) → next frame forwarding
+        // surrenders before that widget's render-phase event
+        // processing, so capture always wins the keystrokes.
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
         }
         let events = ctx.input(|input| input.events.clone());
         for event in &events {
@@ -4081,6 +4114,7 @@ impl FileManagerApp {
                 cache,
                 cache_order,
                 pending,
+                failed_page,
             } => {
                 // Drain the single worker into the app buffer, then
                 // take this session's results out of it (other tabs'
@@ -4127,6 +4161,7 @@ impl FileManagerApp {
                             );
                             if is_current {
                                 *displayed_page = Some(result_page);
+                                *failed_page = None;
                                 self.reader_page_error = None;
                                 self.pdf_prefetch_neighbors(
                                     pdf_path,
@@ -4149,6 +4184,7 @@ impl FileManagerApp {
                                 if let Some(shown) = *displayed_page {
                                     *page = shown;
                                 }
+                                *failed_page = Some(result_page);
                                 self.reader_page_error =
                                     Some(wrap_reader_error(ReaderKind::Pdf, &err));
                             }
@@ -4160,11 +4196,17 @@ impl FileManagerApp {
                 // collapse dropped (Dropped notice above), lost
                 // buffer entries, and bounded-queue `Full` deferrals.
                 // Runs after result processing, so a failure landing
-                // this frame sets the banner and blocks the ensure —
-                // the Retry button owns re-enqueueing after failures.
+                // this frame sets the banner and blocks the ensure
+                // FOR THE FAILED PAGE — the Retry button owns
+                // re-enqueueing that page. A stale banner must not
+                // strand a different target page (turn away and back
+                // before the worker drains left it pending but never
+                // re-enqueued, with Retry hidden behind a shown
+                // page), so the ensure also runs when the target
+                // differs from `failed_page`.
                 if !cache.contains_key(page)
                     && !self.pdf_inflight_contains(pdf_path, *page)
-                    && self.reader_page_error.is_none()
+                    && (self.reader_page_error.is_none() || *failed_page != Some(*page))
                 {
                     pending.insert(*page);
                     self.request_pdf_page(pdf_path, *page, false);
@@ -4748,18 +4790,29 @@ impl FileManagerApp {
                                 ui.label("Running…");
                             }
                             if run_capture_active {
-                                if ui
-                                    .add(egui::Button::new("Terminal capture").selected(true))
-                                    .clicked()
-                                {
+                                // Piped runs have no line discipline:
+                                // Ctrl+C arrives as a plain 0x03 byte,
+                                // so say so instead of implying a
+                                // working interrupt (PTY runs/shell
+                                // are unaffected).
+                                let (chip, hint) = if run_used_pty {
+                                    (
+                                        "Terminal capture",
+                                        "capture \u{2014} klik di luar untuk keluar",
+                                    )
+                                } else {
+                                    (
+                                        "Terminal capture (pipe)",
+                                        "capture (pipe) \u{2014} Ctrl+C tidak berlaku di mode pipe; klik di luar untuk keluar",
+                                    )
+                                };
+                                if ui.add(egui::Button::new(chip).selected(true)).clicked() {
                                     run_capture_off = true;
                                 }
                                 ui.label(
-                                    egui::RichText::new(
-                                        "capture \u{2014} klik di luar untuk keluar",
-                                    )
-                                    .small()
-                                    .color(egui::Color32::from_rgb(70, 120, 200)),
+                                    egui::RichText::new(hint)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(70, 120, 200)),
                                 );
                             }
                             if is_running && ui.button("Stop").clicked() {
@@ -6955,10 +7008,12 @@ impl FileManagerApp {
                 page,
                 pages,
                 pending,
+                failed_page,
                 ..
             } = &mut state
             {
                 if *page >= 1 && *page <= *pages {
+                    *failed_page = None;
                     self.reader_page_error = None;
                     pending.insert(*page);
                     self.request_pdf_page(path, *page, false);
@@ -6978,6 +7033,7 @@ impl FileManagerApp {
                 displayed_page,
                 cache,
                 pending,
+                failed_page,
                 ..
             } = &mut state
             {
@@ -6985,6 +7041,7 @@ impl FileManagerApp {
                     *page = target;
                     if cache.contains_key(&target) {
                         *displayed_page = Some(target);
+                        *failed_page = None;
                         self.reader_page_error = None;
                         self.pdf_prefetch_neighbors(path, *pages, target, cache, pending);
                     } else if !pending.contains(&target) {
@@ -9566,10 +9623,11 @@ fn stdin_submit_allowed(running: bool, stdin_closed: bool) -> bool {
 /// On success the draft is cleared and a blue-gray `> …` echo
 /// line is appended (distinct from program stdout). On write
 /// error the draft is KEPT and a dim-red `[stdin] …` line is
-/// appended: this covers the core's StepStarted-vs-stdin-slot
-/// startup race, where an early Enter can Err "program is not
-/// running" while the program is in fact starting, so the user
-/// can simply press Enter again. Returns whether the draft was
+/// appended: an early Enter can still Err "program is not
+/// running" while the program is in fact starting (the core now
+/// stores its stdin slot before announcing `StepStarted`, but UI
+/// state can lag a frame), so the user can simply press Enter
+/// again. Returns whether the draft was
 /// sent. No-op (no line, draft kept) when not allowed.
 fn submit_stdin_draft(state: &mut RunUiState) -> bool {
     submit_stdin_draft_echo(state, ">")
@@ -9780,6 +9838,7 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     cache: HashMap::new(),
                     cache_order: VecDeque::new(),
                     pending,
+                    failed_page: None,
                 }
             }
             Err(err) => ReaderState::Error {
@@ -10509,6 +10568,12 @@ fn archive_temp_retry_candidate(dir: &Path, attempt: u64) -> PathBuf {
 /// attempts collide, `Err`.
 fn create_archive_temp_dir(dir: &Path) -> Result<PathBuf, String> {
     if let Some(parent) = dir.parent() {
+        // Never follow a symlinked shared parent: creating the
+        // leaf through it would extract into wherever it points.
+        if parent.is_symlink() {
+            return Err(format!("{}: parent is a symlink", parent.display()));
+        }
+        let parent_existed = parent.exists();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -10522,6 +10587,16 @@ fn create_archive_temp_dir(dir: &Path) -> Result<PathBuf, String> {
         {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+        #[cfg(unix)]
+        if parent_existed {
+            // Best-effort tightening of a pre-existing parent
+            // (a freshly created one already got 0o700 above):
+            // a failure here (e.g. owned by another user) is
+            // ignored — the leaf itself is still created 0o700
+            // and never reused, which is the load-bearing part.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
     let mut last_err: Option<std::io::Error> = None;
@@ -11301,18 +11376,24 @@ impl MdBuilder {
         }
     }
 
-    /// Push a finished block into the current destination: innermost
-    /// blockquote, else the deepest open list item, else the root.
+    /// Push a finished block into the current destination: the
+    /// deepest open list item first (even inside a blockquote —
+    /// the finished list is what the quote wraps at its close),
+    /// else the innermost blockquote, else the root. Item-first
+    /// applies to EVERY block kind, matching `flush_para`:
+    /// quote-first here stranded non-paragraph blocks (fenced
+    /// code, nested lists) in the quote's list, ahead of the List
+    /// they belong to.
     fn dest_push(&mut self, block: MdBlock) {
-        if let Some(quote) = self.quote_stack.last_mut() {
-            quote.push(block);
-        } else if let Some(item) = self
+        if let Some(item) = self
             .item_stack
             .iter_mut()
             .rev()
             .find_map(|pending| pending.as_mut())
         {
             item.body.push(block);
+        } else if let Some(quote) = self.quote_stack.last_mut() {
+            quote.push(block);
         } else {
             self.root.push(block);
         }
@@ -12910,6 +12991,45 @@ mod tests {
     }
 
     #[test]
+    fn md_quoted_list_item_code_block_stays_in_item_body_in_order() {
+        // F: a fenced code block inside a quoted list item must land
+        // in the item body (between its paragraphs), not in the
+        // quote's block list before the finished List.
+        let md = "> - one\n>\n>   ```\n>   code\n>   ```\n>\n>   second\n";
+        let blocks = build_markdown_blocks(md, Path::new("/tmp/docs"));
+        let joined = |segs: &[InlineSeg]| segs.iter().map(|s| s.text.as_str()).collect::<String>();
+        assert_eq!(blocks.len(), 1, "one top-level block");
+        match &blocks[0] {
+            MdBlock::BlockQuote { blocks } => {
+                assert_eq!(blocks.len(), 1, "only the finished List in the quote");
+                match &blocks[0] {
+                    MdBlock::List { items } => {
+                        assert_eq!(items.len(), 1);
+                        let kinds: Vec<&str> = items[0]
+                            .body
+                            .iter()
+                            .map(|block| match block {
+                                MdBlock::Paragraph { .. } => "paragraph",
+                                MdBlock::Code { .. } => "code",
+                                _ => "other",
+                            })
+                            .collect();
+                        assert_eq!(kinds, ["paragraph", "code", "paragraph"]);
+                        match &items[0].body[2] {
+                            MdBlock::Paragraph { segments, .. } => {
+                                assert!(joined(segments).contains("second"));
+                            }
+                            _ => panic!("expected second paragraph in item body"),
+                        }
+                    }
+                    _ => panic!("expected list inside blockquote"),
+                }
+            }
+            _ => panic!("expected blockquote"),
+        }
+    }
+
+    #[test]
     fn md_list_item_body_keeps_source_order() {
         let md = "- first\n\n  ```\n  code\n  ```\n\n  second\n";
         let blocks = build_markdown_blocks(md, Path::new("/tmp/docs"));
@@ -13296,6 +13416,7 @@ mod tests {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             pending: HashSet::new(),
+            failed_page: None,
         };
         assert!(!reader_blocks_app_close(std::slice::from_ref(&pdf)));
         let error = ReaderState::Error {
@@ -13738,6 +13859,7 @@ mod tests {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             pending: HashSet::new(),
+            failed_page: None,
         };
         assert!(retarget_reader_path(
             &mut pdf,
@@ -15555,6 +15677,55 @@ mod tests {
             "shared parent must be created 0700"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_archive_temp_dir_existing_parent_chmodded_0700_and_symlink_parent_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+        let stamp = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        );
+        // Existing parent with loose mode is tightened best-effort.
+        let root = std::env::temp_dir().join(format!("folder-ui-archive-parent2-{stamp}"));
+        let parent = root.join("folder-archive-open");
+        std::fs::create_dir_all(&parent).expect("temp parent");
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755))
+            .expect("loosen parent");
+        let leaf = parent.join("abc-1");
+        let created = create_archive_temp_dir(&leaf).expect("create leaf under existing parent");
+        assert_eq!(created, leaf);
+        assert_eq!(
+            std::fs::metadata(&parent)
+                .expect("parent metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "existing parent must be tightened to 0700"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A symlinked parent is refused outright (never followed).
+        let root2 = std::env::temp_dir().join(format!("folder-ui-archive-parent3-{stamp}"));
+        let real = root2.join("real");
+        std::fs::create_dir_all(&real).expect("real dir");
+        let link_parent = root2.join("folder-archive-open");
+        std::os::unix::fs::symlink(&real, &link_parent).expect("symlink parent");
+        assert!(
+            create_archive_temp_dir(&link_parent.join("abc-1")).is_err(),
+            "symlink parent must Err"
+        );
+        assert!(
+            !real.join("abc-1").exists(),
+            "nothing may be created through the symlink"
+        );
+        let _ = std::fs::remove_dir_all(&root2);
     }
 
     #[test]
