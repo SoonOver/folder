@@ -69,12 +69,44 @@ const RUN_OUTPUT_MAX_LINES: usize = 5_000;
 const RUN_OUTPUT_DISPLAY_MAX_LINES: usize = 300;
 /// Height (px) reserved below the editor for the run output panel
 /// (header + note + the scrolling line area itself).
-const RUN_OUTPUT_PANEL_HEIGHT: f32 = 200.0;
+const RUN_OUTPUT_PANEL_HEIGHT: f32 = 232.0;
 
-/// One stored output line: `(Some(Stdout/Stderr), text)` for program
-/// output, `(None, text)` for a dim step marker (`[rustc]` etc.),
-/// rendered dim gray instead of a stream color.
-type RunOutputLine = (Option<OutStream>, String);
+/// What sort of run-panel line this is. Program stdout/stderr keep
+/// their stream colors; `Marker` is a dim step label (`[rustc]`
+/// etc.); `InputEcho` is a blue-gray `> …` copy of a line the user
+/// sent to stdin (never confusable with program stdout) and
+/// `InputError` a dim-red `[stdin] …` submit failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunLineKind {
+    Marker,
+    Stdout,
+    Stderr,
+    InputEcho,
+    InputError,
+}
+
+impl From<OutStream> for RunLineKind {
+    fn from(stream: OutStream) -> Self {
+        match stream {
+            OutStream::Stdout => RunLineKind::Stdout,
+            OutStream::Stderr => RunLineKind::Stderr,
+        }
+    }
+}
+
+/// Display color for a run-panel line kind (see [`RunLineKind`]).
+fn run_line_color(kind: RunLineKind) -> egui::Color32 {
+    match kind {
+        RunLineKind::Marker => egui::Color32::GRAY,
+        RunLineKind::Stdout => egui::Color32::LIGHT_GRAY,
+        RunLineKind::Stderr => egui::Color32::from_rgb(255, 120, 120),
+        RunLineKind::InputEcho => egui::Color32::from_rgb(120, 170, 220),
+        RunLineKind::InputError => egui::Color32::from_rgb(210, 90, 90),
+    }
+}
+
+/// One stored output line: `(kind, text)`.
+type RunOutputLine = (RunLineKind, String);
 
 /// App-level run state for the Reader's Run panel. `handle` is `None`
 /// only for a synthetic failed-start state (so a `runner::start` error
@@ -90,6 +122,13 @@ pub(crate) struct RunUiState {
     /// Set by polling when new lines landed, so the panel sticks to
     /// the bottom for that frame even if the run just finished.
     output_changed: bool,
+    /// Unsent stdin draft shown in the run panel's input row.
+    input_draft: String,
+    /// `true` once stdin was closed (EOF button or a terminal
+    /// event): the input row and EOF button stay disabled for the
+    /// rest of this run; a new run starts a fresh state with
+    /// `false`.
+    stdin_closed: bool,
 }
 
 /// Loads JetBrains Mono from a system font path and points both the
@@ -516,6 +555,9 @@ pub struct FileManagerApp {
     /// Same previous-frame pattern for the Reader's text editor, so
     /// Backspace/Delete/Ctrl+letter shortcuts stay inert while typing.
     reader_has_focus: bool,
+    /// Same previous-frame pattern for the run panel's stdin input
+    /// row, so global shortcuts stay inert while typing there.
+    run_input_has_focus: bool,
     /// Dialog awaiting input/confirmation while this is `Some(..)`.
     pending_op: Option<PendingOp>,
     /// Last rejected name-prompt attempt, shown inside the prompt dialog.
@@ -582,6 +624,7 @@ impl Default for FileManagerApp {
             path_has_focus: false,
             search_has_focus: false,
             reader_has_focus: false,
+            run_input_has_focus: false,
             pending_op: None,
             name_prompt_error: None,
             reader_request: None,
@@ -842,13 +885,24 @@ impl FileManagerApp {
                     | Some(ReaderState::Csv { .. })
                     | Some(ReaderState::Xlsx { .. })
             );
-        if ctrl_l && !reader_focus {
+        // Typing in the run panel's stdin row must not trigger the
+        // global shortcuts below (same previous-frame guard as the
+        // path/search/reader fields). Ctrl+S intentionally keeps
+        // working there: its handler lives in the Text reader arm
+        // and saving the code buffer while answering a prompt is
+        // desirable; only the handlers here are suppressed.
+        let run_input_focus = self.run_input_has_focus
+            && self
+                .run_state
+                .as_ref()
+                .is_some_and(|run| stdin_submit_allowed(run.running, run.stdin_closed));
+        if ctrl_l && !reader_focus && !run_input_focus {
             self.path_focus = true;
         }
-        if ctrl_f && !reader_focus {
+        if ctrl_f && !reader_focus && !run_input_focus {
             self.search_focus = true;
         }
-        if ctrl_h && !reader_focus {
+        if ctrl_h && !reader_focus && !run_input_focus {
             self.show_hidden = !self.show_hidden;
             self.refresh();
         }
@@ -856,6 +910,7 @@ impl FileManagerApp {
             && !self.path_has_focus
             && !self.search_has_focus
             && !reader_focus
+            && !run_input_focus
             && !matches!(self.pending_op, Some(PendingOp::NamePrompt { .. }))
         {
             if self.navigator.current.parent().is_some() {
@@ -871,6 +926,7 @@ impl FileManagerApp {
             && !self.path_has_focus
             && !self.search_has_focus
             && !reader_focus
+            && !run_input_focus
             && self.pending_op.is_none()
             && !self.global_results_active()
         {
@@ -2272,6 +2328,7 @@ impl FileManagerApp {
         let mut confirm_action = ConfirmAction::None;
         let mut dirty_close_attempted = false;
         let mut reader_editor_focus = false;
+        let mut run_input_focus = false;
         let mut window = egui::Window::new(title)
             .open(&mut open)
             .default_size([760.0, 560.0]);
@@ -2539,18 +2596,13 @@ impl FileManagerApp {
                             }
                         }
                     });
-                    ui.label(
-                        egui::RichText::new("No stdin support")
-                            .small()
-                            .color(egui::Color32::GRAY),
-                    );
                     let stick_to_bottom = run_ui
                         .as_ref()
                         .is_some_and(|run| run.running || run.output_changed);
                     egui::ScrollArea::vertical()
                         .id_salt("reader-run-output")
                         .auto_shrink([false, false])
-                        .max_height(RUN_OUTPUT_PANEL_HEIGHT - 50.0)
+                        .max_height(RUN_OUTPUT_PANEL_HEIGHT - 84.0)
                         .show(ui, |ui| {
                             let mut last_response = None;
                             if let Some(run) = run_ui.as_ref() {
@@ -2567,14 +2619,8 @@ impl FileManagerApp {
                                         .color(egui::Color32::GRAY),
                                     );
                                 }
-                                for (stream, text) in &run.lines[hidden..] {
-                                    let color = match stream {
-                                        None => egui::Color32::GRAY,
-                                        Some(OutStream::Stdout) => egui::Color32::LIGHT_GRAY,
-                                        Some(OutStream::Stderr) => {
-                                            egui::Color32::from_rgb(255, 120, 120)
-                                        }
-                                    };
+                                for (kind, text) in &run.lines[hidden..] {
+                                    let color = run_line_color(*kind);
                                     let shown = if text.is_empty() { " " } else { text };
                                     last_response = Some(
                                         ui.add(
@@ -2594,6 +2640,53 @@ impl FileManagerApp {
                         });
                     if let Some(run) = run_ui.as_mut() {
                         run.output_changed = false;
+                    }
+                    // Stdin input row, below the output scroll area.
+                    // Enter (singleline lost-focus, as elsewhere) or
+                    // Kirim submits through `submit_stdin_draft`;
+                    // EOF closes the child's stdin for this run.
+                    // Submits happen after the scroll area above, so
+                    // the echo/error line they append sticks to the
+                    // bottom via `output_changed` on the next frame.
+                    if let Some(run) = run_ui.as_mut() {
+                        let enabled = stdin_submit_allowed(run.running, run.stdin_closed);
+                        let hint = if !run.running {
+                            "Jalankan program dulu untuk memberi input"
+                        } else if run.stdin_closed {
+                            "Input ditutup (EOF)"
+                        } else {
+                            "Ketik input, Enter untuk kirim"
+                        };
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 130.0).max(120.0);
+                            let response = ui.add_enabled(
+                                enabled,
+                                egui::TextEdit::singleline(&mut run.input_draft)
+                                    .hint_text(hint)
+                                    .desired_width(width),
+                            );
+                            run_input_focus = response.has_focus();
+                            let enter_pressed = response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let send_clicked = ui
+                                .add_enabled(enabled, egui::Button::new("Kirim"))
+                                .clicked();
+                            let eof_clicked =
+                                ui.add_enabled(enabled, egui::Button::new("EOF")).clicked();
+                            if eof_clicked {
+                                close_run_stdin(run);
+                            } else if enter_pressed || send_clicked {
+                                submit_stdin_draft(run);
+                                // A singleline Enter drops focus;
+                                // keep typing into the row so the
+                                // next line can be answered right
+                                // away (also after a kept-draft Err).
+                                if stdin_submit_allowed(run.running, run.stdin_closed) {
+                                    response.request_focus();
+                                    run_input_focus = true;
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -3878,6 +3971,7 @@ impl FileManagerApp {
             }
         });
         self.reader_has_focus = reader_editor_focus;
+        self.run_input_has_focus = run_input_focus;
         if run_clicked {
             // Run was clicked in the toolbar; the actual start happens
             // here (outside the window closure) so it can use `self`
@@ -3955,6 +4049,8 @@ impl FileManagerApp {
                                             status: None,
                                             failed: false,
                                             output_changed: false,
+                                            input_draft: String::new(),
+                                            stdin_closed: false,
                                         });
                                     }
                                     Err(err) => {
@@ -5750,10 +5846,10 @@ fn format_run_start_error(err: &str) -> String {
 fn failed_run_ui(message: &str) -> RunUiState {
     let mut lines: Vec<RunOutputLine> = message
         .lines()
-        .map(|line| (Some(OutStream::Stderr), line.to_string()))
+        .map(|line| (RunLineKind::Stderr, line.to_string()))
         .collect();
     if lines.is_empty() {
-        lines.push((Some(OutStream::Stderr), message.to_string()));
+        lines.push((RunLineKind::Stderr, message.to_string()));
     }
     RunUiState {
         handle: None,
@@ -5762,7 +5858,73 @@ fn failed_run_ui(message: &str) -> RunUiState {
         status: Some("Failed".to_string()),
         failed: true,
         output_changed: true,
+        input_draft: String::new(),
+        stdin_closed: true,
     }
+}
+
+/// Whether stdin may be written to right now: the program is still
+/// running and its stdin has not been closed (EOF). Shared guard
+/// for the input row's enabled state, the Enter/Kirim submit, the
+/// EOF button, and the keyboard-focus suppression.
+fn stdin_submit_allowed(running: bool, stdin_closed: bool) -> bool {
+    running && !stdin_closed
+}
+
+/// Submit the current stdin draft (Enter key or Kirim button).
+/// On success the draft is cleared and a blue-gray `> …` echo
+/// line is appended (distinct from program stdout). On write
+/// error the draft is KEPT and a dim-red `[stdin] …` line is
+/// appended: this covers the core's StepStarted-vs-stdin-slot
+/// startup race, where an early Enter can Err "program is not
+/// running" while the program is in fact starting, so the user
+/// can simply press Enter again. Returns whether the draft was
+/// sent. No-op (no line, draft kept) when not allowed.
+fn submit_stdin_draft(state: &mut RunUiState) -> bool {
+    if !stdin_submit_allowed(state.running, state.stdin_closed) {
+        return false;
+    }
+    let result = match state.handle.as_ref() {
+        Some(handle) => handle.write_stdin(&state.input_draft),
+        None => Err("program is not running".to_string()),
+    };
+    match result {
+        Ok(()) => {
+            let draft = std::mem::take(&mut state.input_draft);
+            push_output_line(
+                &mut state.lines,
+                (RunLineKind::InputEcho, format!("> {draft}")),
+            );
+            state.output_changed = true;
+            true
+        }
+        Err(err) => {
+            push_output_line(
+                &mut state.lines,
+                (RunLineKind::InputError, format!("[stdin] {err}")),
+            );
+            state.output_changed = true;
+            false
+        }
+    }
+}
+
+/// Close the running program's stdin (EOF button): the child sees
+/// EOF and the input row stays disabled for the rest of the run.
+/// No-op when not allowed (not running / already closed).
+fn close_run_stdin(state: &mut RunUiState) {
+    if !stdin_submit_allowed(state.running, state.stdin_closed) {
+        return;
+    }
+    if let Some(handle) = state.handle.as_ref() {
+        handle.close_stdin();
+    }
+    state.stdin_closed = true;
+    push_output_line(
+        &mut state.lines,
+        (RunLineKind::Marker, "[stdin] EOF".to_string()),
+    );
+    state.output_changed = true;
 }
 
 /// Drain pending runner events into `state` (called once per frame
@@ -5786,20 +5948,25 @@ fn poll_run_ui(state: &mut RunUiState, ctx: &egui::Context) {
     for event in events {
         match event {
             RunEvent::StepStarted(label) => {
-                push_output_line(&mut state.lines, (None, format!("[{label}]")));
+                push_output_line(
+                    &mut state.lines,
+                    (RunLineKind::Marker, format!("[{label}]")),
+                );
                 state.output_changed = true;
             }
             RunEvent::Line(stream, text) => {
-                push_output_line(&mut state.lines, (Some(stream), text));
+                push_output_line(&mut state.lines, (RunLineKind::from(stream), text));
                 state.output_changed = true;
             }
             RunEvent::Finished(code) => {
                 state.running = false;
+                state.stdin_closed = true;
                 state.failed = false;
                 state.status = Some(finished_status_text(code));
             }
             RunEvent::Failed(msg) => {
                 state.running = false;
+                state.stdin_closed = true;
                 state.failed = true;
                 state.status = Some(failed_status_text(&msg));
             }
@@ -5809,6 +5976,7 @@ fn poll_run_ui(state: &mut RunUiState, ctx: &egui::Context) {
         // The runner thread is gone without a terminal event (should
         // not happen — the core always sends one); don't spin forever.
         state.running = false;
+        state.stdin_closed = true;
         state.status = Some(finished_status_text(None));
     }
     if state.running {
@@ -9130,7 +9298,7 @@ mod tests {
     fn push_output_line_caps_at_max_and_drops_oldest() {
         let mut lines: Vec<RunOutputLine> = Vec::new();
         for i in 0..(RUN_OUTPUT_MAX_LINES + 3) {
-            push_output_line(&mut lines, (Some(OutStream::Stdout), i.to_string()));
+            push_output_line(&mut lines, (RunLineKind::Stdout, i.to_string()));
         }
         assert_eq!(lines.len(), RUN_OUTPUT_MAX_LINES);
         assert_eq!(lines.first().map(|(_, t)| t.as_str()), Some("3"));
@@ -9157,7 +9325,73 @@ mod tests {
         assert!(failed
             .lines
             .iter()
-            .all(|(stream, _)| *stream == Some(OutStream::Stderr)));
+            .all(|(kind, _)| *kind == RunLineKind::Stderr));
+    }
+
+    #[test]
+    fn stdin_submit_allowed_truth_table() {
+        assert!(stdin_submit_allowed(true, false));
+        assert!(!stdin_submit_allowed(true, true));
+        assert!(!stdin_submit_allowed(false, false));
+        assert!(!stdin_submit_allowed(false, true));
+    }
+
+    #[test]
+    fn stdin_draft_submit_and_eof_guards_without_handle() {
+        // Synthetic state (no spawned program): running but no
+        // handle exercises the not-running Err path — draft kept,
+        // dim-red error line appended.
+        let mut state = RunUiState {
+            handle: None,
+            lines: Vec::new(),
+            running: true,
+            status: None,
+            failed: false,
+            output_changed: false,
+            input_draft: "halo".to_string(),
+            stdin_closed: false,
+        };
+        assert!(!submit_stdin_draft(&mut state));
+        assert_eq!(state.input_draft, "halo");
+        assert_eq!(state.lines.len(), 1);
+        assert_eq!(state.lines[0].0, RunLineKind::InputError);
+        assert!(state.output_changed);
+
+        // EOF closes stdin for this run and marks the panel.
+        close_run_stdin(&mut state);
+        assert!(state.stdin_closed);
+        assert_eq!(state.lines[1].0, RunLineKind::Marker);
+
+        // Once closed, submit/EOF are no-ops: draft kept, no lines.
+        let line_count = state.lines.len();
+        assert!(!submit_stdin_draft(&mut state));
+        close_run_stdin(&mut state);
+        assert_eq!(state.input_draft, "halo");
+        assert_eq!(state.lines.len(), line_count);
+
+        // Terminal state likewise refuses submit/EOF.
+        state.running = false;
+        state.stdin_closed = false;
+        assert!(!submit_stdin_draft(&mut state));
+        close_run_stdin(&mut state);
+        assert!(!state.stdin_closed);
+        assert_eq!(state.lines.len(), line_count);
+    }
+
+    #[test]
+    fn run_line_echo_and_error_colors_differ_from_streams() {
+        assert_ne!(
+            run_line_color(RunLineKind::InputEcho),
+            run_line_color(RunLineKind::Stdout)
+        );
+        assert_ne!(
+            run_line_color(RunLineKind::InputError),
+            run_line_color(RunLineKind::Stderr)
+        );
+        assert_ne!(
+            run_line_color(RunLineKind::InputError),
+            run_line_color(RunLineKind::Marker)
+        );
     }
 
     #[test]
