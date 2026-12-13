@@ -5,8 +5,10 @@
 //! names against path traversal before writing anything, and never uses
 //! `tar::Archive::unpack` (entries are copied manually).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 
@@ -437,6 +439,231 @@ fn extract_tar_entry(
     ))
 }
 
+/// Planned top-level entry names for [`compress_to_zip`]: each source
+/// contributes its `file_name` as the root prefix (a single dir source
+/// keeps its name as root, a file its name, multi-sources each their
+/// name with subtrees under it). Pure (no IO beyond nothing): rejects
+/// an empty source list, sources without a normal file name (`/`,
+/// `.`, `..` cannot occur from a `file_name`), and duplicate top-level
+/// names (exact match) before anything is written.
+pub fn planned_entry_names(sources: &[PathBuf]) -> Result<Vec<(PathBuf, String)>, String> {
+    if sources.is_empty() {
+        return Err("compress: no sources given".to_string());
+    }
+    let mut planned: Vec<(PathBuf, String)> = Vec::with_capacity(sources.len());
+    for source in sources {
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty() && n != "." && n != "..")
+            .ok_or_else(|| format!("compress: {} has no usable file name", source.display()))?;
+        if planned.iter().any(|(_, existing)| *existing == name) {
+            return Err(format!(
+                "compress: duplicate entry name {name:?} (from {}); rename one first",
+                source.display()
+            ));
+        }
+        planned.push((source.clone(), name));
+    }
+    Ok(planned)
+}
+
+/// One walked node destined for the zip: source path, zip entry name
+/// (unix `/` separators, dirs end with `/`), kind, unix mode.
+struct CompressItem {
+    path: PathBuf,
+    entry_name: String,
+    is_dir: bool,
+    mode: u32,
+}
+
+fn collect_compress_items(
+    path: &Path,
+    entry_name: &str,
+    out: &mut Vec<CompressItem>,
+) -> Result<(), String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| format!("compress: {}: {e}", path.display()))?;
+    let file_type = metadata.file_type();
+    if file_type.is_symlink() {
+        return Err(format!(
+            "compress: refusing to archive symlink {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    let mode = metadata.permissions().mode();
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    if file_type.is_dir() {
+        out.push(CompressItem {
+            path: path.to_path_buf(),
+            entry_name: format!("{entry_name}/"),
+            is_dir: true,
+            mode,
+        });
+        // Deterministic order: sort children by file name.
+        let mut children: Vec<PathBuf> = Vec::new();
+        let read_dir =
+            fs::read_dir(path).map_err(|e| format!("compress: {}: {e}", path.display()))?;
+        for child in read_dir {
+            let child = child.map_err(|e| format!("compress: {}: {e}", path.display()))?;
+            children.push(child.path());
+        }
+        children.sort_by_key(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
+        for child in children {
+            let child_name = child
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            collect_compress_items(&child, &format!("{entry_name}/{child_name}"), out)?;
+        }
+        Ok(())
+    } else if file_type.is_file() {
+        out.push(CompressItem {
+            path: path.to_path_buf(),
+            entry_name: entry_name.to_string(),
+            is_dir: false,
+            mode,
+        });
+        Ok(())
+    } else {
+        Err(format!(
+            "compress: {} is neither a regular file nor a directory",
+            path.display()
+        ))
+    }
+}
+
+/// Compress `sources` into a new zip at `dest` (zip-only).
+///
+/// Semantics: `dest` must not exist and its parent must exist (both
+/// checked up front, before any walking). Entry names come from
+/// [`planned_entry_names`]; dirs recurse in sorted order and are
+/// stored as entries (empty dirs preserved) with unix permissions
+/// from the source metadata. A symlink anywhere (source itself or a
+/// member) aborts with an `Err` naming the path. The zip is written
+/// to a fresh temp file next to `dest` and renamed into place only
+/// on success; on any error the temp is deleted and `dest` is left
+/// untouched (never created).
+pub fn compress_to_zip(sources: &[PathBuf], dest: &Path) -> Result<(), String> {
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(format!(
+            "compress: destination already exists: {}",
+            dest.display()
+        ));
+    }
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    if !parent.is_dir() {
+        return Err(format!(
+            "compress: destination folder does not exist: {}",
+            parent.display()
+        ));
+    }
+    let planned = planned_entry_names(sources)?;
+    let mut items: Vec<CompressItem> = Vec::new();
+    for (source, top_name) in &planned {
+        collect_compress_items(source, top_name, &mut items)?;
+    }
+    // Fresh temp next to dest (create_new), like csv_model's save.
+    let dest_name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let mut temp_path = PathBuf::new();
+    let mut temp_file: Option<File> = None;
+    for attempt in 0..32u64 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        temp_path = parent.join(format!(
+            ".{dest_name}.tmp-{}-{nanos}-{attempt}",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => {
+                temp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "compress: cannot create temp file next to {}: {e}",
+                    dest.display()
+                ))
+            }
+        }
+    }
+    let Some(temp_file) = temp_file else {
+        return Err(format!(
+            "compress: cannot create temp file next to {}",
+            dest.display()
+        ));
+    };
+    let write_result = (|| -> Result<(), String> {
+        let mut zip = zip::ZipWriter::new(temp_file);
+        for item in &items {
+            let options = zip::write::SimpleFileOptions::default()
+                .unix_permissions(item.mode)
+                .compression_method(zip::CompressionMethod::Deflated);
+            if item.is_dir {
+                zip.add_directory(&item.entry_name, options)
+                    .map_err(|e| format!("compress: {}: {e}", item.path.display()))?;
+            } else {
+                zip.start_file(&item.entry_name, options)
+                    .map_err(|e| format!("compress: {}: {e}", item.path.display()))?;
+                let mut file = File::open(&item.path)
+                    .map_err(|e| format!("compress: {}: {e}", item.path.display()))?;
+                io::copy(&mut file, &mut zip)
+                    .map_err(|e| format!("compress: {}: {e}", item.path.display()))?;
+            }
+        }
+        zip.finish()
+            .map_err(|e| format!("compress: {}: {e}", dest.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    if let Err(e) = fs::rename(&temp_path, dest) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("compress: {}: {e}", dest.display()));
+    }
+    Ok(())
+}
+
+/// Extract every entry of `archive` into `dest_dir`, returning the
+/// number of entries extracted. Loops the existing
+/// [`list_archive`] + [`extract_entry`] pair, so per-entry traversal
+/// semantics are exactly [`extract_entry`]'s: entry names are
+/// validated before anything is written for that entry, and the
+/// first bad/failing entry aborts the whole operation with its
+/// `Err` — entries already extracted stay in place (partial
+/// extraction; no rollback), and a traversal entry (e.g. `../evil`)
+/// never lands outside `dest_dir`.
+pub fn extract_all_to(archive: &Path, dest_dir: &Path) -> Result<usize, String> {
+    let entries = list_archive(archive)?;
+    let mut count = 0usize;
+    for entry in &entries {
+        extract_entry(archive, &entry.name, dest_dir)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,5 +990,133 @@ mod tests {
         let err = extract_entry(&zip_path, "hello.txt", &dest).unwrap_err();
         assert!(err.contains("symlink"), "err: {err}");
         assert_eq!(fs::read(&victim).unwrap(), b"victim-content");
+    }
+
+    #[test]
+    fn compress_roundtrip_file_nested_and_empty_dir() {
+        let dir = temp_dir("compress");
+        let src = dir.join("mydir");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(src.join("empty")).unwrap();
+        fs::write(src.join("note.txt"), b"hello").unwrap();
+        fs::write(src.join("sub/deep.txt"), b"deep").unwrap();
+        let solo = dir.join("solo.md");
+        fs::write(&solo, b"# hi").unwrap();
+
+        let dest = dir.join("out.zip");
+        compress_to_zip(&[src.clone(), solo.clone()], &dest).unwrap();
+
+        let entries = list_archive(&dest).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "mydir/",
+                "mydir/empty/",
+                "mydir/note.txt",
+                "mydir/sub/",
+                "mydir/sub/deep.txt",
+                "solo.md"
+            ]
+        );
+        let out = dir.join("extracted");
+        let count = extract_all_to(&dest, &out).unwrap();
+        assert_eq!(count, entries.len());
+        assert_eq!(fs::read(out.join("mydir/note.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(out.join("mydir/sub/deep.txt")).unwrap(), b"deep");
+        assert_eq!(fs::read(out.join("solo.md")).unwrap(), b"# hi");
+        assert!(out.join("mydir/empty").is_dir());
+    }
+
+    #[test]
+    fn compress_planned_names_rejects_duplicates_and_empty() {
+        let a = PathBuf::from("/tmp/one/same.txt");
+        let b = PathBuf::from("/tmp/two/same.txt");
+        let err = planned_entry_names(&[a.clone(), b]).unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+        assert!(planned_entry_names(&[]).is_err());
+        let planned = planned_entry_names(&[a]).unwrap();
+        assert_eq!(planned[0].1, "same.txt");
+    }
+
+    #[test]
+    fn compress_duplicate_basenames_err_no_dest() {
+        let dir = temp_dir("compressdup");
+        let d1 = dir.join("one");
+        let d2 = dir.join("two");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+        fs::write(d1.join("same.txt"), b"1").unwrap();
+        fs::write(d2.join("same.txt"), b"2").unwrap();
+        let dest = dir.join("out.zip");
+        let result = compress_to_zip(&[d1.join("same.txt"), d2.join("same.txt")], &dest);
+        assert!(result.is_err());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn compress_existing_dest_and_missing_parent_err() {
+        let dir = temp_dir("compressdest");
+        let src = dir.join("a.txt");
+        fs::write(&src, b"a").unwrap();
+        let dest = dir.join("exists.zip");
+        fs::write(&dest, b"taken").unwrap();
+        let result = compress_to_zip(&[src.clone()], &dest);
+        assert!(result.unwrap_err().contains("already exists"));
+        assert_eq!(fs::read(&dest).unwrap(), b"taken");
+        let orphan = dir.join("nope/out.zip");
+        assert!(compress_to_zip(&[src], &orphan).is_err());
+        assert!(!orphan.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn compress_symlink_member_err_no_dest_or_temp_left() {
+        let dir = temp_dir("compresslink");
+        let src = dir.join("tree");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(src.join("real.txt"), src.join("link.txt")).unwrap();
+        let dest = dir.join("out.zip");
+        let err = compress_to_zip(&[src.clone()], &dest).unwrap_err();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!dest.exists());
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !leftovers.iter().any(|n| n.contains(".tmp-")),
+            "no temp leftovers: {leftovers:?}"
+        );
+        // A symlink AS the source is refused too.
+        let link_src = dir.join("srclink");
+        std::os::unix::fs::symlink(src.join("real.txt"), &link_src).unwrap();
+        assert!(compress_to_zip(&[link_src], &dest).is_err());
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn extract_all_to_nested_and_traversal_never_escapes() {
+        let dir = temp_dir("extractall");
+        let zip_path = dir.join("in.zip");
+        write_zip(&zip_path, &[], &[("a/b.txt", b"nested")]);
+        let dest = dir.join("out");
+        let count = extract_all_to(&zip_path, &dest).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::read(dest.join("a/b.txt")).unwrap(), b"nested");
+
+        let evil = dir.join("evil.zip");
+        write_zip(
+            &evil,
+            &[],
+            &[("../evil.txt", b"evil"), ("good.txt", b"good")],
+        );
+        let dest2 = dir.join("out2");
+        let result = extract_all_to(&evil, &dest2);
+        assert!(result.is_err(), "traversal entry must fail the op");
+        assert!(!dir.join("evil.txt").exists(), "evil must not escape dest");
+        assert!(!dest2.join("../evil.txt").exists());
     }
 }

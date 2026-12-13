@@ -1,9 +1,11 @@
 use crate::app::{bookmarks, Navigator};
+use crate::archive::{archive_kind, compress_to_zip, extract_all_to};
 use crate::csv_model::{load_csv, save_csv, CsvDocument};
 use crate::docx::{load_docx, save_docx, DocxAlignment, DocxDocument, DocxParagraph};
 use crate::fs_ops::{
-    copy_entry, create_dir, create_empty_file, delete_permanent, filter_entries, find_collisions,
-    format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
+    copy_entry, create_dir, create_empty_file, delete_permanent, empty_trash, filter_entries,
+    find_collisions, format_size, list_entries, list_trash, move_entry, rename_entry,
+    restore_trash_entry, sort_entries, trash_entry, Entry, SortKey, TrashEntry,
 };
 use crate::git::{
     commit_staged, detect_repo, diff_for_file, load_ignore_matcher, recent_commits, stage_file,
@@ -646,9 +648,20 @@ enum CreateKind {
 
 #[derive(Debug, Clone)]
 enum NamePromptMode {
-    NewFolder { dest_dir: PathBuf },
-    NewFile { dest_dir: PathBuf },
-    Rename { from: PathBuf },
+    NewFolder {
+        dest_dir: PathBuf,
+    },
+    NewFile {
+        dest_dir: PathBuf,
+    },
+    Rename {
+        from: PathBuf,
+    },
+    /// Compress `sources` to `dest_dir/<name>.zip` (name from the prompt).
+    Compress {
+        sources: Vec<PathBuf>,
+        dest_dir: PathBuf,
+    },
 }
 
 /// Operation awaiting input/confirmation in a dialog. `ConfirmOverwrite`
@@ -666,6 +679,22 @@ enum PendingOp {
         cut: bool,
         dest_dir: PathBuf,
         collisions: Vec<PathBuf>,
+        /// `true` for the internal-clipboard paste flow (a cut clears
+        /// the clipboard on success); `false` for Copy-to/Move-to
+        /// dialogs, which are direct actions and never consume it.
+        consume_clipboard: bool,
+    },
+    /// Permanently delete these trash entries (payload + info).
+    ConfirmTrashDelete {
+        entries: Vec<TrashEntry>,
+    },
+    /// Empty the whole trash (entries counted at render time).
+    ConfirmEmptyTrash,
+    /// Copy/Move-to destination picker; `text` is the path field.
+    CopyMoveTo {
+        sources: Vec<PathBuf>,
+        cut: bool,
+        text: String,
     },
     ConfirmOverwriteNamed {
         from: Option<PathBuf>,
@@ -1346,6 +1375,10 @@ pub struct FileManagerApp {
     show_hidden: bool,
     /// Internal clipboard: (sources, cut?).
     clipboard: Option<(Vec<PathBuf>, bool)>,
+    /// Transient success line shown in the status bar (trash emptied,
+    /// archive created/extracted). Cleared by `refresh()`; actions
+    /// set it AFTER refreshing.
+    status_notice: Option<String>,
     error: Option<String>,
     /// Last listing failure from `refresh()` (the same error that
     /// raises the error dialog). Unlike `error`, it survives the
@@ -1441,6 +1474,19 @@ pub struct FileManagerApp {
     /// Tab-focused listing row/card — not just the cursor's — from
     /// Enter/Space suppression.
     row_focus_ids: HashSet<egui::Id>,
+    /// Trash view (U-H4): central panel shows the trash table instead
+    /// of the listing/search results while `true`. Selection/cursor
+    /// key on info paths; anchor follows the main selection idiom.
+    trash_view: bool,
+    trash_entries: Vec<TrashEntry>,
+    trash_selection: HashSet<PathBuf>,
+    trash_cursor: Option<PathBuf>,
+    trash_anchor: Option<PathBuf>,
+    trash_scroll_pending: bool,
+    /// Open-With dialog state: target + apps computed at open time.
+    open_with_target: Option<PathBuf>,
+    open_with_apps: Vec<DesktopApp>,
+    open_with_default_id: Option<String>,
     /// Active/last run shown in the Reader's output panel, if any.
     /// Stopped and dropped whenever the reader closes or is replaced.
     run_state: Option<RunUiState>,
@@ -1595,6 +1641,7 @@ impl Default for FileManagerApp {
             search_focus: false,
             show_hidden: false,
             clipboard: None,
+            status_notice: None,
             error: None,
             last_load_error: None,
             path_text: start.display().to_string(),
@@ -1627,6 +1674,15 @@ impl Default for FileManagerApp {
             index_build_rx: None,
             search_used_index: false,
             row_focus_ids: HashSet::new(),
+            trash_view: false,
+            trash_entries: Vec::new(),
+            trash_selection: HashSet::new(),
+            trash_cursor: None,
+            trash_anchor: None,
+            trash_scroll_pending: false,
+            open_with_target: None,
+            open_with_apps: Vec::new(),
+            open_with_default_id: None,
             run_state: None,
             use_pty: true,
             shell_panel_open: false,
@@ -2326,6 +2382,7 @@ impl FileManagerApp {
     }
 
     fn refresh(&mut self) {
+        self.status_notice = None;
         self.sync_repo();
         match list_entries(&self.navigator.current, self.show_hidden) {
             Ok(mut entries) => {
@@ -2458,6 +2515,11 @@ impl FileManagerApp {
     }
 
     fn go_to(&mut self, target: PathBuf) {
+        // Any navigation closes the trash view (U-H4). Bookmarks,
+        // the path field, breadcrumbs and folder opens all funnel
+        // through here; toolbar Back/Forward/Up and Backspace-up
+        // set it inline where they navigate.
+        self.trash_view = false;
         self.exit_global_search();
         self.navigator.navigate_to(target);
         self.clear_selection();
@@ -3181,14 +3243,19 @@ impl FileManagerApp {
             self.refresh();
         }
         if backspace
+            && !self.trash_view
             && !self.path_has_focus
             && !self.search_has_focus
             && !reader_focus
             && !run_input_focus
-            && !matches!(self.pending_op, Some(PendingOp::NamePrompt { .. }))
+            && !matches!(
+                self.pending_op,
+                Some(PendingOp::NamePrompt { .. }) | Some(PendingOp::CopyMoveTo { .. })
+            )
         {
             if self.navigator.current.parent().is_some() {
                 if self.navigator.go_up() {
+                    self.trash_view = false;
                     self.exit_global_search();
                     self.clear_selection();
                     self.search_text.clear();
@@ -3197,6 +3264,7 @@ impl FileManagerApp {
             }
         }
         if delete
+            && !self.trash_view
             && !self.path_has_focus
             && !self.search_has_focus
             && !reader_focus
@@ -3216,12 +3284,71 @@ impl FileManagerApp {
         // results (single-select, out of scope) are not showing.
         // Left/Right do nothing in list view (grid only); Backspace
         // keeps its up-folder behavior above.
-        let list_keys_active = !self.path_has_focus
+        let list_keys_active = !self.trash_view
+            && !self.path_has_focus
             && !self.search_has_focus
             && !reader_focus
             && !run_input_focus
             && self.pending_op.is_none()
             && !self.global_results_active();
+        // Trash-view keys (U-H4): only Up/Down (move the trash
+        // cursor, plain collapses selection to it / Shift extends
+        // the range) and Ctrl+A (select all). No Enter/Space in
+        // trash, so `row_focus_ids` exemption never applies here.
+        if self.trash_view
+            && !self.path_has_focus
+            && !self.search_has_focus
+            && !reader_focus
+            && !run_input_focus
+            && self.pending_op.is_none()
+        {
+            let order = self.trash_info_paths();
+            if !order.is_empty() {
+                if ctrl_a {
+                    self.trash_selection = order.iter().cloned().collect();
+                    if self
+                        .trash_anchor
+                        .as_ref()
+                        .is_none_or(|anchor| !order.contains(anchor))
+                    {
+                        self.trash_anchor = order.first().cloned();
+                    }
+                    if self
+                        .trash_cursor
+                        .as_ref()
+                        .is_none_or(|cursor| !order.contains(cursor))
+                    {
+                        self.trash_cursor = order.first().cloned();
+                    }
+                } else if key_up || key_down {
+                    let current = self
+                        .trash_cursor
+                        .as_ref()
+                        .and_then(|cursor| order.iter().position(|info| info == cursor));
+                    let delta = if key_down { 1 } else { -1 };
+                    if let Some(next) = clamped_move_index(current, delta, order.len()) {
+                        self.trash_scroll_pending = true;
+                        let target = order[next].clone();
+                        if shift_held {
+                            if self.trash_anchor.is_none() {
+                                self.trash_anchor = current
+                                    .map(|idx| order[idx].clone())
+                                    .or_else(|| Some(target.clone()));
+                            }
+                            let anchor =
+                                self.trash_anchor.clone().unwrap_or_else(|| target.clone());
+                            let range = selection_range(&order, &anchor, &target);
+                            if !range.is_empty() {
+                                self.trash_selection = range.into_iter().collect();
+                            }
+                            self.trash_cursor = Some(target);
+                        } else {
+                            self.set_single_trash_selection(&target);
+                        }
+                    }
+                }
+            }
+        }
         // Enter/Space double-trigger guard: egui also activates a
         // keyboard-focused button (toolbar/dialog) on Enter/Space
         // during the render pass, after this pre-render handler.
@@ -3571,6 +3698,7 @@ impl FileManagerApp {
                 ui.horizontal(|ui| {
                     if ui.button("Back").clicked() {
                         if self.navigator.go_back() {
+                            self.trash_view = false;
                             self.exit_global_search();
                             self.clear_selection();
                             self.search_text.clear();
@@ -3579,6 +3707,7 @@ impl FileManagerApp {
                     }
                     if ui.button("Forward").clicked() {
                         if self.navigator.go_forward() {
+                            self.trash_view = false;
                             self.exit_global_search();
                             self.clear_selection();
                             self.search_text.clear();
@@ -3587,6 +3716,7 @@ impl FileManagerApp {
                     }
                     if ui.button("Up").clicked() {
                         if self.navigator.go_up() {
+                            self.trash_view = false;
                             self.exit_global_search();
                             self.clear_selection();
                             self.search_text.clear();
@@ -4097,9 +4227,57 @@ impl FileManagerApp {
                 self.go_to(path);
             }
         }
+        // Trash row (U-H4): same full-row idiom as the bookmarks.
+        // Clicking opens the trash view (main listing untouched);
+        // any navigation via `go_to`/toolbar closes it again.
+        let row_h = 24.0;
+        let (row_rect, row_response) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), row_h),
+            egui::Sense::click(),
+        );
+        if self.trash_view {
+            ui.painter().rect_filled(
+                row_rect,
+                egui::CornerRadius::same(4),
+                ui.visuals().selection.bg_fill,
+            );
+        } else if row_response.hovered() {
+            ui.painter().rect_filled(
+                row_rect,
+                egui::CornerRadius::same(4),
+                ui.visuals().widgets.hovered.weak_bg_fill,
+            );
+        }
+        let pad = ui.spacing().button_padding.x;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(row_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add_space(pad);
+                ui.add(egui::Label::new("Trash").selectable(false));
+            },
+        );
+        if row_response.clicked() {
+            self.open_trash_view();
+        }
     }
 
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
+        if self.trash_view {
+            ui.horizontal(|ui| {
+                ui.label(format!("Trash: {} item", self.trash_entries.len()));
+                ui.separator();
+                ui.label(format!("{} selected", self.trash_selection.len()));
+                if let Some(notice) = &self.status_notice {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(notice).color(egui::Color32::from_rgb(110, 200, 110)),
+                    );
+                }
+            });
+            return;
+        }
         if self.global_results_active() {
             ui.horizontal(|ui| {
                 ui.label(format!(
@@ -4157,6 +4335,10 @@ impl FileManagerApp {
             }
             ui.separator();
             ui.label(self.navigator.current.display().to_string());
+            if let Some(notice) = &self.status_notice {
+                ui.separator();
+                ui.label(egui::RichText::new(notice).color(egui::Color32::from_rgb(110, 200, 110)));
+            }
         });
     }
 
@@ -4959,6 +5141,69 @@ impl FileManagerApp {
             ui.close();
             ui.ctx().copy_text(entry.path.display().to_string());
         }
+        if ui.button("Open With\u{2026}").clicked() {
+            ui.close();
+            let target = entry.path.clone();
+            let is_dir = entry.is_dir;
+            self.open_open_with(&target, is_dir);
+        }
+        if ui.button("Open Terminal Here").clicked() {
+            ui.close();
+            let dir = if entry.is_dir {
+                entry.path.clone()
+            } else {
+                entry
+                    .path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| self.navigator.current.clone())
+            };
+            self.open_terminal_here(&dir);
+        }
+        if ui.button("Compress\u{2026}").clicked() {
+            ui.close();
+            let sources = self.context_target_paths(entry);
+            self.name_prompt_error = None;
+            let text = compress_default_name(&sources);
+            self.pending_op = Some(PendingOp::NamePrompt {
+                mode: NamePromptMode::Compress {
+                    sources,
+                    dest_dir: self.navigator.current.clone(),
+                },
+                text,
+            });
+        }
+        if archive_kind(&entry.path).is_some() && ui.button("Extract Here").clicked() {
+            ui.close();
+            let archive = entry.path.clone();
+            self.extract_here(&archive);
+        }
+        if ui.button("Copy to\u{2026}").clicked() {
+            ui.close();
+            let sources = self.context_target_paths(entry);
+            self.pending_op = Some(PendingOp::CopyMoveTo {
+                sources,
+                cut: false,
+                text: self.navigator.current.display().to_string(),
+            });
+        }
+        if ui.button("Move to\u{2026}").clicked() {
+            ui.close();
+            let sources = self.context_target_paths(entry);
+            self.pending_op = Some(PendingOp::CopyMoveTo {
+                sources,
+                cut: true,
+                text: self.navigator.current.display().to_string(),
+            });
+        }
+        if !entry.is_dir
+            && classify(&entry.path) == ReaderKind::Image
+            && ui.button("Set as Wallpaper").clicked()
+        {
+            ui.close();
+            let target = entry.path.clone();
+            self.set_wallpaper_action(&target);
+        }
         if ui.button("Properties").clicked() {
             ui.close();
             let targets = self.context_target_paths(entry);
@@ -4991,6 +5236,11 @@ impl FileManagerApp {
     /// folder too, where there is no entry to right-click). Paste reuses
     /// the normal `paste`/`execute_paste` collision routing.
     fn show_central_context_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Open Terminal Here").clicked() {
+            ui.close();
+            let dir = self.navigator.current.clone();
+            self.open_terminal_here(&dir);
+        }
         if ui.button("Paste").clicked() {
             ui.close();
             self.request_paste();
@@ -5014,6 +5264,676 @@ impl FileManagerApp {
                 },
                 text: String::new(),
             });
+        }
+    }
+
+    /// Opens the trash view: reloads entries and clears the trash
+    /// selection. The main listing/selection stay untouched behind
+    /// it (search results are simply not rendered while open).
+    fn open_trash_view(&mut self) {
+        self.trash_view = true;
+        self.trash_selection.clear();
+        self.trash_cursor = None;
+        self.trash_anchor = None;
+        self.reload_trash_entries();
+    }
+
+    /// Reloads trash entries and prunes selection/anchor/cursor to
+    /// the info paths still listed.
+    fn reload_trash_entries(&mut self) {
+        self.trash_entries = list_trash();
+        let present: HashSet<PathBuf> = self
+            .trash_entries
+            .iter()
+            .map(|entry| entry.info_path.clone())
+            .collect();
+        prune_selection_state(
+            &mut self.trash_selection,
+            &mut self.trash_anchor,
+            &mut self.trash_cursor,
+            &present,
+        );
+    }
+
+    fn trash_info_paths(&self) -> Vec<PathBuf> {
+        self.trash_entries
+            .iter()
+            .map(|entry| entry.info_path.clone())
+            .collect()
+    }
+
+    /// Selected trash entries in displayed order.
+    fn trash_selected_in_order(&self) -> Vec<PathBuf> {
+        self.trash_entries
+            .iter()
+            .map(|entry| entry.info_path.clone())
+            .filter(|info| self.trash_selection.contains(info))
+            .collect()
+    }
+
+    /// Row targets for a trash context-menu action: the whole
+    /// selection (displayed order) when the clicked row is in it,
+    /// otherwise just that row (mirrors `context_target_paths`).
+    fn trash_context_targets(&self, entry: &TrashEntry) -> Vec<TrashEntry> {
+        if !self.trash_selection.is_empty() && self.trash_selection.contains(&entry.info_path) {
+            let infos = self.trash_selected_in_order();
+            self.trash_entries
+                .iter()
+                .filter(|candidate| infos.contains(&candidate.info_path))
+                .cloned()
+                .collect()
+        } else {
+            vec![entry.clone()]
+        }
+    }
+
+    fn set_single_trash_selection(&mut self, info: &Path) {
+        self.trash_selection.clear();
+        self.trash_selection.insert(info.to_path_buf());
+        self.trash_anchor = Some(info.to_path_buf());
+        self.trash_cursor = Some(info.to_path_buf());
+    }
+
+    /// Trash-row click dispatch (plain / Ctrl-or-Cmd toggle / Shift
+    /// range over displayed order), mirroring the main list.
+    fn apply_trash_click(&mut self, info: &Path, toggle: bool, shift: bool) {
+        if shift && self.trash_anchor.is_some() {
+            let order = self.trash_info_paths();
+            let anchor = self
+                .trash_anchor
+                .clone()
+                .unwrap_or_else(|| info.to_path_buf());
+            let range = selection_range(&order, &anchor, info);
+            if range.is_empty() {
+                self.set_single_trash_selection(info);
+            } else {
+                self.trash_selection = range.into_iter().collect();
+                self.trash_cursor = Some(info.to_path_buf());
+            }
+        } else if toggle {
+            self.trash_cursor = Some(info.to_path_buf());
+            self.trash_anchor = Some(info.to_path_buf());
+            if !self.trash_selection.remove(info) {
+                self.trash_selection.insert(info.to_path_buf());
+            }
+        } else {
+            self.set_single_trash_selection(info);
+        }
+    }
+
+    /// Restores each info path in the given (displayed) order,
+    /// collecting failures instead of stopping at the first. After:
+    /// reloads trash, refreshes the main listing, and shows the
+    /// existing error dialog with up to 3 failure messages + count.
+    fn restore_trash_infos(&mut self, infos: &[PathBuf]) {
+        let mut failures: Vec<String> = Vec::new();
+        for info in infos {
+            if let Err(err) = restore_trash_entry(info) {
+                failures.push(err);
+            }
+        }
+        self.reload_trash_entries();
+        self.refresh();
+        if !failures.is_empty() {
+            let shown = failures[..failures.len().min(3)].join("\n");
+            let extra = if failures.len() > 3 {
+                format!("\ndan {} lainnya gagal dipulihkan", failures.len() - 3)
+            } else {
+                String::new()
+            };
+            self.error = Some(format!("Sebagian item gagal dipulihkan:\n{shown}{extra}"));
+        }
+    }
+
+    /// Permanently deletes trash entries: payload via
+    /// `delete_permanent` (traced: it keys off `symlink_metadata`,
+    /// so a symlink payload — even to a dir — is unlinked, never
+    /// followed; a real dir payload goes through `remove_dir_all`),
+    /// then the info file. All entries are attempted; the first
+    /// error is reported after reloading the list.
+    fn execute_trash_delete(&mut self, entries: &[TrashEntry]) {
+        let mut first_err: Option<String> = None;
+        for entry in entries {
+            match delete_permanent(&entry.payload_path) {
+                Ok(()) => {
+                    if let Err(err) = std::fs::remove_file(&entry.info_path) {
+                        if first_err.is_none() {
+                            first_err = Some(format!("{}: {err}", entry.info_path.display()));
+                        }
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        self.reload_trash_entries();
+        if let Some(err) = first_err {
+            self.error = Some(format!("gagal menghapus permanen: {err}"));
+        }
+    }
+
+    fn empty_trash_now(&mut self) {
+        match empty_trash() {
+            Ok(count) => {
+                self.reload_trash_entries();
+                self.trash_selection.clear();
+                self.trash_cursor = None;
+                self.trash_anchor = None;
+                self.status_notice = Some(format!("Sampah dikosongkan ({count} item)"));
+            }
+            Err(err) => {
+                // Core partial semantics: everything attempted, the
+                // first error returned. Reload so the (possibly
+                // partial) remainder is what the table shows.
+                self.reload_trash_entries();
+                self.error = Some(format!("Sampah tidak sepenuhnya kosong, ya. ({err})"));
+            }
+        }
+    }
+
+    /// Trash table (U-H4): toolbar + manual rows mirroring
+    /// `show_list`. Clears `row_focus_ids` (trash rows are not
+    /// main-list rows, so no stale main-row ids may linger).
+    fn show_trash(&mut self, ui: &mut egui::Ui) {
+        self.row_focus_ids.clear();
+        let scroll_pending = std::mem::take(&mut self.trash_scroll_pending);
+        let entries = self.trash_entries.clone();
+        let mut do_restore = false;
+        let mut do_empty = false;
+        let mut do_refresh = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("Sampah \u{2014} {} item", entries.len()));
+            if ui
+                .add_enabled(
+                    !self.trash_selection.is_empty(),
+                    egui::Button::new("Restore"),
+                )
+                .clicked()
+            {
+                do_restore = true;
+            }
+            if ui
+                .add_enabled(
+                    !entries.is_empty(),
+                    egui::Button::new("Empty Trash\u{2026}"),
+                )
+                .clicked()
+            {
+                do_empty = true;
+            }
+            if ui.button("Refresh").clicked() {
+                do_refresh = true;
+            }
+        });
+        ui.separator();
+        if do_refresh {
+            self.reload_trash_entries();
+        }
+        if do_restore {
+            let infos = self.trash_selected_in_order();
+            self.restore_trash_infos(&infos);
+        }
+        if do_empty {
+            self.pending_op = Some(PendingOp::ConfirmEmptyTrash);
+        }
+        if entries.is_empty() && !do_refresh && !do_restore {
+            ui.vertical_centered(|ui| {
+                let spacer = (ui.available_height() / 2.0 - 40.0).max(0.0);
+                ui.add_space(spacer);
+                ui.label(egui::RichText::new("Trash kosong").color(egui::Color32::from_gray(115)));
+            });
+            return;
+        }
+        let deleted_w = 170.0;
+        let size_w = 90.0;
+        let gap = 8.0;
+        let row_h = 24.0;
+        let rest = (ui.available_width() - deleted_w - size_w - 3.0 * gap).max(120.0);
+        let name_w = rest * 0.4;
+        let orig_w = (rest - name_w).max(60.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_sized([name_w, row_h], egui::Label::new("Name").selectable(false));
+            ui.add_space(gap);
+            ui.add_sized(
+                [orig_w, row_h],
+                egui::Label::new("Original Location").selectable(false),
+            );
+            ui.add_space(gap);
+            ui.add_sized(
+                [deleted_w, row_h],
+                egui::Label::new("Deleted").selectable(false),
+            );
+            ui.add_space(gap);
+            ui.add_sized([size_w, row_h], egui::Label::new("Size").selectable(false));
+        });
+        ui.add_space(4.0);
+        let click_toggle = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+        let click_shift = ui.input(|input| input.modifiers.shift);
+        for (index, entry) in entries.iter().enumerate() {
+            let is_selected = self.trash_selection.contains(&entry.info_path);
+            let is_cursor = self.trash_cursor.as_deref() == Some(entry.info_path.as_path());
+            let (row_rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_h),
+                egui::Sense::hover(),
+            );
+            let row_response = ui.interact(
+                row_rect,
+                egui::Id::new(("trash-row", entry.info_path.clone())),
+                egui::Sense::click(),
+            );
+            if scroll_pending && is_cursor {
+                row_response.scroll_to_me(Some(egui::Align::Center));
+            }
+            let bg = if is_selected {
+                Some(ui.visuals().selection.bg_fill)
+            } else if index % 2 == 1 {
+                Some(ui.visuals().faint_bg_color)
+            } else if row_response.hovered() {
+                Some(ui.visuals().widgets.hovered.weak_bg_fill)
+            } else {
+                None
+            };
+            if let Some(bg) = bg {
+                ui.painter()
+                    .rect_filled(row_rect, egui::CornerRadius::same(4), bg);
+            }
+            if is_cursor && !is_selected {
+                ui.painter().rect_stroke(
+                    row_rect,
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            row_response
+                .clone()
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let deleted_text = entry.deletion_date.as_deref().unwrap_or("-");
+            let size_text = trash_size_text(entry);
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(row_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_sized(
+                        [name_w, row_h],
+                        egui::Label::new(&entry.trashed_name)
+                            .selectable(false)
+                            .truncate(),
+                    );
+                    ui.add_space(gap);
+                    ui.add_sized(
+                        [orig_w, row_h],
+                        egui::Label::new(trash_original_parent(entry))
+                            .selectable(false)
+                            .truncate(),
+                    );
+                    ui.add_space(gap);
+                    ui.add_sized(
+                        [deleted_w, row_h],
+                        egui::Label::new(deleted_text).selectable(false).truncate(),
+                    );
+                    ui.add_space(gap);
+                    ui.add_sized(
+                        [size_w, row_h],
+                        egui::Label::new(size_text).selectable(false),
+                    );
+                },
+            );
+            ui.add_space(4.0);
+            if row_response.double_clicked() {
+                let info = entry.info_path.clone();
+                self.restore_trash_infos(std::slice::from_ref(&info));
+            } else if row_response.clicked() {
+                let info = entry.info_path.clone();
+                self.apply_trash_click(&info, click_toggle, click_shift);
+            }
+            let entry_clone = entry.clone();
+            row_response.context_menu(|ui| {
+                self.show_trash_context_menu(ui, &entry_clone);
+            });
+        }
+    }
+
+    fn show_trash_context_menu(&mut self, ui: &mut egui::Ui, entry: &TrashEntry) {
+        if ui.button("Restore").clicked() {
+            ui.close();
+            let targets = self.trash_context_targets(entry);
+            let infos: Vec<PathBuf> = targets.iter().map(|t| t.info_path.clone()).collect();
+            self.restore_trash_infos(&infos);
+        }
+        if ui
+            .button(egui::RichText::new("Delete Permanently\u{2026}").color(egui::Color32::RED))
+            .clicked()
+        {
+            ui.close();
+            let targets = self.trash_context_targets(entry);
+            self.pending_op = Some(PendingOp::ConfirmTrashDelete { entries: targets });
+        }
+        if ui.button("Open Original Folder").clicked() {
+            ui.close();
+            match entry.original_path.parent() {
+                Some(parent) if parent.is_dir() => {
+                    self.trash_view = false;
+                    self.go_to(parent.to_path_buf());
+                }
+                Some(parent) => {
+                    self.error = Some(format!("Folder asalnya tidak ada: {}", parent.display()));
+                }
+                None => {
+                    self.error = Some(format!(
+                        "Folder asalnya tidak jelas untuk {}",
+                        entry.original_path.display()
+                    ));
+                }
+            }
+        }
+        if ui.button("Copy Original Path").clicked() {
+            ui.close();
+            ui.ctx()
+                .copy_text(entry.original_path.display().to_string());
+        }
+    }
+
+    fn show_confirm_trash_delete(&mut self, ctx: &egui::Context, entries: Vec<TrashEntry>) {
+        #[derive(PartialEq)]
+        enum Outcome {
+            Stay,
+            Confirm,
+            Cancel,
+        }
+        let mut outcome = Outcome::Stay;
+        let mut open = true;
+        egui::Window::new("Hapus Permanen")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "{} item dari sampah akan dihapus permanen dan tidak bisa dikembalikan:",
+                    entries.len()
+                ));
+                for entry in &entries {
+                    ui.label(&entry.trashed_name);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        outcome = Outcome::Cancel;
+                    }
+                    if ui
+                        .button(egui::RichText::new("Hapus Permanen").color(egui::Color32::RED))
+                        .clicked()
+                    {
+                        outcome = Outcome::Confirm;
+                    }
+                });
+            });
+        match outcome {
+            Outcome::Confirm => self.execute_trash_delete(&entries),
+            Outcome::Cancel => {}
+            Outcome::Stay => {
+                if open {
+                    self.pending_op = Some(PendingOp::ConfirmTrashDelete { entries });
+                }
+            }
+        }
+    }
+
+    fn show_confirm_empty_trash(&mut self, ctx: &egui::Context) {
+        #[derive(PartialEq)]
+        enum Outcome {
+            Stay,
+            Confirm,
+            Cancel,
+        }
+        let mut outcome = Outcome::Stay;
+        let mut open = true;
+        let count = self.trash_entries.len();
+        egui::Window::new("Kosongkan Sampah")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Sampah berisi {count} item. Mengosongkan sampah akan menghapus semuanya permanen dan tidak bisa dikembalikan."
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        outcome = Outcome::Cancel;
+                    }
+                    if ui
+                        .button(egui::RichText::new("Kosongkan Sampah").color(egui::Color32::RED))
+                        .clicked()
+                    {
+                        outcome = Outcome::Confirm;
+                    }
+                });
+            });
+        match outcome {
+            Outcome::Confirm => self.empty_trash_now(),
+            Outcome::Cancel => {}
+            Outcome::Stay => {
+                if open {
+                    self.pending_op = Some(PendingOp::ConfirmEmptyTrash);
+                }
+            }
+        }
+    }
+
+    /// Copy-to/Move-to destination picker: path field (`~` expands
+    /// via `expand_tilde`), bookmark quick buttons, and the
+    /// one-level subfolder list of the typed folder.
+    fn show_copy_move_to(
+        &mut self,
+        ctx: &egui::Context,
+        sources: Vec<PathBuf>,
+        cut: bool,
+        mut text: String,
+    ) {
+        #[derive(PartialEq)]
+        enum Outcome {
+            Stay,
+            Confirm,
+            Cancel,
+        }
+        let mut outcome = Outcome::Stay;
+        let mut open = true;
+        let title = if cut {
+            "Move to\u{2026}"
+        } else {
+            "Copy to\u{2026}"
+        };
+        egui::Window::new(title)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label("Folder tujuan:");
+                let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(320.0));
+                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    outcome = Outcome::Confirm;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for (label, path) in bookmarks() {
+                        if ui.button(label).clicked() {
+                            text = path.display().to_string();
+                        }
+                    }
+                });
+                let resolved = expand_tilde(PathBuf::from(text.trim()));
+                if resolved.is_dir() {
+                    let subs = subdir_names(&resolved);
+                    if !subs.is_empty() {
+                        ui.separator();
+                        ui.label("Subfolder:");
+                        for sub in subs {
+                            if ui.button(&sub).clicked() {
+                                text = resolved.join(&sub).display().to_string();
+                            }
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Batal").clicked() {
+                        outcome = Outcome::Cancel;
+                    }
+                    if ui.button("OK").clicked() {
+                        outcome = Outcome::Confirm;
+                    }
+                });
+            });
+        match outcome {
+            Outcome::Confirm => {
+                let dest = expand_tilde(PathBuf::from(text.trim()));
+                if dest.is_dir() {
+                    // Direct action, not a paste: never consumes the
+                    // internal clipboard (see `execute_paste_to`).
+                    self.execute_paste_to(sources, cut, &dest, false);
+                } else {
+                    self.error = Some(format!("Folder tujuan tidak ada: {}", dest.display()));
+                }
+            }
+            Outcome::Cancel => {}
+            Outcome::Stay => {
+                if open {
+                    self.pending_op = Some(PendingOp::CopyMoveTo { sources, cut, text });
+                }
+            }
+        }
+    }
+
+    /// Opens the Open-With dialog for `target` (apps and the default
+    /// computed now; no apps at all becomes the error dialog).
+    fn open_open_with(&mut self, target: &Path, is_dir: bool) {
+        let mime = mime_of_target(target, is_dir);
+        let apps = scan_desktop_apps(&mime, &desktop_app_dirs());
+        if apps.is_empty() {
+            self.error = Some(format!(
+                "Tidak ada aplikasi yang bisa membuka {} ({mime}), ya.",
+                target.display()
+            ));
+            return;
+        }
+        self.open_with_default_id = default_desktop_id(&mime, &mimeapps_config_path());
+        self.open_with_apps = apps;
+        self.open_with_target = Some(target.to_path_buf());
+    }
+
+    fn show_open_with(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.open_with_target.clone() else {
+            return;
+        };
+        let apps = self.open_with_apps.clone();
+        let default_id = self.open_with_default_id.clone();
+        let mut chosen: Option<DesktopApp> = None;
+        let mut cancelled = false;
+        let mut open = true;
+        egui::Window::new("Open With\u{2026}")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(target.display().to_string());
+                ui.separator();
+                for app in &apps {
+                    let label = if default_id.as_deref() == Some(app.desktop_id.as_str()) {
+                        format!("{} (default)", app.name)
+                    } else {
+                        app.name.clone()
+                    };
+                    if ui.button(label).clicked() {
+                        chosen = Some(app.clone());
+                    }
+                }
+                ui.separator();
+                if ui.button("Batal").clicked() {
+                    cancelled = true;
+                }
+            });
+        if let Some(app) = chosen {
+            self.open_with_target = None;
+            self.open_with_apps.clear();
+            let argv = exec_argv(&app.exec, &target, &app.name);
+            if let Err(err) = spawn_detached(&argv) {
+                self.error = Some(format!("gagal membuka dengan {}: {err}", app.name));
+            }
+        } else if cancelled || !open {
+            self.open_with_target = None;
+            self.open_with_apps.clear();
+            self.open_with_default_id = None;
+        }
+    }
+
+    /// Spawns an external terminal in `dir` (detached, no shell).
+    /// Candidates: `$TERMINAL` first, then the built-in list; the
+    /// first found on PATH wins. None found → error dialog pointing
+    /// at the integrated Terminal panel.
+    fn open_terminal_here(&mut self, dir: &Path) {
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        let terminal_env = std::env::var("TERMINAL")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let Some(program) = find_terminal(terminal_env.as_deref(), &path_var) else {
+            self.error = Some(
+                "Terminal eksternal tidak ditemukan. Pakai panel Terminal terintegrasi di bawah, ya."
+                    .to_string(),
+            );
+            return;
+        };
+        let spawned = std::process::Command::new(&program)
+            .current_dir(dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+        if let Err(err) = spawned {
+            self.error = Some(format!(
+                "gagal membuka terminal di {}: {err}",
+                dir.display()
+            ));
+        }
+    }
+
+    /// Sets an image file as wallpaper with the detected tool
+    /// (swww on this machine class). No verified tool → error dialog.
+    fn set_wallpaper_action(&mut self, path: &Path) {
+        let path_var = std::env::var("PATH").unwrap_or_default();
+        match detect_wallpaper_tool(&path_var) {
+            Some(tool) => {
+                let argv = wallpaper_argv(path, tool);
+                if let Err(err) = spawn_detached(&argv) {
+                    self.error = Some(format!("gagal memasang wallpaper: {err}"));
+                }
+            }
+            None => {
+                self.error = Some(
+                    "swww tidak ditemukan, jadi wallpaper tidak bisa dipasang dari sini, ya."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    fn extract_here(&mut self, archive: &Path) {
+        // Sync on the UI thread (v1 documented): the existing
+        // Reader extract worker handles single entries only.
+        match extract_all_to(archive, &self.navigator.current.clone()) {
+            Ok(count) => {
+                self.refresh();
+                self.status_notice = Some(format!("{count} item diekstrak"));
+            }
+            Err(err) => {
+                self.error = Some(format!("gagal mengekstrak: {err}"));
+            }
         }
     }
 
@@ -5151,15 +6071,32 @@ impl FileManagerApp {
             return;
         };
         let dest_dir = self.navigator.current.clone();
-        let collisions = find_collisions(&sources, &dest_dir);
+        self.execute_paste_to(sources, cut, &dest_dir, true);
+    }
+
+    /// Paste routing with an explicit destination (internal
+    /// clipboard paste passes the current folder; Copy-to/Move-to
+    /// pass the picked folder). Collisions route to the existing
+    /// confirm dialog. `consume_clipboard` is `true` only for the
+    /// internal-clipboard flow: a Copy/Move-to cut must not clear
+    /// the user's internal clipboard.
+    fn execute_paste_to(
+        &mut self,
+        sources: Vec<PathBuf>,
+        cut: bool,
+        dest_dir: &Path,
+        consume_clipboard: bool,
+    ) {
+        let collisions = find_collisions(&sources, dest_dir);
         if collisions.is_empty() {
-            self.execute_paste(&sources, cut, &dest_dir, &[]);
+            self.execute_paste(&sources, cut, dest_dir, &[], consume_clipboard);
         } else {
             self.pending_op = Some(PendingOp::ConfirmOverwrite {
                 sources,
                 cut,
-                dest_dir,
+                dest_dir: dest_dir.to_path_buf(),
                 collisions,
+                consume_clipboard,
             });
         }
     }
@@ -5175,6 +6112,7 @@ impl FileManagerApp {
         cut: bool,
         dest_dir: &Path,
         collisions: &[PathBuf],
+        consume_clipboard: bool,
     ) {
         let mut result: Result<(), String> = Ok(());
         for source in sources {
@@ -5209,7 +6147,7 @@ impl FileManagerApp {
                 "gagal menyalin"
             };
             self.error = Some(format!("{verb}: {err}"));
-        } else if cut {
+        } else if cut && consume_clipboard {
             self.clipboard = None;
         }
     }
@@ -5232,6 +6170,19 @@ impl FileManagerApp {
                 self.create_named(CreateKind::File, dest_dir, name)
             }
             NamePromptMode::Rename { from } => self.rename_named(from, name),
+            NamePromptMode::Compress { sources, dest_dir } => {
+                let dest = dest_dir.join(name);
+                match compress_to_zip(sources, &dest) {
+                    Ok(()) => {
+                        self.refresh();
+                        // Set AFTER refresh (refresh clears notices).
+                        self.status_notice = Some(format!("Arsip dibuat: {name}"));
+                    }
+                    Err(err) => {
+                        self.error = Some(format!("gagal membuat arsip: {err}"));
+                    }
+                }
+            }
         }
         true
     }
@@ -5363,7 +6314,15 @@ impl FileManagerApp {
                 cut,
                 dest_dir,
                 collisions,
-            } => self.show_confirm_overwrite(ctx, sources, cut, dest_dir, collisions),
+                consume_clipboard,
+            } => self.show_confirm_overwrite(
+                ctx,
+                sources,
+                cut,
+                dest_dir,
+                collisions,
+                consume_clipboard,
+            ),
             PendingOp::ConfirmOverwriteNamed {
                 from,
                 to,
@@ -5374,6 +6333,13 @@ impl FileManagerApp {
             }
             PendingOp::Properties { entry } => self.show_properties(ctx, entry),
             PendingOp::PropertiesMulti { entries } => self.show_properties_multi(ctx, entries),
+            PendingOp::ConfirmTrashDelete { entries } => {
+                self.show_confirm_trash_delete(ctx, entries)
+            }
+            PendingOp::ConfirmEmptyTrash => self.show_confirm_empty_trash(ctx),
+            PendingOp::CopyMoveTo { sources, cut, text } => {
+                self.show_copy_move_to(ctx, sources, cut, text)
+            }
         }
     }
 
@@ -5382,6 +6348,7 @@ impl FileManagerApp {
             NamePromptMode::NewFolder { .. } => "New Folder",
             NamePromptMode::NewFile { .. } => "New File",
             NamePromptMode::Rename { .. } => "Rename",
+            NamePromptMode::Compress { .. } => "Compress",
         };
         let prompt_error = self.name_prompt_error.clone();
         let original = text.clone();
@@ -5442,6 +6409,7 @@ impl FileManagerApp {
         cut: bool,
         dest_dir: PathBuf,
         collisions: Vec<PathBuf>,
+        consume_clipboard: bool,
     ) {
         #[derive(PartialEq)]
         enum Outcome {
@@ -5472,7 +6440,7 @@ impl FileManagerApp {
             });
         match outcome {
             Outcome::Confirm => {
-                self.execute_paste(&sources, cut, &dest_dir, &collisions);
+                self.execute_paste(&sources, cut, &dest_dir, &collisions, consume_clipboard);
             }
             Outcome::Cancel => {}
             Outcome::Stay => {
@@ -5482,6 +6450,7 @@ impl FileManagerApp {
                         cut,
                         dest_dir,
                         collisions,
+                        consume_clipboard,
                     });
                 }
             }
@@ -9181,12 +10150,24 @@ impl eframe::App for FileManagerApp {
             );
             // No central menu during global results: its Paste/New
             // effects would invisibly hit the folder behind the results.
-            if !self.global_results_active() {
+            // Same while the trash view is open.
+            if !self.global_results_active() && !self.trash_view {
                 bg_response.context_menu(|ui| {
                     self.show_central_context_menu(ui);
                 });
             }
-            if self.global_results_active() {
+            if self.trash_view {
+                // Trash replaces list/grid AND search results: while
+                // open, the search field stays usable but its results
+                // are not rendered (dispatch order decides).
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
+                    .show(ui, |ui| {
+                        self.show_trash(ui);
+                    });
+            } else if self.global_results_active() {
                 egui::ScrollArea::vertical()
                     .scroll_bar_visibility(
                         egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
@@ -9199,8 +10180,12 @@ impl eframe::App for FileManagerApp {
                 // empty-folder art (which is for genuinely empty
                 // successful listings). Checked before the art and
                 // independent of the (dismissable) error dialog.
+                // Neither placeholder renders rows, so clear the
+                // row-focus set (invariant: set = last rendered rows).
+                self.row_focus_ids.clear();
                 self.show_load_error_placeholder(ui);
             } else if self.entries.is_empty() && self.error.is_none() {
+                self.row_focus_ids.clear();
                 self.show_empty_state_art(ui);
             } else {
                 egui::ScrollArea::vertical()
@@ -9216,6 +10201,7 @@ impl eframe::App for FileManagerApp {
 
         self.show_error_window(ctx);
         self.show_pending_op(ctx);
+        self.show_open_with(ctx);
         self.show_reader(ctx);
         self.show_missing_tools_window(ctx);
         // Settings persistence last, so every interaction this frame
@@ -12450,6 +13436,512 @@ fn selection_range(order: &[PathBuf], anchor: &Path, target: &Path) -> Vec<PathB
         (target_idx, anchor_idx)
     };
     order[lo..=hi].to_vec()
+}
+
+/// One launchable `.desktop` application for the Open-With dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopApp {
+    /// Desktop id = the `.desktop` file name (dedupe key).
+    pub desktop_id: String,
+    pub name: String,
+    pub exec: String,
+    pub mime_types: Vec<String>,
+}
+
+/// Parses the `[Desktop Entry]` section of a `.desktop` file body
+/// (keys after the next `[` section are ignored). `Type` must be
+/// `Application`; an absent `Type` is treated as `Application`
+/// (documented leniency — real-world launchers occasionally omit
+/// it). `NoDisplay=true` / `Hidden=true` entries are skipped, as
+/// are entries without a `Name` or `Exec`. Localized keys
+/// (`Name[de]`) do not match. The returned `desktop_id` is empty;
+/// `scan_desktop_apps` fills it with the file name.
+fn desktop_entry_parse(content: &str) -> Option<DesktopApp> {
+    let mut in_entry = false;
+    let mut seen_entry = false;
+    let mut name: Option<String> = None;
+    let mut exec: Option<String> = None;
+    let mut mime_types: Vec<String> = Vec::new();
+    let mut no_display = false;
+    let mut hidden = false;
+    let mut type_ok = true;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if in_entry {
+                break;
+            }
+            if trimmed == "[Desktop Entry]" {
+                in_entry = true;
+                seen_entry = true;
+            }
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "Name" => name = Some(value.to_string()),
+            "Exec" => exec = Some(value.to_string()),
+            "MimeType" => {
+                mime_types = value
+                    .split(';')
+                    .map(|part| part.trim().to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect();
+            }
+            "NoDisplay" => no_display = value.eq_ignore_ascii_case("true"),
+            "Hidden" => hidden = value.eq_ignore_ascii_case("true"),
+            "Type" => type_ok = value.eq_ignore_ascii_case("Application"),
+            _ => {}
+        }
+    }
+    if !seen_entry || no_display || hidden || !type_ok {
+        return None;
+    }
+    let name = name.filter(|value| !value.is_empty())?;
+    let exec = exec.filter(|value| !value.is_empty())?;
+    Some(DesktopApp {
+        desktop_id: String::new(),
+        name,
+        exec,
+        mime_types,
+    })
+}
+
+/// Default desktop id for `mime` from a mimeapps.list-style file:
+/// the first `;`-entry of `<mime>=id.desktop` under
+/// `[Default Applications]` (parsing stops at the next section).
+fn default_desktop_id(mime: &str, config_path: &Path) -> Option<String> {
+    let content = std::fs::read(config_path).ok()?;
+    let text = String::from_utf8_lossy(&content);
+    let mut in_default = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            if in_default {
+                break;
+            }
+            in_default = trimmed == "[Default Applications]";
+            continue;
+        }
+        if !in_default {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim() == mime {
+                return value
+                    .split(';')
+                    .map(|part| part.trim())
+                    .find(|part| !part.is_empty())
+                    .map(str::to_string);
+            }
+        }
+    }
+    None
+}
+
+/// `mimeapps.list` location: `$XDG_CONFIG_HOME/mimeapps.list` when
+/// set (and absolute), else `~/.config/mimeapps.list`.
+fn mimeapps_config_path() -> PathBuf {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return path.join("mimeapps.list");
+        }
+    }
+    home_dir().join(".config/mimeapps.list")
+}
+
+/// Application dirs in priority order (earlier wins on dedupe):
+/// `$XDG_DATA_HOME/applications` (when absolute), then
+/// `~/.local/share/applications`, then `/usr/share/applications`.
+fn desktop_app_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            dirs.push(path.join("applications"));
+        }
+    }
+    dirs.push(home_dir().join(".local/share/applications"));
+    dirs.push(PathBuf::from("/usr/share/applications"));
+    dirs
+}
+
+/// Scans `dirs` (in priority order) for `.desktop` apps matching
+/// `mime`, using the real mimeapps.list for default-first ordering.
+/// See `scan_desktop_apps_with_config`.
+fn scan_desktop_apps(mime: &str, dirs: &[PathBuf]) -> Vec<DesktopApp> {
+    scan_desktop_apps_with_config(mime, dirs, &mimeapps_config_path())
+}
+
+/// Reads `*.desktop` files in `dirs` (missing dir skipped),
+/// dedupes by desktop id (file name; earlier dir wins — the id is
+/// marked seen before parsing, so an earlier shadowing entry wins
+/// wholly), filters by exact `MimeType` membership (an empty
+/// MimeType list matches nothing for typed files — every real
+/// handler declares its types), and sorts default-app first (per
+/// `config_path`), then name ascending.
+fn scan_desktop_apps_with_config(
+    mime: &str,
+    dirs: &[PathBuf],
+    config_path: &Path,
+) -> Vec<DesktopApp> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut apps: Vec<DesktopApp> = Vec::new();
+    for dir in dirs {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = read_dir.flatten().map(|entry| entry.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Some(file_name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            if !file_name.ends_with(".desktop") || !seen.insert(file_name.clone()) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(mut app) = desktop_entry_parse(&String::from_utf8_lossy(&bytes)) else {
+                continue;
+            };
+            if !app.mime_types.iter().any(|entry| entry == mime) {
+                continue;
+            }
+            app.desktop_id = file_name;
+            apps.push(app);
+        }
+    }
+    let default_id = default_desktop_id(mime, config_path);
+    apps.sort_by(|a, b| {
+        let a_default = default_id.as_deref() == Some(a.desktop_id.as_str());
+        let b_default = default_id.as_deref() == Some(b.desktop_id.as_str());
+        b_default
+            .cmp(&a_default)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.desktop_id.cmp(&b.desktop_id))
+    });
+    apps
+}
+
+/// Fallback extension → mime table (≤30 entries), used only when
+/// `xdg-mime query filetype` fails or answers empty. `xdg-mime` is
+/// the primary source.
+fn fallback_mime_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "mp3" => "audio/mpeg",
+        "mp4" => "video/mp4",
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "rs" => "text/rustscript",
+        "py" => "text/x-python",
+        "js" => "text/javascript",
+        "ts" => "text/typescript",
+        "c" => "text/x-csrc",
+        "cpp" => "text/x-c++src",
+        "java" => "text/x-java",
+        "go" => "text/x-go",
+        "html" => "text/html",
+        "css" => "text/css",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Mime type of `path`: dirs are `inode/directory`; files go through
+/// external `xdg-mime query filetype` (argv, stdout trimmed), with
+/// the small fallback table on any failure/empty answer. This runs
+/// at menu-open time only, never per frame.
+fn mime_of_target(path: &Path, is_dir: bool) -> String {
+    if is_dir {
+        return "inode/directory".to_string();
+    }
+    let queried = std::process::Command::new("xdg-mime")
+        .args(["query", "filetype"])
+        .arg(path)
+        .output();
+    if let Ok(output) = queried {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    fallback_mime_for_path(path).to_string()
+}
+
+/// Tokenizes a desktop `Exec` value respecting double quotes
+/// (desktop-entry spec: double-quoted arguments, `\"` escapes
+/// inside quotes). Single quotes are ordinary characters.
+fn exec_tokenize(exec: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut started = false;
+    let mut in_quotes = false;
+    let mut chars = exec.chars();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+            } else if ch == '\\' {
+                match chars.next() {
+                    Some(escaped) => current.push(escaped),
+                    None => current.push('\\'),
+                }
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+            started = true;
+        } else if ch.is_whitespace() {
+            if started {
+                tokens.push(std::mem::take(&mut current));
+                started = false;
+            }
+        } else {
+            current.push(ch);
+            started = true;
+        }
+    }
+    if started {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Builds the launch argv from a desktop `Exec` template: standalone
+/// field codes `%f`/`%F` become the target path and `%u`/`%U` its
+/// `file://` URI (first occurrence only; later ones are dropped),
+/// `%i`/`%c`/`%k` and any other standalone `%x` token is removed,
+/// and `%%` becomes a literal `%`. (`%c` removal is deliberate per
+/// spec here, not expanded to the app name; `name` is kept in the
+/// signature for that context.) Embedded codes inside a larger
+/// token are left alone except `%%` → `%`.
+fn exec_argv(exec: &str, target: &Path, _name: &str) -> Vec<String> {
+    let abs = absolutize(target);
+    let target_text = abs.display().to_string();
+    let uri = file_uri_list_payload(std::slice::from_ref(&abs));
+    let mut used_file = false;
+    let mut used_uri = false;
+    let mut argv: Vec<String> = Vec::new();
+    for token in exec_tokenize(exec) {
+        match token.as_str() {
+            "%f" | "%F" => {
+                if !used_file {
+                    argv.push(target_text.clone());
+                    used_file = true;
+                }
+            }
+            "%u" | "%U" => {
+                if !used_uri {
+                    argv.push(uri.clone());
+                    used_uri = true;
+                }
+            }
+            "%%" => argv.push("%".to_string()),
+            token if token.len() == 2 && token.starts_with('%') => {}
+            token => argv.push(token.replace("%%", "%")),
+        }
+    }
+    argv
+}
+
+/// Spawns `argv` detached (stdin/stdout/stderr null). Err names the
+/// program when argv is empty or the spawn fails.
+fn spawn_detached(argv: &[String]) -> Result<(), String> {
+    let Some(program) = argv.first() else {
+        return Err("empty Exec".to_string());
+    };
+    std::process::Command::new(program)
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("{program}: {err}"))
+}
+
+/// Executable candidate: a regular file with any execute bit (unix).
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Finds `name` on a PATH string (split on `:`): a name containing
+/// `/` is checked directly; an empty PATH segment means the current
+/// directory. Pure over the given PATH string (testable).
+fn which_in_path(name: &str, path_var: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let candidate = PathBuf::from(name);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    for segment in path_var.split(':') {
+        let dir = if segment.is_empty() {
+            PathBuf::from(".")
+        } else {
+            PathBuf::from(segment)
+        };
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// External-terminal candidates after `$TERMINAL`, in order.
+const TERMINAL_CANDIDATES: [&str; 9] = [
+    "alacritty",
+    "kitty",
+    "wezterm",
+    "ghostty",
+    "foot",
+    "gnome-terminal",
+    "konsole",
+    "xfce4-terminal",
+    "xterm",
+];
+
+/// First available terminal: `$TERMINAL` (when set) first, then
+/// `TERMINAL_CANDIDATES`, each resolved against `path_var`.
+fn find_terminal(terminal_env: Option<&str>, path_var: &str) -> Option<PathBuf> {
+    if let Some(env_value) = terminal_env {
+        let program = env_value.trim();
+        if !program.is_empty() {
+            if let Some(found) = which_in_path(program, path_var) {
+                return Some(found);
+            }
+        }
+    }
+    TERMINAL_CANDIDATES
+        .iter()
+        .find_map(|name| which_in_path(name, path_var))
+}
+
+/// Wallpaper tools we actually verified: only `swww` (argv
+/// `swww img <path>`). `hyprpaper`'s IPC syntax
+/// (`hyprctl hyprpaper wallpaper ...`) is unverified, so no
+/// hyprpaper branch is implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WallpaperTool {
+    Swww,
+}
+
+fn detect_wallpaper_tool(path_var: &str) -> Option<WallpaperTool> {
+    which_in_path("swww", path_var).map(|_| WallpaperTool::Swww)
+}
+
+fn wallpaper_argv(path: &Path, tool: WallpaperTool) -> Vec<String> {
+    match tool {
+        WallpaperTool::Swww => vec![
+            "swww".to_string(),
+            "img".to_string(),
+            path.display().to_string(),
+        ],
+    }
+}
+
+/// Default archive name for the Compress prompt: a single source
+/// becomes `<stem>.zip` (file stem, falling back to the file name);
+/// multiple sources become `Archive.zip`.
+fn compress_default_name(sources: &[PathBuf]) -> String {
+    if sources.len() == 1 {
+        let source = &sources[0];
+        let stem = source
+            .file_stem()
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                source
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "Archive".to_string());
+        format!("{stem}.zip")
+    } else {
+        "Archive.zip".to_string()
+    }
+}
+
+/// Sorted names of the subdirectories directly inside `dir`
+/// (one level; unreadable dir yields an empty vec).
+fn subdir_names(dir: &Path) -> Vec<String> {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = read_dir
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Trash Size column: formatted length for files (via
+/// `symlink_metadata`, so payload size is the link's own for a
+/// symlink payload), `-` for dirs (and on metadata failure).
+fn trash_size_text(entry: &TrashEntry) -> String {
+    if entry.is_dir {
+        return "-".to_string();
+    }
+    match std::fs::symlink_metadata(&entry.payload_path) {
+        Ok(metadata) => format_size(metadata.len()),
+        Err(_) => "-".to_string(),
+    }
+}
+
+/// Trash Original Location column: the original parent's display,
+/// `/` for the root.
+fn trash_original_parent(entry: &TrashEntry) -> String {
+    match entry.original_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.display().to_string(),
+        _ => "/".to_string(),
+    }
 }
 
 /// Drops selection/anchor/cursor paths no longer present (after a
@@ -19444,5 +20936,254 @@ mod tests {
         assert_eq!(before, after, "unchanged startup must not heal-write");
         assert_eq!(app.persisted_snapshot, Some(app.current_persisted_config()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn uh4_temp_dir(tag: &str) -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("folder-uh4-{tag}-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn desktop_entry_parse_sections_and_skips() {
+        let content = "[Desktop Entry]\nType=Application\nName=Zed Editor\nExec=zed %f\nMimeType=text/plain;inode/directory;\n[Desktop Action new]\nName=Ignored\nExec=nope\n";
+        let app = desktop_entry_parse(content).expect("parses");
+        assert_eq!(app.name, "Zed Editor");
+        assert_eq!(app.exec, "zed %f");
+        assert_eq!(app.mime_types, ["text/plain", "inode/directory"]);
+
+        // Keys before [Desktop Entry] or in a later section ignored;
+        // absent Type treated as Application.
+        let other_first =
+            "[Other]\nName=Wrong\nExec=wrong\n[Desktop Entry]\nName=Right\nExec=right %u\n";
+        let app = desktop_entry_parse(other_first).expect("parses");
+        assert_eq!(app.name, "Right");
+
+        assert!(desktop_entry_parse("[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\n").is_none());
+        assert!(desktop_entry_parse("[Desktop Entry]\nName=X\nExec=x\nHidden=true\n").is_none());
+        assert!(desktop_entry_parse("[Desktop Entry]\nType=Link\nName=X\nExec=x\n").is_none());
+        assert!(desktop_entry_parse("[Desktop Entry]\nExec=x\n").is_none());
+        assert!(desktop_entry_parse("[Desktop Entry]\nName=X\n").is_none());
+        assert!(desktop_entry_parse("Name=X\nExec=x\n").is_none());
+    }
+
+    #[test]
+    fn exec_argv_field_codes_and_quoting() {
+        let target = Path::new("/tmp/some file.txt");
+        assert_eq!(
+            exec_argv("app %f", target, "App"),
+            ["app", "/tmp/some file.txt"]
+        );
+        assert_eq!(
+            exec_argv("app --opt %F", target, "App"),
+            ["app", "--opt", "/tmp/some file.txt"]
+        );
+        // Only the first %f is substituted; later field codes drop.
+        assert_eq!(
+            exec_argv("app %f %f", target, "App"),
+            ["app", "/tmp/some file.txt"]
+        );
+        assert_eq!(
+            exec_argv("app \"a b\" %f", target, "App"),
+            ["app", "a b", "/tmp/some file.txt"]
+        );
+        assert_eq!(
+            exec_argv("app %c %i %k %u", target, "App"),
+            ["app", "file:///tmp/some%20file.txt"]
+        );
+        assert_eq!(exec_argv("app %%", target, "App"), ["app", "%"]);
+        assert_eq!(
+            exec_argv("app \"say \\\"hi\\\"\" %f", target, "App"),
+            ["app", "say \"hi\"", "/tmp/some file.txt"]
+        );
+    }
+
+    #[test]
+    fn scan_desktop_apps_dedupe_default_first_and_mime_filter() {
+        let root = uh4_temp_dir("scan");
+        let user_dir = root.join("user");
+        let sys_dir = root.join("sys");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&sys_dir).unwrap();
+        let write_app = |dir: &Path, id: &str, name: &str, mime: &str| {
+            std::fs::write(
+                dir.join(id),
+                format!("[Desktop Entry]\nType=Application\nName={name}\nExec={id} %f\nMimeType={mime}\n"),
+            )
+            .unwrap();
+        };
+        write_app(&user_dir, "zed.desktop", "Zed User", "text/plain;");
+        write_app(&sys_dir, "zed.desktop", "Zed Sys", "text/plain;");
+        write_app(&sys_dir, "alpha.desktop", "Alpha", "text/plain;");
+        write_app(&sys_dir, "pic.desktop", "Pic", "image/png;");
+        write_app(&sys_dir, "plain.desktop", "Plain", "");
+
+        let config = root.join("mimeapps.list");
+        std::fs::write(
+            &config,
+            "[Default Applications]\ntext/plain=alpha.desktop;zed.desktop;\n[Added Associations]\ntext/plain=zed.desktop\n",
+        )
+        .unwrap();
+        assert_eq!(
+            default_desktop_id("text/plain", &config).as_deref(),
+            Some("alpha.desktop")
+        );
+
+        let apps = scan_desktop_apps_with_config(
+            "text/plain",
+            &[user_dir.clone(), sys_dir.clone()],
+            &config,
+        );
+        let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
+        // Default first, then name asc; zed deduped to the user-dir
+        // entry; image/empty-mime apps filtered out.
+        assert_eq!(names, ["Alpha", "Zed User"]);
+        assert_eq!(apps[1].desktop_id, "zed.desktop");
+
+        assert!(
+            scan_desktop_apps_with_config("application/pdf", &[user_dir, sys_dir], &config,)
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn which_in_path_and_terminal_candidates() {
+        let root = uh4_temp_dir("which");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let make_exec = |name: &str| {
+            let path = bin.join(name);
+            std::fs::write(&path, b"#!/bin/sh\n").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            path
+        };
+        let kitty = make_exec("kitty");
+        let _alacritty = make_exec("alacritty");
+        let path_var = format!("{}:/usr/bin", bin.display());
+        assert_eq!(which_in_path("kitty", &path_var), Some(kitty.clone()));
+        assert_eq!(which_in_path("no-such-term", &path_var), None);
+        // Candidate order: alacritty before kitty in the built-in list.
+        assert_eq!(find_terminal(None, &path_var), Some(bin.join("alacritty")));
+        // $TERMINAL wins when set and found; unknown falls through.
+        assert_eq!(find_terminal(Some("kitty"), &path_var), Some(kitty));
+        assert_eq!(
+            find_terminal(Some("no-such-term-xyz"), &path_var),
+            Some(bin.join("alacritty"))
+        );
+        assert_eq!(find_terminal(None, "/nonexistent-dir-xyz"), None);
+        // A non-executable file does not count.
+        let not_exec = bin.join("notexec");
+        std::fs::write(&not_exec, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&not_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        assert_eq!(which_in_path("notexec", &path_var), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wallpaper_argv_and_detection() {
+        assert_eq!(
+            wallpaper_argv(Path::new("/tmp/a b.png"), WallpaperTool::Swww),
+            ["swww", "img", "/tmp/a b.png"]
+        );
+        let root = uh4_temp_dir("wallpaper");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let swww = bin.join("swww");
+        std::fs::write(&swww, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&swww, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert_eq!(
+            detect_wallpaper_tool(&bin.display().to_string()),
+            Some(WallpaperTool::Swww)
+        );
+        assert_eq!(detect_wallpaper_tool("/nonexistent-dir-xyz"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_default_name_single_and_multi() {
+        assert_eq!(
+            compress_default_name(&[PathBuf::from("/tmp/mydir")]),
+            "mydir.zip"
+        );
+        assert_eq!(
+            compress_default_name(&[PathBuf::from("/tmp/a.txt")]),
+            "a.zip"
+        );
+        assert_eq!(
+            compress_default_name(&[PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]),
+            "Archive.zip"
+        );
+    }
+
+    #[test]
+    fn trash_helpers_range_size_and_parent() {
+        let make_entry = |name: &str, original: &str, is_dir: bool| TrashEntry {
+            info_path: PathBuf::from(format!("/trash/info/{name}.trashinfo")),
+            payload_path: PathBuf::from(format!("/trash/files/{name}")),
+            trashed_name: name.to_string(),
+            original_path: PathBuf::from(original),
+            deletion_date: None,
+            is_dir,
+        };
+        let entries = vec![
+            make_entry("a.txt", "/home/u/docs/a.txt", false),
+            make_entry("b.txt", "/b.txt", false),
+            make_entry("dir", "/home/u/dir", true),
+        ];
+        assert_eq!(trash_original_parent(&entries[0]), "/home/u/docs");
+        assert_eq!(trash_original_parent(&entries[1]), "/");
+        assert_eq!(trash_size_text(&entries[2]), "-");
+        assert_eq!(trash_size_text(&entries[0]), "-"); // missing payload
+
+        // Range selection over displayed info order (reuses the
+        // shared `selection_range` helper, either direction).
+        let order: Vec<PathBuf> = entries.iter().map(|e| e.info_path.clone()).collect();
+        let range = selection_range(&order, &order[2], &order[0]);
+        assert_eq!(range.len(), 3);
+        assert!(selection_range(&order, &order[0], Path::new("/nope")).is_empty());
+    }
+
+    #[test]
+    fn subdir_names_dirs_only_sorted() {
+        let root = uh4_temp_dir("subs");
+        std::fs::create_dir_all(root.join("zeta")).unwrap();
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::write(root.join("file.txt"), b"x").unwrap();
+        assert_eq!(subdir_names(&root), ["alpha", "zeta"]);
+        assert!(subdir_names(&root.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fallback_mime_table_common_types() {
+        assert_eq!(fallback_mime_for_path(Path::new("a.PNG")), "image/png");
+        assert_eq!(fallback_mime_for_path(Path::new("a.md")), "text/markdown");
+        assert_eq!(
+            fallback_mime_for_path(Path::new("a.docx")),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            fallback_mime_for_path(Path::new("a.zzz")),
+            "application/octet-stream"
+        );
+        assert_eq!(mime_of_target(Path::new("/tmp"), true), "inode/directory");
     }
 }

@@ -765,10 +765,12 @@ fn stream_index_cache_from_walk(
         let _ = std::fs::remove_file(&tmp_path);
         return Ok(false);
     }
-    let result = write_result.and_then(|()| writer.flush()).and_then(|()| {
-        drop(writer);
-        std::fs::rename(&tmp_path, cache_path)
-    });
+    // Drop the writer before any cleanup/rename below: on a
+    // write/flush error the `and_then` chain would otherwise leave
+    // `writer` alive while the temp file is removed.
+    let flush_result = write_result.and_then(|()| writer.flush());
+    drop(writer);
+    let result = flush_result.and_then(|()| std::fs::rename(&tmp_path, cache_path));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
     }
