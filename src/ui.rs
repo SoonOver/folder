@@ -354,8 +354,85 @@ pub(crate) struct HighlightCache {
 /// One PDF render worker result: RGBA bytes + dimensions AFTER
 /// downscale to `PDF_MAX_DIMENSION`, or the render/decode error text.
 pub(crate) struct PdfResult {
+    path: PathBuf,
     page: u32,
+    tag: u64,
     result: Result<(Vec<u8>, u32, u32), String>,
+}
+
+/// One render job for the single PDF worker thread. `tag` is a
+/// monotonically increasing app-level counter: queued requests for
+/// the same path collapse to the highest tag (latest page wins).
+pub(crate) struct PdfRequest {
+    path: PathBuf,
+    page: u32,
+    dpi: u32,
+    tag: u64,
+}
+
+/// Collapse drained requests to the latest per path (highest tag),
+/// ordered by tag. Pure reduction, unit-tested.
+fn collapse_pdf_requests(requests: Vec<PdfRequest>) -> Vec<PdfRequest> {
+    let mut latest: HashMap<PathBuf, PdfRequest> = HashMap::new();
+    for req in requests {
+        match latest.get(&req.path) {
+            Some(existing) if existing.tag > req.tag => {}
+            _ => {
+                latest.insert(req.path.clone(), req);
+            }
+        }
+    }
+    let mut out: Vec<PdfRequest> = latest.into_values().collect();
+    out.sort_by_key(|req| req.tag);
+    out
+}
+
+/// The one app-level PDF worker: unbounded request channel (the
+/// worker's drain-collapse makes backlog harmless — stale queued
+/// pages are dropped before rendering), a results channel, and the
+/// set of `(path, page)` pairs enqueued but not yet drained by the
+/// UI. Only the app state owns the sender, so dropping the app
+/// disconnects the worker thread after its current render.
+struct PdfWorker {
+    tx: mpsc::Sender<PdfRequest>,
+    rx: mpsc::Receiver<PdfResult>,
+    in_flight: HashSet<(PathBuf, u32)>,
+}
+
+/// Worker thread loop: block on the first request, drain everything
+/// already queued non-blockingly, collapse to latest-per-path, then
+/// render each survivor. Requests arriving mid-render wait in the
+/// channel and collapse on the next drain. A panicking render is
+/// reported as the usual `Err` result (catch_unwind), so the UI's
+/// `pending` bookkeeping always completes.
+fn pdf_worker_loop(rx: mpsc::Receiver<PdfRequest>, tx: mpsc::Sender<PdfResult>) {
+    while let Ok(first) = rx.recv() {
+        let mut drained = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            drained.push(more);
+        }
+        for req in collapse_pdf_requests(drained) {
+            let path = req.path.clone();
+            let page = req.page;
+            let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                render_pdf_thumb(&path, page, req.dpi)
+            })) {
+                Ok(result) => result,
+                Err(_) => Err("halamannya gagal ditampilkan (render error)".to_string()),
+            };
+            if tx
+                .send(PdfResult {
+                    path,
+                    page,
+                    tag: req.tag,
+                    result,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// Image worker result: downscaled RGBA, its dims, and the original
@@ -503,10 +580,10 @@ pub enum ReaderState {
         /// `PDF_CACHE_MAX_PAGES` (oldest inserted evicted first).
         cache: HashMap<u32, egui::TextureHandle>,
         cache_order: VecDeque<u32>,
-        /// Pages with a render worker in flight.
+        /// Pages wanted (target/pre-fetch) whose results have not
+        /// landed yet. Rendered by the single app-level PDF worker;
+        /// this session never holds a worker sender.
         pending: HashSet<u32>,
-        tx: Option<mpsc::Sender<PdfResult>>,
-        rx: Option<mpsc::Receiver<PdfResult>>,
     },
     Docx {
         path: PathBuf,
@@ -716,6 +793,14 @@ pub struct FileManagerApp {
     /// Last PDF page-change render failure, shown as a banner inside the
     /// Reader window (the previous page stays visible).
     reader_page_error: Option<String>,
+    /// Single lazily-created PDF render worker (latest-wins queue).
+    pdf_worker: Option<PdfWorker>,
+    /// Monotonic tag stamped on every PDF request.
+    pdf_tag_counter: u64,
+    /// Worker results drained from the channel but not yet consumed
+    /// by their session (background tabs drain on next activation;
+    /// capped, oldest dropped).
+    pdf_pending_results: VecDeque<PdfResult>,
     /// Global whole-disk search mode (toggled next to the search field).
     global_search: bool,
     /// Streaming results of the current global search.
@@ -828,6 +913,9 @@ impl Default for FileManagerApp {
             sessions: Vec::new(),
             active_session: 0,
             reader_page_error: None,
+            pdf_worker: None,
+            pdf_tag_counter: 0,
+            pdf_pending_results: VecDeque::new(),
             global_search: false,
             search_results: Vec::new(),
             search_rx: None,
@@ -991,6 +1079,116 @@ impl FileManagerApp {
     /// [`THUMB_CACHE_MAX`]); failures land in `thumb_failed` (badge
     /// shown, never retried this session). Keeps repaints coming
     /// while any worker is still in flight.
+    /// Create the single PDF worker thread on first use. It exits
+    /// when every sender is dropped — the app state holds the only
+    /// sender, so that is app shutdown (the process exits without
+    /// joining, which is fine for egui).
+    fn ensure_pdf_worker(&mut self) {
+        if self.pdf_worker.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = mpsc::channel::<PdfRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<PdfResult>();
+        std::thread::spawn(move || pdf_worker_loop(req_rx, res_tx));
+        self.pdf_worker = Some(PdfWorker {
+            tx: req_tx,
+            rx: res_rx,
+            in_flight: HashSet::new(),
+        });
+    }
+
+    fn pdf_inflight_contains(&self, path: &Path, page: u32) -> bool {
+        self.pdf_worker
+            .as_ref()
+            .is_some_and(|worker| worker.in_flight.contains(&(path.to_path_buf(), page)))
+    }
+
+    /// Enqueue a page render on the single worker. Returns `false`
+    /// only when a prefetch is skipped by the in-flight cap or the
+    /// send fails; `true` when enqueued or already in flight. Target
+    /// requests always enqueue (the worker's latest-wins collapse
+    /// makes rapid page flips cheap); prefetches stop at 2 in flight.
+    fn request_pdf_page(&mut self, path: &Path, page: u32, prefetch: bool) -> bool {
+        self.ensure_pdf_worker();
+        self.pdf_tag_counter = self.pdf_tag_counter.wrapping_add(1);
+        let tag = self.pdf_tag_counter;
+        let key = (path.to_path_buf(), page);
+        let Some(worker) = self.pdf_worker.as_mut() else {
+            return false;
+        };
+        if worker.in_flight.contains(&key) {
+            return true;
+        }
+        if prefetch && worker.in_flight.len() >= 2 {
+            return false;
+        }
+        worker.in_flight.insert(key.clone());
+        let sent = worker.tx.send(PdfRequest {
+            path: path.to_path_buf(),
+            page,
+            dpi: 150,
+            tag,
+        });
+        if sent.is_err() {
+            worker.in_flight.remove(&key);
+            return false;
+        }
+        true
+    }
+
+    /// Drain finished worker results into the app-level buffer
+    /// (cap 64, oldest dropped), clearing in-flight marks. Runs only
+    /// while a PDF session is active; background sessions pick their
+    /// results out of the buffer when next rendered.
+    fn drain_pdf_worker(&mut self) {
+        let mut incoming: Vec<PdfResult> = Vec::new();
+        if let Some(worker) = self.pdf_worker.as_mut() {
+            while let Ok(result) = worker.rx.try_recv() {
+                let key = (result.path.clone(), result.page);
+                worker.in_flight.remove(&key);
+                incoming.push(result);
+            }
+        }
+        for result in incoming {
+            if self.pdf_pending_results.len() >= 64 {
+                self.pdf_pending_results.pop_front();
+            }
+            self.pdf_pending_results.push_back(result);
+        }
+    }
+
+    /// Prefetch the pages neighbouring `center` (next first, then
+    /// previous) when in range and neither cached nor already
+    /// pending. Opportunistic only: skipped neighbours become the
+    /// target itself when the user turns to them.
+    fn pdf_prefetch_neighbors(
+        &mut self,
+        path: &Path,
+        pages: u32,
+        center: u32,
+        cache: &HashMap<u32, egui::TextureHandle>,
+        pending: &mut HashSet<u32>,
+    ) {
+        if pending.len() >= 3 {
+            return;
+        }
+        for neighbor in [center.saturating_add(1), center.saturating_sub(1)] {
+            if pending.len() >= 3 {
+                break;
+            }
+            if neighbor >= 1
+                && neighbor <= pages
+                && !cache.contains_key(&neighbor)
+                && !pending.contains(&neighbor)
+            {
+                pending.insert(neighbor);
+                if !self.request_pdf_page(path, neighbor, true) {
+                    pending.remove(&neighbor);
+                }
+            }
+        }
+    }
+
     fn poll_thumbs(&mut self, ctx: &egui::Context) {
         let mut disconnected = false;
         if let Some(rx) = &self.thumb_rx {
@@ -3020,20 +3218,34 @@ impl FileManagerApp {
                 cache,
                 cache_order,
                 pending,
-                tx,
-                rx,
             } => {
+                // Drain the single worker into the app buffer, then
+                // take this session's results out of it (other tabs'
+                // results stay buffered until they activate).
+                self.drain_pdf_worker();
                 let mut results: Vec<PdfResult> = Vec::new();
-                if let Some(receiver) = rx.as_ref() {
-                    // Disconnected is unreachable while this state is
-                    // alive: it retains a `tx` clone (set at
-                    // construction; spawns only happen through it),
-                    // and workers now send an Err result on panic
-                    // instead of dying. `while let` ends identically
-                    // on Empty/Disconnected.
-                    while let Ok(result) = receiver.try_recv() {
+                let mut remaining: VecDeque<PdfResult> = VecDeque::new();
+                while let Some(result) = self.pdf_pending_results.pop_front() {
+                    if result.path == *pdf_path {
                         results.push(result);
+                    } else {
+                        remaining.push_back(result);
                     }
+                }
+                self.pdf_pending_results = remaining;
+                // Ensure the current page is actually queued: covers
+                // the initial page-1 request (pending from open) and
+                // requests the worker collapse dropped while queued.
+                // A just-extracted result (success or failure) means
+                // this frame neither needs nor retries a new request;
+                // after a failure `pending` no longer holds the page,
+                // so the Retry button owns re-enqueueing.
+                if pending.contains(page)
+                    && !cache.contains_key(page)
+                    && !results.iter().any(|r| r.page == *page)
+                    && !self.pdf_inflight_contains(pdf_path, *page)
+                {
+                    self.request_pdf_page(pdf_path, *page, false);
                 }
                 for result in results {
                     pending.remove(&result.page);
@@ -3058,16 +3270,13 @@ impl FileManagerApp {
                             if is_current {
                                 *displayed_page = Some(result.page);
                                 self.reader_page_error = None;
-                                if let Some(sender) = tx.as_ref() {
-                                    pdf_prefetch_neighbors(
-                                        pdf_path,
-                                        *pages,
-                                        result.page,
-                                        sender,
-                                        cache,
-                                        pending,
-                                    );
-                                }
+                                self.pdf_prefetch_neighbors(
+                                    pdf_path,
+                                    *pages,
+                                    result.page,
+                                    cache,
+                                    pending,
+                                );
                             }
                         }
                         Err(err) => {
@@ -3139,6 +3348,7 @@ impl FileManagerApp {
         let mut open = true;
         let mut close_clicked = false;
         let mut pending_page: Option<u32> = None;
+        let mut pdf_retry_clicked = false;
         #[derive(PartialEq)]
         enum ConfirmAction {
             None,
@@ -5206,7 +5416,17 @@ impl FileManagerApp {
                         }
                     });
                     if let Some(err) = &page_error {
-                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                            // Page 1 never landed (nothing on screen,
+                            // Prev disabled): offer an explicit retry.
+                            if displayed_page.is_none()
+                                && !pending.contains(page)
+                                && ui.button("Retry").clicked()
+                            {
+                                pdf_retry_clicked = true;
+                            }
+                        });
                     }
                     // Current page if cached; otherwise keep showing the
                     // previously displayed page while the target renders.
@@ -5729,6 +5949,26 @@ impl FileManagerApp {
                 neighbor_after_close(active_idx, self.sessions.len()).unwrap_or(0);
             return;
         }
+        if pdf_retry_clicked {
+            // Re-enqueue the current page on the worker and clear
+            // the failure banner; the poll arm above drives the
+            // result back in like any other render.
+            if let ReaderState::Pdf {
+                path,
+                page,
+                pages,
+                pending,
+                ..
+            } = &mut state
+            {
+                if *page >= 1 && *page <= *pages {
+                    self.reader_page_error = None;
+                    pending.insert(*page);
+                    self.request_pdf_page(path, *page, false);
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+        }
         if let Some(target) = pending_page {
             // Async page turn: show a cached page immediately (+prefetch
             // neighbours), otherwise spawn the render worker and keep
@@ -5741,7 +5981,6 @@ impl FileManagerApp {
                 displayed_page,
                 cache,
                 pending,
-                tx,
                 ..
             } = &mut state
             {
@@ -5750,15 +5989,13 @@ impl FileManagerApp {
                     if cache.contains_key(&target) {
                         *displayed_page = Some(target);
                         self.reader_page_error = None;
-                        if let Some(sender) = tx.as_ref() {
-                            pdf_prefetch_neighbors(path, *pages, target, sender, cache, pending);
-                        }
+                        self.pdf_prefetch_neighbors(path, *pages, target, cache, pending);
                     } else if !pending.contains(&target) {
-                        if let Some(sender) = tx.as_ref() {
-                            pending.insert(target);
-                            spawn_pdf_render(path, target, sender.clone());
-                        }
+                        pending.insert(target);
+                        self.request_pdf_page(path, target, false);
                     }
+                    // Already pending: the poll arm re-enqueues if
+                    // the worker dropped it during a collapse.
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
             }
@@ -8385,10 +8622,11 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                 path,
             },
             Ok(pages) => {
-                let (tx, rx) = mpsc::channel();
+                // Page 1 is marked wanted; the poll arm in
+                // `show_reader` enqueues it on the app-level worker
+                // on the first frame (sessions hold no sender).
                 let mut pending = HashSet::new();
                 pending.insert(1);
-                spawn_pdf_render(&path, 1, tx.clone());
                 ReaderState::Pdf {
                     path,
                     page: 1,
@@ -8397,8 +8635,6 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     cache: HashMap::new(),
                     cache_order: VecDeque::new(),
                     pending,
-                    tx: Some(tx),
-                    rx: Some(rx),
                 }
             }
             Err(err) => ReaderState::Error {
@@ -8958,23 +9194,11 @@ fn downscale_image_rgba(
     ))
 }
 
-/// Spawn the PDF page render worker (pdftoppm + PNG decode +
-/// downscale, all off the UI thread) reporting on `tx`.
-fn spawn_pdf_render(path: &Path, page: u32, tx: mpsc::Sender<PdfResult>) {
-    let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        // catch_unwind: the Reader state retains a `tx` clone, so a
-        // panicking worker would never disconnect the channel and
-        // `pending` would never clear ("Rendering…" forever). On
-        // panic, report through the normal Err result instead.
-        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            render_pdf_page_png(&path, page, 150).and_then(|png| decode_pdf_page_rgba(&png))
-        })) {
-            Ok(result) => result,
-            Err(_) => Err("halamannya gagal ditampilkan (render error)".to_string()),
-        };
-        let _ = tx.send(PdfResult { page, result });
-    });
+/// Render one PDF page thumbnail: pdftoppm PNG + decode +
+/// downscale to `PDF_MAX_DIMENSION`. Runs on the single PDF worker
+/// thread (see `pdf_worker_loop`), never the UI thread.
+fn render_pdf_thumb(path: &Path, page: u32, dpi: u32) -> Result<(Vec<u8>, u32, u32), String> {
+    render_pdf_page_png(path, page, dpi).and_then(|png| decode_pdf_page_rgba(&png))
 }
 
 /// Create a NON-recursive watcher on `dir` (current folder only;
@@ -9130,37 +9354,6 @@ fn pdf_cache_insert(
         };
         order.retain(|p| *p != victim);
         cache.remove(&victim);
-    }
-}
-
-/// Prefetch the pages neighbouring `center` (next first, then
-/// previous) when in range and neither cached nor already pending.
-/// Bounded: at most 3 renders in flight (this is opportunistic
-/// prefetch only; a skipped neighbour becomes the target itself
-/// when the user turns to it).
-fn pdf_prefetch_neighbors(
-    path: &Path,
-    pages: u32,
-    center: u32,
-    tx: &mpsc::Sender<PdfResult>,
-    cache: &HashMap<u32, egui::TextureHandle>,
-    pending: &mut HashSet<u32>,
-) {
-    if pending.len() >= 3 {
-        return;
-    }
-    for neighbor in [center.saturating_add(1), center.saturating_sub(1)] {
-        if pending.len() >= 3 {
-            break;
-        }
-        if neighbor >= 1
-            && neighbor <= pages
-            && !cache.contains_key(&neighbor)
-            && !pending.contains(&neighbor)
-        {
-            pending.insert(neighbor);
-            spawn_pdf_render(path, neighbor, tx.clone());
-        }
     }
 }
 
@@ -11361,6 +11554,30 @@ mod tests {
     }
 
     #[test]
+    fn pdf_collapse_keeps_latest_tag_per_path() {
+        let req = |path: &str, page: u32, tag: u64| PdfRequest {
+            path: PathBuf::from(path),
+            page,
+            dpi: 150,
+            tag,
+        };
+        let out = collapse_pdf_requests(vec![
+            req("/a.pdf", 1, 1),
+            req("/a.pdf", 5, 3),
+            req("/b.pdf", 2, 2),
+            req("/a.pdf", 3, 2),
+        ]);
+        assert_eq!(out.len(), 2);
+        // Ordered by tag: /b.pdf (tag 2) then the latest /a.pdf (tag 3).
+        assert_eq!(out[0].path, PathBuf::from("/b.pdf"));
+        assert_eq!(out[0].page, 2);
+        assert_eq!(out[1].path, PathBuf::from("/a.pdf"));
+        assert_eq!(out[1].page, 5);
+        assert_eq!(out[1].tag, 3);
+        assert!(collapse_pdf_requests(Vec::new()).is_empty());
+    }
+
+    #[test]
     fn md_cache_hash_stable_and_change_sensitive() {
         assert_eq!(md_text_hash("same text"), md_text_hash("same text"));
         assert!(!md_cache_needs_rebuild(
@@ -11725,8 +11942,6 @@ mod tests {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             pending: HashSet::new(),
-            tx: None,
-            rx: None,
         };
         assert!(!reader_blocks_app_close(std::slice::from_ref(&pdf)));
         let error = ReaderState::Error {
@@ -12163,8 +12378,6 @@ mod tests {
             cache: HashMap::new(),
             cache_order: VecDeque::new(),
             pending: HashSet::new(),
-            tx: None,
-            rx: None,
         };
         assert!(retarget_reader_path(
             &mut pdf,
