@@ -33,11 +33,28 @@
 //! [`RunHandle::write_stdin`] and signals EOF via
 //! [`RunHandle::close_stdin`]. Programs requiring a TTY (isatty
 //! checks, raw-mode/ncurses UIs, password prompts reading
-//! `/dev/tty`) are unsupported.
+//! `/dev/tty`) are unsupported in piped mode via [`start`].
+//!
+//! PTY mode via [`start_pty`]: build/compile steps before the final
+//! step run piped exactly as in [`start`]; only the FINAL step runs
+//! under a pseudo-terminal (merged stdout+stderr stream, emitted as
+//! [`OutStream::Stdout`] lines — the stream distinction is lost under
+//! a PTY). A 1-step plan's single step is the PTY step. PTY stdin is
+//! still line-oriented: `write_stdin` appends `\n` exactly as piped
+//! mode (raw-mode TUIs need per-keystroke writes — a future API).
+//! `close_stdin` on a PTY handle writes the cooked-mode VEOF byte
+//! (0x04, Ctrl-D, no newline), which gives the reader EOF on a
+//! canonical-mode line discipline, and takes the writer slot so later
+//! writes Err like piped mode. PTY children are session leaders
+//! (portable-pty's unix `pre_exec` calls `setsid()`), so `stop()`
+//! kills the whole process group with `killpg(pid, SIGKILL)` first —
+//! never do that for piped children, which share Folder's process
+//! group and would take Folder down with them.
 
+use portable_pty::{native_pty_system, Child as PtyChildTrait, CommandBuilder, MasterPty, PtySize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -363,12 +380,92 @@ pub fn plan_for(path: &Path) -> Option<RunPlan> {
     }
 }
 
+/// Stdin side of a running step: a pipe for piped steps, or the PTY
+/// master writer for the PTY step. Both accept line+`\n` writes;
+/// they differ only in `close_stdin` semantics (see
+/// [`RunHandle::close_stdin`]).
+enum StdinWriter {
+    Pipe(ChildStdin),
+    Pty(Box<dyn Write + Send>),
+}
+
+impl Write for StdinWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            StdinWriter::Pipe(w) => w.write(buf),
+            StdinWriter::Pty(w) => w.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            StdinWriter::Pipe(w) => w.flush(),
+            StdinWriter::Pty(w) => w.flush(),
+        }
+    }
+}
+
+/// A running step's child, in either execution mode. The variants
+/// stay distinct (rather than one boxed trait object) so piped mode
+/// keeps std `Child::kill` byte-for-behavior (SIGKILL), while PTY
+/// mode can do a process-group kill.
+enum RunningChild {
+    Piped(Child),
+    Pty(Box<dyn PtyChildTrait + Send + Sync>),
+}
+
+/// Kill a PTY child: process-group SIGKILL first, then the portable
+/// child kill (SIGHUP on unix) as fallback.
+///
+/// portable-pty 0.9.0's unix spawn (`src/unix.rs`, slave
+/// `spawn_command` → `Stdio`-based spawn with a `pre_exec` hook)
+/// calls `libc::setsid()` in the child before exec, making it a
+/// session leader: `pgid == pid`. `killpg(pid, SIGKILL)` therefore
+/// reaches the child *and* every grandchild that did not itself call
+/// `setsid()` — exactly what `stop()` needs for e.g. a program that
+/// spawned its own `sleep`.
+///
+/// NEVER use this on a piped child: piped children share Folder's
+/// process group, so `killpg(grandchild_pid...)` / `killpg(own pgid)`
+/// semantics would kill Folder itself. Piped mode keeps
+/// `Child::kill` ONLY.
+fn kill_pty_child(child: &mut (dyn PtyChildTrait + Send + Sync)) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = child.process_id() {
+            // pgid == pid, see fn doc. Return value deliberately
+            // ignored: ESRCH (group already gone) is fine, and the
+            // fallback kill below still runs.
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+fn kill_running_child(child: &mut RunningChild) {
+    match child {
+        RunningChild::Piped(c) => {
+            let _ = c.kill();
+        }
+        RunningChild::Pty(c) => kill_pty_child(c.as_mut()),
+    }
+}
+
 pub struct RunHandle {
     pub rx: mpsc::Receiver<RunEvent>,
     stop_requested: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    child: Arc<Mutex<Option<RunningChild>>>,
+    stdin: Arc<Mutex<Option<StdinWriter>>>,
+    /// PTY master for the running PTY step (resize); `None` for
+    /// piped handles and between steps. Locking discipline matches
+    /// the other slots: never held together with child/stdin locks.
+    pty_master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    /// True only for handles created by [`start_pty`]. Distinguishes
+    /// "piped handle" (resize always Err) from a PTY handle whose
+    /// master slot is temporarily empty (e.g. still compiling).
+    is_pty: bool,
 }
 
 impl RunHandle {
@@ -376,6 +473,12 @@ impl RunHandle {
     /// any. The manager thread then sends `Finished(None)` (documented
     /// choice: a stopped run has no exit code). Safe to call multiple
     /// times or after the run has finished.
+    ///
+    /// Piped child: `Child::kill()` only (SIGKILL) — see
+    /// [`kill_running_child`] for why `killpg` must never be used
+    /// there. PTY child: process-group SIGKILL first (the child is a
+    /// session leader, so grandchildren die too), then the portable
+    /// kill fallback.
     pub fn stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
         let mut guard = match self.child.lock() {
@@ -383,8 +486,33 @@ impl RunHandle {
             Err(poisoned) => poisoned.into_inner(),
         };
         if let Some(child) = guard.as_mut() {
-            let _ = child.kill();
+            kill_running_child(child);
         }
+    }
+
+    /// Resize the PTY of a [`start_pty`] handle to `cols`×`rows`
+    /// (sends SIGWINCH to the child via the kernel winsize update).
+    /// `Err` for piped handles, and for PTY handles whose PTY step
+    /// is not currently running (still compiling, or finished).
+    pub fn resize_pty(&self, cols: u16, rows: u16) -> Result<(), String> {
+        if !self.is_pty {
+            return Err("not a PTY handle".to_string());
+        }
+        let guard = match self.pty_master.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(master) = guard.as_ref() else {
+            return Err("program is not running".to_string());
+        };
+        master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("failed to resize PTY: {e}"))
     }
 
     pub fn is_running(&self) -> bool {
@@ -423,12 +551,22 @@ impl RunHandle {
     }
 
     /// Close the child's stdin (the child sees EOF). Takes the
-    /// [`ChildStdin`] handle out of the shared slot and drops it;
-    /// subsequent [`Self::write_stdin`] calls return
+    /// stdin handle out of the shared slot and drops it; subsequent
+    /// [`Self::write_stdin`] calls return
     /// `Err("program is not running")`. Harmless no-op when no stdin
     /// slot is present (e.g. after the run already finished). The
     /// manager thread also clears the slot at the end of each step,
     /// so this never races a double-take into a panic.
+    ///
+    /// Piped mode: dropping the pipe writer is the EOF. PTY mode
+    /// has no pipe close to drop, so instead this writes a single
+    /// VEOF byte (0x04, Ctrl-D, no newline): in cooked/canonical
+    /// mode the line discipline delivers EOF to the reading program
+    /// (at an empty line; mid-line it flushes the partial line). The
+    /// taken writer is then dropped, so — exactly like piped mode —
+    /// the slot is empty and later writes Err. Note dropping a PTY
+    /// master writer is not itself the EOF signal here; the 0x04
+    /// byte is.
     pub fn close_stdin(&self) {
         let taken = {
             let mut guard = match self.stdin.lock() {
@@ -437,7 +575,12 @@ impl RunHandle {
             };
             guard.take()
         };
-        drop(taken);
+        if let Some(StdinWriter::Pty(mut w)) = taken {
+            let _ = w.write_all(&[0x04]);
+            let _ = w.flush();
+            drop(w);
+        }
+        // Pipe variant (or None): plain drop taken above is the EOF.
     }
 }
 
@@ -494,7 +637,25 @@ where
             match br.read_until(b'\n', &mut buf) {
                 Ok(0) => break,
                 Ok(_) => {}
-                Err(_) => break,
+                Err(_) => {
+                    // PTY masters return EIO (not Ok(0)) once the last
+                    // slave side closes; whatever partial line was
+                    // accumulated is still in `buf`. Emit it (same
+                    // lossy discipline) before giving up, so a final
+                    // unterminated line is not silently lost.
+                    let had_partial = !buf.is_empty();
+                    if buf.last() == Some(&b'\n') {
+                        buf.pop();
+                        if buf.last() == Some(&b'\r') {
+                            buf.pop();
+                        }
+                    }
+                    if had_partial {
+                        let line = String::from_utf8_lossy(&buf).into_owned();
+                        let _ = tx.send(RunEvent::Line(stream, line));
+                    }
+                    break;
+                }
             }
             if buf.last() == Some(&b'\n') {
                 buf.pop();
@@ -515,9 +676,20 @@ where
 /// by the manager thread only, after each step's wait outcome is
 /// known and before any terminal event for that step — hence the
 /// slot is already empty by the time `Finished`/`Failed` is sent.
-fn clear_stdin_slot(stdin_slot: &Arc<Mutex<Option<ChildStdin>>>) {
+fn clear_stdin_slot(stdin_slot: &Arc<Mutex<Option<StdinWriter>>>) {
     let taken = {
         let mut guard = match stdin_slot.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.take()
+    };
+    drop(taken);
+}
+
+fn clear_pty_master_slot(master_slot: &Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>) {
+    let taken = {
+        let mut guard = match master_slot.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -529,18 +701,33 @@ fn clear_stdin_slot(stdin_slot: &Arc<Mutex<Option<ChildStdin>>>) {
 /// Run the plan's steps in order. Always sends exactly one terminal
 /// event (`Finished` or `Failed`) before returning. Readers are
 /// joined before any terminal event, so no `Line` follows it.
-fn execute_steps(
-    steps: &[RunStep],
-    file_str: &str,
-    exe_str: &str,
-    tx: &mpsc::Sender<RunEvent>,
-    stop_requested: &AtomicBool,
-    child_slot: &Arc<Mutex<Option<Child>>>,
-    stdin_slot: &Arc<Mutex<Option<ChildStdin>>>,
-) {
+///
+/// When `pty_size` is `Some` ([`start_pty`]), every step except the
+/// final one runs piped exactly as in [`start`]; the final step runs
+/// under a PTY (see module docs). `pty_master` receives that step's
+/// master while it runs so [`RunHandle::resize_pty`] can reach it.
+/// Shared state handed to [`execute_steps`] (bundled to keep its
+/// argument list readable).
+struct StepCtx<'a> {
+    tx: &'a mpsc::Sender<RunEvent>,
+    stop_requested: &'a AtomicBool,
+    child_slot: &'a Arc<Mutex<Option<RunningChild>>>,
+    stdin_slot: &'a Arc<Mutex<Option<StdinWriter>>>,
+    pty_size: Option<PtySize>,
+    pty_master_slot: &'a Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+}
+
+fn execute_steps(steps: &[RunStep], file_str: &str, exe_str: &str, ctx: &StepCtx<'_>) {
+    let tx = ctx.tx;
+    let stop_requested = ctx.stop_requested;
+    let child_slot = ctx.child_slot;
+    let stdin_slot = ctx.stdin_slot;
+    let pty_size = ctx.pty_size;
+    let pty_master_slot = ctx.pty_master_slot;
     let mut last_code: Option<i32> = None;
 
-    for step in steps {
+    for (step_idx, step) in steps.iter().enumerate() {
+        let is_final_step = step_idx + 1 == steps.len();
         if stop_requested.load(Ordering::SeqCst) {
             let _ = tx.send(RunEvent::Finished(None));
             return;
@@ -567,25 +754,112 @@ fn execute_steps(
             return;
         }
 
-        let mut cmd = Command::new(&resolved);
-        cmd.args(&args)
-            .current_dir(&step.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        // PTY only for the final step (and only when the caller asked
+        // for PTY mode via start_pty); all earlier steps — and every
+        // step of a piped start() — take the unchanged piped path.
+        let use_pty = is_final_step && pty_size.is_some();
 
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.send(RunEvent::Failed(format!("failed to start {program}: {e}")));
-                return;
+        let mut running_child: RunningChild;
+        let stdin_handle: Option<StdinWriter>;
+        let out_handle: Option<thread::JoinHandle<()>>;
+        let err_handle: Option<thread::JoinHandle<()>>;
+
+        if use_pty {
+            let size = pty_size.expect("use_pty checked pty_size.is_some()");
+            let pty_system = native_pty_system();
+            let pair = match pty_system.openpty(size) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(RunEvent::Failed(format!(
+                        "failed to create PTY for {program}: {e}"
+                    )));
+                    return;
+                }
+            };
+            let portable_pty::PtyPair { master, slave } = pair;
+            // Drop our slave end in the parent after spawn (below), so
+            // the PTY reader sees EOF once every slave fd closes.
+            // Caveat (accepted, same tradeoff as piped mode): a
+            // grandchild that inherits the slave fd keeps EOF away and
+            // the reader join below can block — we do not redesign
+            // around that here.
+
+            let mut pty_cmd = CommandBuilder::new(&resolved);
+            pty_cmd.args(&args);
+            pty_cmd.cwd(&step.cwd);
+            pty_cmd.env("TERM", "xterm-256color");
+            let pty_child = match slave.spawn_command(pty_cmd) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(RunEvent::Failed(format!("failed to start {program}: {e}")));
+                    return;
+                }
+            };
+            drop(slave);
+            running_child = RunningChild::Pty(pty_child);
+
+            // Reader/writer from the master. take_writer may succeed
+            // only once (portable-pty tracks that); we are the sole
+            // taker. Store the master itself in its slot (own lock
+            // block) for resize_pty before cloning reader/writer.
+            let pty_reader = match master.try_clone_reader() {
+                Ok(r) => r,
+                Err(e) => {
+                    kill_running_child(&mut running_child);
+                    let _ = tx.send(RunEvent::Failed(format!(
+                        "failed to read PTY for {program}: {e}"
+                    )));
+                    return;
+                }
+            };
+            let pty_writer = match master.take_writer() {
+                Ok(w) => w,
+                Err(e) => {
+                    kill_running_child(&mut running_child);
+                    let _ = tx.send(RunEvent::Failed(format!(
+                        "failed to open PTY writer for {program}: {e}"
+                    )));
+                    return;
+                }
+            };
+            {
+                let mut guard = match pty_master_slot.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *guard = Some(master);
             }
-        };
-        let stdout_pipe = child.stdout.take();
-        let stderr_pipe = child.stderr.take();
-        let stdin_handle = child.stdin.take();
-        // Lock ordering: stdin-slot and child-slot locks are never
-        // held simultaneously; store each in its own block.
+            stdin_handle = Some(StdinWriter::Pty(pty_writer));
+            // Merged stream: all PTY output is reported as Stdout;
+            // the stdout/stderr distinction does not exist under a PTY.
+            out_handle = Some(spawn_reader(pty_reader, OutStream::Stdout, tx.clone()));
+            err_handle = None;
+        } else {
+            let mut cmd = Command::new(&resolved);
+            cmd.args(&args)
+                .current_dir(&step.cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = tx.send(RunEvent::Failed(format!("failed to start {program}: {e}")));
+                    return;
+                }
+            };
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let piped_stdin = child.stdin.take();
+            running_child = RunningChild::Piped(child);
+            stdin_handle = piped_stdin.map(StdinWriter::Pipe);
+            out_handle = stdout_pipe.map(|s| spawn_reader(s, OutStream::Stdout, tx.clone()));
+            err_handle = stderr_pipe.map(|s| spawn_reader(s, OutStream::Stderr, tx.clone()));
+        }
+
+        // Lock ordering: stdin-slot, child-slot and PTY-master locks
+        // are never held simultaneously; store each in its own block.
         {
             let mut guard = match stdin_slot.lock() {
                 Ok(g) => g,
@@ -598,16 +872,17 @@ fn execute_steps(
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            *guard = Some(child);
+            *guard = Some(running_child);
         }
 
-        let out_handle = stdout_pipe.map(|s| spawn_reader(s, OutStream::Stdout, tx.clone()));
-        let err_handle = stderr_pipe.map(|s| spawn_reader(s, OutStream::Stderr, tx.clone()));
-
         // Poll try_wait so stop() can kill the child via the shared slot
-        // (holding the mutex across wait() would block stop()).
-        let wait_outcome: Result<ExitStatus, String> = loop {
-            let mut finished_status: Option<ExitStatus> = None;
+        // (holding the mutex across wait() would block stop()). Both
+        // child types expose try_wait (std Child directly; portable
+        // Child trait for PTY children); the outcome is normalized to
+        // (exit code, success) preserving piped semantics: signalled
+        // => code None, success false.
+        let wait_outcome: Result<(Option<i32>, bool), String> = loop {
+            let mut finished_status: Option<(Option<i32>, bool)> = None;
             let mut failure: Option<String> = None;
             {
                 let mut guard = match child_slot.lock() {
@@ -615,25 +890,53 @@ fn execute_steps(
                     Err(poisoned) => poisoned.into_inner(),
                 };
                 match guard.as_mut() {
-                    Some(child) => {
-                        if stop_requested.load(Ordering::SeqCst) {
-                            let _ = child.kill();
-                        }
-                        match child.try_wait() {
-                            Ok(Some(status)) => finished_status = Some(status),
-                            Ok(None) => {}
-                            Err(e) => {
-                                let _ = child.kill();
-                                failure = Some(format!("failed waiting for {program}: {e}"));
+                    Some(child) => match child {
+                        RunningChild::Piped(c) => {
+                            if stop_requested.load(Ordering::SeqCst) {
+                                let _ = c.kill();
+                            }
+                            match c.try_wait() {
+                                Ok(Some(status)) => {
+                                    finished_status = Some((status.code(), status.success()))
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    let _ = c.kill();
+                                    failure = Some(format!("failed waiting for {program}: {e}"));
+                                }
                             }
                         }
-                        if finished_status.is_some() || failure.is_some() {
-                            let _ = guard.take();
+                        RunningChild::Pty(c) => {
+                            if stop_requested.load(Ordering::SeqCst) {
+                                kill_pty_child(c.as_mut());
+                            }
+                            match c.try_wait() {
+                                Ok(Some(status)) => {
+                                    // portable ExitStatus: signalled
+                                    // processes carry code 1 + signal
+                                    // name; map them to (None, false)
+                                    // like std ExitStatus::code().
+                                    let normalized = if status.signal().is_some() {
+                                        (None, false)
+                                    } else {
+                                        (Some(status.exit_code() as i32), status.success())
+                                    };
+                                    finished_status = Some(normalized);
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    kill_pty_child(c.as_mut());
+                                    failure = Some(format!("failed waiting for {program}: {e}"));
+                                }
+                            }
                         }
-                    }
+                    },
                     None => {
                         failure = Some(format!("internal error: child for {program} vanished"));
                     }
+                }
+                if finished_status.is_some() || failure.is_some() {
+                    let _ = guard.take();
                 }
             }
             if let Some(status) = finished_status {
@@ -651,6 +954,7 @@ fn execute_steps(
         // never takes stdin — only kills via the child slot — so
         // there is no lock-ordering hazard here.
         clear_stdin_slot(stdin_slot);
+        clear_pty_master_slot(pty_master_slot);
 
         if let Some(h) = out_handle {
             let _ = h.join();
@@ -671,14 +975,13 @@ fn execute_steps(
                 let _ = tx.send(RunEvent::Failed(msg));
                 return;
             }
-            Ok(status) => {
+            Ok((code, success)) => {
                 if stop_requested.load(Ordering::SeqCst) {
                     let _ = tx.send(RunEvent::Finished(None));
                     return;
                 }
-                let code = status.code();
                 last_code = code;
-                if status.success() {
+                if success {
                     continue;
                 }
                 let _ = tx.send(RunEvent::Finished(code));
@@ -690,6 +993,7 @@ fn execute_steps(
     // Final stdin-slot take: already cleared per-step above, this is
     // a harmless no-op guard so no handle outlives execute_steps.
     clear_stdin_slot(stdin_slot);
+    clear_pty_master_slot(pty_master_slot);
     if stop_requested.load(Ordering::SeqCst) {
         let _ = tx.send(RunEvent::Finished(None));
     } else {
@@ -702,6 +1006,35 @@ fn execute_steps(
 /// failures that prevent spawning the manager thread (including an
 /// empty plan); per-step failures arrive as events.
 pub fn start(plan: &RunPlan, file: &Path) -> Result<RunHandle, String> {
+    start_internal(plan, file, None)
+}
+
+/// Like [`start`], but the FINAL step runs under a PTY sized
+/// `cols`×`rows` (earlier/compile steps stay piped; a 1-step plan's
+/// only step is the PTY step). PTY output merges stdout+stderr into
+/// [`OutStream::Stdout`] lines; `TERM=xterm-256color` is set for the
+/// PTY child. Use [`RunHandle::resize_pty`] to resize mid-run, and
+/// note `stop()` on such a handle kills the child's whole process
+/// group. See module docs for stdin/`close_stdin` semantics.
+pub fn start_pty(plan: &RunPlan, file: &Path, cols: u16, rows: u16) -> Result<RunHandle, String> {
+    start_internal(
+        plan,
+        file,
+        Some(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }),
+    )
+}
+
+fn start_internal(
+    plan: &RunPlan,
+    file: &Path,
+    pty_size: Option<PtySize>,
+) -> Result<RunHandle, String> {
+    let is_pty = pty_size.is_some();
     if plan.steps.is_empty() {
         return Err("nothing to run".to_string());
     }
@@ -725,13 +1058,15 @@ pub fn start(plan: &RunPlan, file: &Path) -> Result<RunHandle, String> {
     let (tx, rx) = mpsc::channel::<RunEvent>();
     let stop_requested = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
-    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-    let stdin_slot: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
+    let child_slot: Arc<Mutex<Option<RunningChild>>> = Arc::new(Mutex::new(None));
+    let stdin_slot: Arc<Mutex<Option<StdinWriter>>> = Arc::new(Mutex::new(None));
+    let pty_master_slot: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> = Arc::new(Mutex::new(None));
 
     let manager_stop = Arc::clone(&stop_requested);
     let manager_running = Arc::clone(&running);
     let manager_child = Arc::clone(&child_slot);
     let manager_stdin = Arc::clone(&stdin_slot);
+    let manager_pty_master = Arc::clone(&pty_master_slot);
     let builder = thread::Builder::new().name("folder-runner".to_string());
     builder
         .spawn(move || {
@@ -739,10 +1074,14 @@ pub fn start(plan: &RunPlan, file: &Path) -> Result<RunHandle, String> {
                 &steps,
                 &file_str,
                 &exe_str,
-                &tx,
-                &manager_stop,
-                &manager_child,
-                &manager_stdin,
+                &StepCtx {
+                    tx: &tx,
+                    stop_requested: &manager_stop,
+                    child_slot: &manager_child,
+                    stdin_slot: &manager_stdin,
+                    pty_size,
+                    pty_master_slot: &manager_pty_master,
+                },
             );
             if let Some(exe) = &exe_path {
                 let _ = std::fs::remove_file(exe);
@@ -757,6 +1096,8 @@ pub fn start(plan: &RunPlan, file: &Path) -> Result<RunHandle, String> {
         running,
         child: child_slot,
         stdin: stdin_slot,
+        pty_master: pty_master_slot,
+        is_pty,
     })
 }
 
@@ -1396,6 +1737,270 @@ mod tests {
         handle.stop();
         collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
         assert_eq!(finished_code(&events), Some(None), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_isatty_true_and_piped_false() {
+        if !python_available() {
+            eprintln!("SKIP pty_isatty_true_and_piped_false: no python3/python");
+            return;
+        }
+        let dir = temp_dir("pty-isatty");
+        let path = dir.join("isatty.py");
+        write_file(
+            &path,
+            "import sys\nprint(sys.stdin.isatty() and sys.stdout.isatty(), flush=True)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+
+        // Contrast pin: piped mode is not a tty.
+        let piped = start(&plan, &path).expect("piped start");
+        let piped_events = collect_until_terminal(&piped.rx, Duration::from_secs(10));
+        assert!(
+            stdout_lines(&piped_events)
+                .iter()
+                .any(|l| l.contains("False")),
+            "piped events={:?}",
+            piped_events
+        );
+        assert_eq!(
+            finished_code(&piped_events),
+            Some(Some(0)),
+            "events={:?}",
+            piped_events
+        );
+        wait_not_running(&piped);
+
+        let handle = start_pty(&plan, &path, 80, 24).expect("pty start");
+        let events = collect_until_terminal(&handle.rx, Duration::from_secs(10));
+        assert!(
+            stdout_lines(&events).iter().any(|l| l.contains("True")),
+            "pty events={:?}",
+            events
+        );
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_interactive_echo_input() {
+        if !python_available() {
+            eprintln!("SKIP pty_interactive_echo_input: no python3/python");
+            return;
+        }
+        let dir = temp_dir("pty-echo");
+        let path = dir.join("echo.py");
+        write_file(
+            &path,
+            "x = input(\"name? \")\nprint(\"hello \" + x.upper(), flush=True)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start_pty(&plan, &path, 80, 24).expect("pty start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "StepStarted",
+            |e| matches!(e, RunEvent::StepStarted(_)),
+        );
+        write_stdin_ready(&handle, "bob");
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "hello BOB line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s.contains("hello BOB")),
+        );
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_stop_kills_grandchild_process_group() {
+        if !python_available() {
+            eprintln!("SKIP pty_stop_kills_grandchild: no python3/python");
+            return;
+        }
+        let dir = temp_dir("pty-grandchild");
+        let path = dir.join("parent.py");
+        write_file(
+            &path,
+            "import pathlib, subprocess, time\n\
+             grand = subprocess.Popen([\"sleep\", \"30\"])\n\
+             pathlib.Path(__file__).with_suffix(\".pid\").write_text(str(grand.pid))\n\
+             print(\"ready\", flush=True)\n\
+             time.sleep(30)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        let handle = start_pty(&plan, &path, 80, 24).expect("pty start");
+        let pidfile = path.with_extension("pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let grandchild_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pidfile) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    if pid != 0 {
+                        break pid;
+                    }
+                }
+            }
+            if Instant::now() > deadline {
+                handle.stop();
+                panic!("timed out waiting for grandchild pid file {:?}", pidfile);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        // Alive before stop (Linux /proc).
+        #[cfg(target_os = "linux")]
+        assert!(
+            Path::new(&format!("/proc/{}", grandchild_pid)).exists(),
+            "grandchild {} should be alive before stop",
+            grandchild_pid
+        );
+        handle.stop();
+        let rest = collect_until_terminal(&handle.rx, Duration::from_secs(10));
+        assert!(
+            matches!(rest.last(), Some(RunEvent::Finished(_))),
+            "events={:?}",
+            rest
+        );
+        wait_not_running(&handle);
+        // Poll up to ~3s for the grandchild to disappear.
+        #[cfg(target_os = "linux")]
+        {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut gone = false;
+            while Instant::now() <= deadline {
+                let proc_path = format!("/proc/{}", grandchild_pid);
+                gone = !Path::new(&proc_path).exists();
+                if gone {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !gone {
+                let _ = Command::new("kill")
+                    .args(["-9", &grandchild_pid.to_string()])
+                    .output();
+                panic!(
+                    "grandchild {} still alive after PTY process-group stop",
+                    grandchild_pid
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = Command::new("kill")
+                .args(["-9", &grandchild_pid.to_string()])
+                .output();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resize_pty_ok_on_pty_err_on_piped() {
+        if !python_available() {
+            eprintln!("SKIP resize_pty_ok_on_pty_err_on_piped: no python3/python");
+            return;
+        }
+        let dir = temp_dir("pty-resize");
+        let path = dir.join("sleeper.py");
+        write_file(
+            &path,
+            "import time\nprint('ready', flush=True)\ntime.sleep(60)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+
+        // Piped handle: resize must Err.
+        let piped = start(&plan, &path).expect("piped start");
+        let mut piped_events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &piped.rx,
+            &mut piped_events,
+            Duration::from_secs(10),
+            "ready line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s == "ready"),
+        );
+        assert!(
+            piped.resize_pty(120, 40).is_err(),
+            "resize_pty on piped handle must Err"
+        );
+        piped.stop();
+        collect_events_until_terminal(&piped.rx, &mut piped_events, Duration::from_secs(10));
+        wait_not_running(&piped);
+
+        // PTY handle: resize must Ok while running.
+        let handle = start_pty(&plan, &path, 80, 24).expect("pty start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "ready line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s == "ready"),
+        );
+        handle
+            .resize_pty(120, 40)
+            .expect("resize_pty on PTY handle must Ok");
+        handle.stop();
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_close_stdin_sends_eof_cooked_mode() {
+        if !python_available() {
+            eprintln!("SKIP pty_close_stdin_sends_eof: no python3/python");
+            return;
+        }
+        let dir = temp_dir("pty-close-stdin");
+        let path = dir.join("readall.py");
+        write_file(
+            &path,
+            "import sys\nfor line in sys.stdin:\n    print(\"L:\" + line.rstrip(), flush=True)\nprint(\"done\", flush=True)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start_pty(&plan, &path, 80, 24).expect("pty start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "StepStarted",
+            |e| matches!(e, RunEvent::StepStarted(_)),
+        );
+        write_stdin_ready(&handle, "one");
+        handle.write_stdin("two").expect("write two");
+        // Cooked-mode VEOF (Ctrl-D): gives the reader EOF after lines.
+        handle.close_stdin();
+        let after_close = handle.write_stdin("late");
+        assert!(
+            after_close.is_err(),
+            "write after close_stdin on PTY must Err, got {:?}",
+            after_close
+        );
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
+        // PTY echoes typed input ("one"/"two" lines appear too); assert
+        // only on the script's prefixed output lines.
+        let lines = stdout_lines(&events);
+        for expected in ["L:one", "L:two", "done"] {
+            assert!(
+                lines.contains(&expected),
+                "missing {:?} in stdout {:?} events={:?}",
+                expected,
+                lines,
+                events
+            );
+        }
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
         wait_not_running(&handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
