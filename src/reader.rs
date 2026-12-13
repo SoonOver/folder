@@ -25,8 +25,9 @@ pub const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 ///
 /// OOM protection against decompression bombs: a tiny compressed file can
 /// claim enormous dimensions in its header, so dimensions are read from the
-/// header and checked *before* decode. 64M pixels caps the RGBA buffer at
-/// ~256 MiB.
+/// header and checked *before* decode. 64M pixels bounds a single RGBA
+/// buffer to ~256 MiB; transient peak can exceed this when a non-RGBA8
+/// source buffer and the `to_rgba8()` output coexist during conversion.
 pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
 
 /// Maximum width or height (px) for a single dimension. Generous enough for
@@ -146,18 +147,19 @@ pub fn load_text(path: &Path) -> Result<TextPreview, String> {
 }
 
 fn check_image_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(format!(
+            "image dimensions too large ({width}x{height}, over {MAX_IMAGE_DIMENSION}px dimension limit)"
+        ));
+    }
     // u64 multiplication: u32::MAX * u32::MAX cannot wrap a u64, and the
     // checked call keeps that guarantee explicit.
     let pixels = u64::from(width).checked_mul(u64::from(height));
     match pixels {
-        Some(pixels)
-            if width <= MAX_IMAGE_DIMENSION
-                && height <= MAX_IMAGE_DIMENSION
-                && pixels <= MAX_IMAGE_PIXELS =>
-        {
-            Ok(())
-        }
-        _ => Err(format!("image dimensions too large ({width}x{height})")),
+        Some(pixels) if pixels <= MAX_IMAGE_PIXELS => Ok(()),
+        _ => Err(format!(
+            "image dimensions too large ({width}x{height}, over {MAX_IMAGE_PIXELS} pixel limit)"
+        )),
     }
 }
 
@@ -383,20 +385,30 @@ mod tests {
         let path = write_temp("forged-huge.png", &bytes);
         let err = load_image_rgba(&path).expect_err("huge header must be rejected");
         assert!(
-            err.contains("dimensions too large") && err.contains("20000x20000"),
-            "expected dimension-limit error, got: {err}"
+            err.contains("dimensions too large")
+                && err.contains("20000x20000")
+                && err.contains(&format!("over {MAX_IMAGE_PIXELS} pixel limit")),
+            "expected dimension-limit error naming the pixel cap, got: {err}"
         );
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn check_image_dimensions_limits_and_overflow() {
-        // Exactly at the pixel cap passes; one row over fails.
+        // Exactly at the pixel cap passes; one row over fails naming the cap.
         assert!(check_image_dimensions(8000, 8000).is_ok());
-        assert!(check_image_dimensions(8000, 8001).is_err());
-        // Per-dimension cap boundary.
+        let err = check_image_dimensions(8000, 8001).expect_err("over pixel cap");
+        assert!(
+            err.contains(&format!("over {MAX_IMAGE_PIXELS} pixel limit")),
+            "got: {err}"
+        );
+        // Per-dimension cap boundary, pixel-ok but dimension-over names that cap.
         assert!(check_image_dimensions(MAX_IMAGE_DIMENSION, 1).is_ok());
-        assert!(check_image_dimensions(1, MAX_IMAGE_DIMENSION + 1).is_err());
+        let err = check_image_dimensions(1, MAX_IMAGE_DIMENSION + 1).expect_err("over dim cap");
+        assert!(
+            err.contains(&format!("over {MAX_IMAGE_DIMENSION}px dimension limit")),
+            "got: {err}"
+        );
         // Max header values must not wrap the pixel count to a small pass.
         let err = check_image_dimensions(u32::MAX, u32::MAX).expect_err("overflow dims");
         assert!(err.contains("dimensions too large"), "got: {err}");
