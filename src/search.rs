@@ -144,16 +144,20 @@ pub fn start_search(
 /// Pure resolution of the filename-index cache path from environment
 /// values (factored out for testing without touching the real env).
 ///
-/// `$XDG_CACHE_HOME/folder/filename-index-v1.txt` when the XDG value is
+/// `$XDG_CACHE_HOME/folder/filename-index-v2.txt` when the XDG value is
 /// set and absolute (a relative XDG value is ignored, per the XDG base
-/// directory spec), else `$HOME/.cache/folder/filename-index-v1.txt`
+/// directory spec), else `$HOME/.cache/folder/filename-index-v2.txt`
 /// when `HOME` is set and non-empty, else
-/// `temp_dir()/folder-filename-index-v1.txt`.
+/// `temp_dir()/folder-filename-index-v2.txt`.
+///
+/// The v2 name replaces v1: v1 caches were written lossily (non-UTF-8
+/// names mangled to U+FFFD) and must never be served again — see
+/// `remove_stale_v1_cache` for the opportunistic v1 cleanup.
 fn cache_path_from(xdg_cache_home: Option<String>, home: Option<String>) -> PathBuf {
     if let Some(xdg) = xdg_cache_home {
         let xdg_path = PathBuf::from(&xdg);
         if xdg_path.is_absolute() {
-            return xdg_path.join("folder").join("filename-index-v1.txt");
+            return xdg_path.join("folder").join("filename-index-v2.txt");
         }
     }
     if let Some(home) = home {
@@ -161,10 +165,37 @@ fn cache_path_from(xdg_cache_home: Option<String>, home: Option<String>) -> Path
             return PathBuf::from(home)
                 .join(".cache")
                 .join("folder")
-                .join("filename-index-v1.txt");
+                .join("filename-index-v2.txt");
         }
     }
-    std::env::temp_dir().join("folder-filename-index-v1.txt")
+    std::env::temp_dir().join("folder-filename-index-v2.txt")
+}
+
+/// File name of the superseded v1 index cache (lossily written; never
+/// read — only opportunistically removed, see `remove_stale_v1_cache`).
+const STALE_V1_CACHE_FILENAME: &str = "filename-index-v1.txt";
+
+/// Best-effort removal of the stale v1 cache file sitting next to
+/// `cache_path` (same directory, [`STALE_V1_CACHE_FILENAME`]).
+/// Errors are ignored. Called only on the cache-miss/build path of
+/// `search_indexed`, never on a cache hit. Removal happens when the
+/// build is about to start rather than after the v2 write succeeds:
+/// the v1 file is poisoned either way, and if the build is cancelled
+/// the next search simply rebuilds v2 from scratch. If `cache_path`
+/// itself is the v1 file (caller-injected path), there is nothing to
+/// clean up.
+fn remove_stale_v1_cache(cache_path: &Path) {
+    if cache_path
+        .file_name()
+        .is_some_and(|name| name == STALE_V1_CACHE_FILENAME)
+    {
+        return;
+    }
+    let sibling = match cache_path.parent() {
+        Some(parent) => parent.join(STALE_V1_CACHE_FILENAME),
+        None => PathBuf::from(STALE_V1_CACHE_FILENAME),
+    };
+    let _ = std::fs::remove_file(sibling);
 }
 
 /// Path of the persistent filename-index cache file: see
@@ -287,7 +318,7 @@ fn create_index_temp_file(dir: Option<&Path>) -> std::io::Result<(PathBuf, std::
     for _ in 0..16 {
         let counter = INDEX_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
-            ".filename-index-v1.txt.tmp-{}-{counter}",
+            ".filename-index-v2.txt.tmp-{}-{counter}",
             std::process::id()
         );
         let tmp_path = match dir {
@@ -408,7 +439,9 @@ fn build_index(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
 /// when the cache is written: paths containing `\n`, paths ending
 /// with `\r`, and non-UTF-8 paths (`to_str()` is `None`). Such files
 /// remain findable via live [`start_search`], which returns the exact
-/// `OsStr` path.
+/// `OsStr` path. The superseded v1 cache file next to `cache_path`
+/// (written lossily by older code) is never read; on the rebuild path
+/// it is removed best-effort — see `remove_stale_v1_cache`.
 ///
 /// Flow: an empty/whitespace query sends `Done { truncated: false }`
 /// immediately with no I/O (mirroring live search). If the cache file
@@ -447,6 +480,9 @@ pub fn search_indexed(
         let paths = match read_index_cache(&cache_path) {
             Some(paths) => paths,
             None => {
+                // Cache miss: drop any poisoned v1 sibling (best effort)
+                // before rebuilding as v2. See `remove_stale_v1_cache`.
+                remove_stale_v1_cache(&cache_path);
                 let Some(built) = build_index(&walk_root, &cancel) else {
                     // Cancelled during the build walk: send Done promptly.
                     let _ = tx.send(SearchBatch::Done { truncated: false });
@@ -669,7 +705,7 @@ mod tests {
         // Total paths in tree (excluding root itself):
         // files: a.txt, .hidden.txt, sub/b.txt, sub/deep/c.txt (4)
         // dirs: sub, sub/deep (2) => 6
-        let cache_path = dir.join("cache-store/folder/filename-index-v1.txt");
+        let cache_path = dir.join("cache-store/folder/filename-index-v2.txt");
 
         let (hits, truncated) =
             collect_indexed(&cache_path, &dir, "txt", Arc::new(AtomicBool::new(false)));
@@ -697,7 +733,7 @@ mod tests {
     fn search_indexed_reuses_cache_for_deleted_source() {
         let dir = temp_dir("indexed-reuse-root");
         let cache_dir = temp_dir("indexed-reuse-cache");
-        let cache_path = cache_dir.join("folder/filename-index-v1.txt");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
         let victim = dir.join("victim-report.txt");
         fs::write(&victim, b"x").unwrap();
         fs::write(dir.join("keeper.txt"), b"x").unwrap();
@@ -730,7 +766,7 @@ mod tests {
     fn search_indexed_empty_query_does_no_io() {
         let dir = temp_dir("indexed-empty-root");
         let cache_dir = temp_dir("indexed-empty-cache");
-        let cache_path = cache_dir.join("folder/filename-index-v1.txt");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
         fs::write(dir.join("anything.txt"), b"x").unwrap();
         let (hits, truncated) =
             collect_indexed(&cache_path, &dir, "   ", Arc::new(AtomicBool::new(false)));
@@ -745,22 +781,22 @@ mod tests {
     fn cache_path_from_resolves_xdg_home_and_fallback() {
         // XDG absolute wins.
         let p = cache_path_from(Some("/xdgcache".into()), Some("/home/u".into()));
-        assert_eq!(p, PathBuf::from("/xdgcache/folder/filename-index-v1.txt"));
+        assert_eq!(p, PathBuf::from("/xdgcache/folder/filename-index-v2.txt"));
         // XDG unset + HOME set.
         let p = cache_path_from(None, Some("/home/u".into()));
         assert_eq!(
             p,
-            PathBuf::from("/home/u/.cache/folder/filename-index-v1.txt")
+            PathBuf::from("/home/u/.cache/folder/filename-index-v2.txt")
         );
         // XDG relative is ignored, HOME wins.
         let p = cache_path_from(Some("relative/cache".into()), Some("/home/u".into()));
         assert_eq!(
             p,
-            PathBuf::from("/home/u/.cache/folder/filename-index-v1.txt")
+            PathBuf::from("/home/u/.cache/folder/filename-index-v2.txt")
         );
         // Both unset -> temp dir fallback.
         let p = cache_path_from(None, None);
-        assert_eq!(p.file_name().unwrap(), "folder-filename-index-v1.txt");
+        assert_eq!(p.file_name().unwrap(), "folder-filename-index-v2.txt");
         let combined = format!(
             "{}/{}",
             p.parent().unwrap().to_string_lossy(),
@@ -796,7 +832,7 @@ mod tests {
     fn search_indexed_build_does_not_prune_nested_proc() {
         let dir = temp_dir("indexed-proc-root");
         let cache_dir = temp_dir("indexed-proc-cache");
-        let cache_path = cache_dir.join("folder/filename-index-v1.txt");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
         fs::create_dir_all(dir.join("proc")).unwrap();
         fs::write(dir.join("proc/inside.txt"), b"x").unwrap();
 
@@ -855,7 +891,7 @@ mod tests {
 
         let dir = temp_dir("indexed-nonutf8-root");
         let cache_dir = temp_dir("indexed-nonutf8-cache");
-        let cache_path = cache_dir.join("folder/filename-index-v1.txt");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
 
         // Real filename with an invalid-UTF-8 byte (0xFF).
         let bad_name = std::ffi::OsString::from_vec(b"bad-\xff.txt".to_vec());
@@ -906,6 +942,41 @@ mod tests {
             live_hits.iter().any(|h| h.path == bad_path),
             "live search must find exact non-UTF-8 path: {live_hits:?}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn search_indexed_ignores_and_removes_seeded_v1_cache() {
+        let dir = temp_dir("indexed-v1seed-root");
+        let cache_dir = temp_dir("indexed-v1seed-cache");
+        let folder = cache_dir.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let v2_path = folder.join("filename-index-v2.txt");
+        let v1_path = folder.join("filename-index-v1.txt");
+
+        // Pre-seed a poisoned v1 cache (old lossy format): a mangled
+        // line for a file that does not exist, matching query "ghost".
+        let mangled = dir.join("ghost-\u{FFFD}.txt");
+        fs::write(&v1_path, format!("{}\n", mangled.display())).unwrap();
+        // A real matching file the v2 build must find instead.
+        let real = dir.join("ghost-real.txt");
+        fs::write(&real, b"x").unwrap();
+        assert!(!v2_path.exists());
+
+        let (hits, truncated) =
+            collect_indexed(&v2_path, &dir, "ghost", Arc::new(AtomicBool::new(false)));
+        assert!(!truncated);
+        assert!(
+            !hits.iter().any(|h| h.path == mangled),
+            "poisoned v1 hit must not be served: {hits:?}"
+        );
+        assert!(hits.iter().any(|h| h.path == real), "{hits:?}");
+        assert!(v2_path.exists(), "v2 cache must be built");
+        assert!(!v1_path.exists(), "stale v1 cache must be removed");
+        let v2_text = fs::read_to_string(&v2_path).unwrap();
+        assert!(!v2_text.contains('\u{FFFD}'), "{v2_text:?}");
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cache_dir);
