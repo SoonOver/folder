@@ -38,6 +38,9 @@ and `/run`, and streams matches into the list while it runs. Press Enter
 in the search field to start, Stop to cancel. Results cap at 5,000 hits,
 the first 500 are rendered, and the status bar keeps the true total. This
 search matches names and paths only. It does not read file contents.
+Repeat searches use a cached filename index. When the cache is missing
+or older than a week, the search runs live and the index rebuilds in the
+background for next time.
 
 ## Reader
 
