@@ -32,6 +32,28 @@ pub struct GitEntry {
     pub orig_path: Option<PathBuf>,
 }
 
+/// Environment applied to every production `git` invocation.
+///
+/// `GIT_TERMINAL_PROMPT=0` makes git fail fast instead of prompting for
+/// credentials on the terminal, which could otherwise hang the (synchronous,
+/// UI-thread) caller forever. This is deliberately the only env scrub:
+/// config resolution is left untouched, and hooks still run (they are the
+/// user's own repo hooks). No timeout is applied here.
+fn git_env() -> [(&'static str, &'static str); 1] {
+    [("GIT_TERMINAL_PROMPT", "0")]
+}
+
+/// Builds the `git -C <root>` command with [`git_env`] applied. Single
+/// choke point for production git spawns (tests spawn git directly).
+fn git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    for (key, value) in git_env() {
+        cmd.env(key, value);
+    }
+    cmd.arg("-C").arg(root);
+    cmd
+}
+
 /// Runs `git -C <root> <args…>`, returning stdout decoded lossily.
 /// Non-zero exit → `Err` with stderr trimmed and capped at 500 chars.
 fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -58,9 +80,7 @@ fn run_git_os(root: &Path, args: &[&OsStr]) -> Result<String, String> {
 }
 
 fn run_git_raw(root: &Path, args: &[&OsStr]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let output = git_command(root)
         .args(args)
         .output()
         .map_err(|e| format!("failed to run git: {e}"))?;
@@ -557,6 +577,25 @@ mod tests {
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
+    }
+
+    #[test]
+    fn git_command_disables_terminal_prompt() {
+        assert_eq!(git_env(), [("GIT_TERMINAL_PROMPT", "0")]);
+        let cmd = git_command(Path::new("/tmp"));
+        let envs: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs,
+            vec![("GIT_TERMINAL_PROMPT".to_string(), Some("0".to_string()))]
+        );
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

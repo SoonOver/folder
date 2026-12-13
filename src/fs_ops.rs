@@ -209,9 +209,30 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             copy_recursive(&item.path(), &dst.join(item.file_name()))?;
         }
         Ok(())
-    } else {
+    } else if file_type.is_file() {
         fs::copy(src, dst).map_err(|e| format!("{} -> {}: {e}", src.display(), dst.display()))?;
         Ok(())
+    } else {
+        // FIFO/socket/device: opening one (e.g. `fs::copy` on a FIFO)
+        // can block forever, so never open it.
+        #[cfg(unix)]
+        let kind = {
+            use std::os::unix::fs::FileTypeExt;
+            if file_type.is_fifo() {
+                "fifo"
+            } else if file_type.is_socket() {
+                "socket"
+            } else if file_type.is_char_device() {
+                "char device"
+            } else if file_type.is_block_device() {
+                "block device"
+            } else {
+                "device/unknown"
+            }
+        };
+        #[cfg(not(unix))]
+        let kind = "fifo/socket/device";
+        Err(format!("skipping special file {} ({kind})", src.display()))
     }
 }
 
@@ -604,6 +625,53 @@ mod tests {
         assert!(!file.exists());
 
         assert!(delete_permanent(&dir.join("missing")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_fifo_errors_without_blocking_and_leaves_source_intact() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let dir = temp_dir("copy-fifo");
+        let src = dir.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("top.txt"), b"top").unwrap();
+        let fifo = src.join("sub").join("pipe");
+        // Skip gracefully if mkfifo is unavailable (spawn failure/non-zero).
+        match std::process::Command::new("mkfifo").arg(&fifo).status() {
+            Ok(s) if s.success() => {}
+            _ => {
+                let _ = fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "test fixture is not a FIFO"
+        );
+
+        // Direct copy of the FIFO itself: completing at all proves no block.
+        let dst_fifo = dir.join("fifo-dst");
+        let err = copy_recursive(&fifo, &dst_fifo).unwrap_err();
+        assert!(
+            err.contains("special") && err.contains("fifo") && err.contains("pipe"),
+            "error should name the special FIFO: {err}"
+        );
+        assert!(fs::symlink_metadata(&dst_fifo).is_err());
+
+        // Tree containing a FIFO deep inside, via copy_entry (partial cleanup).
+        let dst = dir.join("dst");
+        let err = copy_entry(&src, &dst).unwrap_err();
+        assert!(
+            err.contains("special") && err.contains("fifo"),
+            "error should name the special FIFO: {err}"
+        );
+        // copy_entry removes the partially-copied destination, source intact.
+        assert!(fs::symlink_metadata(&dst).is_err());
+        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
+        assert_eq!(fs::read(src.join("top.txt")).unwrap(), b"top");
 
         let _ = fs::remove_dir_all(&dir);
     }
