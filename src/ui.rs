@@ -435,6 +435,14 @@ pub(crate) struct GridState {
     anchor: Option<(usize, usize)>,
     /// Whether shift-click extended the selection into a range.
     range_active: bool,
+    /// Per-column pixel widths, computed from sampled display text
+    /// on open / sheet switch and grown on commit. View-only: never
+    /// marks the document dirty.
+    col_widths: Vec<f32>,
+    /// Last monospace char width (px) measured while rendering;
+    /// the commit funnel uses it to grow columns. `0.0` = unmeasured
+    /// (fallback 7.0).
+    char_w: f32,
 }
 
 impl GridState {
@@ -469,10 +477,17 @@ impl GridState {
     }
 }
 
-/// Fixed spreadsheet cell size; the virtualised renderer strides by
-/// exactly this, so only viewport-intersecting cells are built.
+/// Fallback spreadsheet column width for columns the width sampler
+/// did not cover (columns added after open, or wider rows beyond
+/// the sampled prefix). Sampled columns use content-based widths
+/// (see `auto_column_widths`); rows keep the fixed height below, so
+/// only viewport-intersecting cells are built.
 const CELL_W: f32 = 110.0;
 const CELL_H: f32 = 24.0;
+/// Rows sampled for content-based column widths (and the grow
+/// ceiling shared with `auto_column_widths`).
+const GRID_SAMPLE_ROWS: usize = 1_000;
+const GRID_COL_W_MAX: f32 = 420.0;
 /// Row-number gutter width in front of column 0.
 const GRID_GUTTER_W: f32 = 36.0;
 
@@ -1860,7 +1875,7 @@ impl FileManagerApp {
     /// Opens the Reader for `path`: success sets `reader`, failure sets an
     /// `Error` state shown inside the Reader window (message already in
     /// relaxed Indonesian via [`wrap_reader_error`]).
-    fn open_reader(&mut self, _ctx: &egui::Context, path: PathBuf) {
+    fn open_reader(&mut self, ctx: &egui::Context, path: PathBuf) {
         // Opening any reader supersedes a held open request (callers that
         // consume the held request take it before calling this).
         self.pending_reader_request = None;
@@ -1963,39 +1978,58 @@ impl FileManagerApp {
                 },
             },
             ReaderKind::Csv => match load_csv(&path) {
-                Ok(doc) => ReaderState::Csv {
-                    path,
-                    doc,
-                    dirty: false,
-                    save_error: None,
-                    confirm_close: false,
-                    grid: GridState::default(),
-                },
+                Ok(doc) => {
+                    let char_w = measure_char_w_ctx(ctx);
+                    let col_widths = sampled_csv_widths(&doc, char_w);
+                    ReaderState::Csv {
+                        path,
+                        doc,
+                        dirty: false,
+                        save_error: None,
+                        confirm_close: false,
+                        grid: GridState {
+                            col_widths,
+                            char_w,
+                            ..Default::default()
+                        },
+                    }
+                }
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Csv, &err),
                     path,
                 },
             },
             ReaderKind::Xlsx => match load_xlsx(&path) {
-                Ok(doc) => ReaderState::Xlsx {
-                    path,
-                    doc,
-                    dirty: false,
-                    active_sheet: 0,
-                    save_error: None,
-                    confirm_close: false,
-                    grid: GridState::default(),
-                    renaming_sheet: None,
-                    rename_draft: String::new(),
-                    formula_bar_draft: String::new(),
-                    formula_bar_for: None,
-                    formula_bar_focused: false,
-                    name_box_draft: String::new(),
-                    xlsx_font_draft: String::new(),
-                    xlsx_font_size_draft: String::new(),
-                    xlsx_font_name_focused: false,
-                    xlsx_font_size_focused: false,
-                },
+                Ok(doc) => {
+                    let char_w = measure_char_w_ctx(ctx);
+                    let col_widths = match doc.sheets.first() {
+                        Some(sheet) => sampled_xlsx_widths(sheet, char_w),
+                        None => Vec::new(),
+                    };
+                    ReaderState::Xlsx {
+                        path,
+                        doc,
+                        dirty: false,
+                        active_sheet: 0,
+                        save_error: None,
+                        confirm_close: false,
+                        grid: GridState {
+                            col_widths,
+                            char_w,
+                            ..Default::default()
+                        },
+                        renaming_sheet: None,
+                        rename_draft: String::new(),
+                        formula_bar_draft: String::new(),
+                        formula_bar_for: None,
+                        formula_bar_focused: false,
+                        name_box_draft: String::new(),
+                        xlsx_font_draft: String::new(),
+                        xlsx_font_size_draft: String::new(),
+                        xlsx_font_name_focused: false,
+                        xlsx_font_size_focused: false,
+                    }
+                }
                 Err(err) => ReaderState::Error {
                     message: wrap_reader_error(ReaderKind::Xlsx, &err),
                     path,
@@ -3149,6 +3183,15 @@ impl FileManagerApp {
                             dirty,
                         );
                         *active_sheet = idx;
+                        // Content widths are per-sheet view state:
+                        // resample the newly active sheet.
+                        grid.char_w = measure_char_w(ui);
+                        grid.col_widths = sampled_column_widths(
+                            &XlsxGridAdapter {
+                                sheet: &mut doc.sheets[idx],
+                            },
+                            grid.char_w,
+                        );
                         reset_grid_editing(grid);
                         clear_selection_on_sheet_change(grid);
                         *formula_bar_for = None;
@@ -3190,6 +3233,13 @@ impl FileManagerApp {
                     });
                     *dirty = true;
                     *active_sheet = doc.sheets.len() - 1;
+                    grid.char_w = measure_char_w(ui);
+                    grid.col_widths = sampled_column_widths(
+                        &XlsxGridAdapter {
+                            sheet: &mut doc.sheets[*active_sheet],
+                        },
+                        grid.char_w,
+                    );
                     reset_grid_editing(grid);
                     clear_selection_on_sheet_change(grid);
                     *formula_bar_for = None;
@@ -3226,6 +3276,13 @@ impl FileManagerApp {
                     if *active_sheet >= doc.sheets.len() {
                         *active_sheet = doc.sheets.len() - 1;
                     }
+                    grid.char_w = measure_char_w(ui);
+                    grid.col_widths = sampled_column_widths(
+                        &XlsxGridAdapter {
+                            sheet: &mut doc.sheets[*active_sheet],
+                        },
+                        grid.char_w,
+                    );
                     reset_grid_editing(grid);
                     clear_selection_on_sheet_change(grid);
                     *formula_bar_for = None;
@@ -4612,6 +4669,10 @@ fn commit_grid_draft(grid: &mut GridState, model: &mut dyn GridModel, dirty: &mu
         if draft != model.cell_edit_text(row, col) {
             model.set_cell(row, col, draft);
             *dirty = true;
+            // Grow-on-edit (view-only, never dirty): widen the
+            // column if the committed display text no longer fits.
+            let display = model.cell_display(row, col);
+            grow_column_to_fit(grid, col, &display);
         }
     }
     grid.edit_focus_requested = false;
@@ -4780,6 +4841,7 @@ fn apply_grid_op(op: GridOp, grid: &mut GridState, model: &mut dyn GridModel, di
         GridOp::AddColumn => {
             model.add_column();
             *dirty = true;
+            grid.col_widths.push(CELL_W);
         }
         GridOp::DeleteRow => {
             if let Some((row, _)) = grid.selected {
@@ -4796,6 +4858,9 @@ fn apply_grid_op(op: GridOp, grid: &mut GridState, model: &mut dyn GridModel, di
                     *dirty = true;
                 }
                 model.delete_column(col);
+                if col < grid.col_widths.len() {
+                    grid.col_widths.remove(col);
+                }
                 reset_grid_editing(grid);
             }
         }
@@ -5046,6 +5111,263 @@ fn apply_xlsx_style(
     changed
 }
 
+/// Per-type horizontal alignment of a cell's display text: text
+/// reads left, numbers/dates right (Excel's convention), booleans
+/// centered.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CellAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Classify `text` for [`CellAlign`]: ASCII-trimmed empty → Left;
+/// `true`/`false` (case-insensitive) → Center; numeric (optional
+/// sign, thousand commas, decimal part, trailing `%`, or finite
+/// scientific notation like `1e5`; `inf`/`NaN` never count) or
+/// date-like (`2026-01-15`, `15/01/2026`: digit-led, only
+/// `[0-9./-]`, a `/`/`-` separator with digits on both sides) →
+/// Right; anything else → Left.
+pub fn cell_align(text: &str) -> CellAlign {
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.is_empty() {
+        return CellAlign::Left;
+    }
+    if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
+        return CellAlign::Center;
+    }
+    if is_numeric_display(trimmed) || is_date_display(trimmed) {
+        return CellAlign::Right;
+    }
+    CellAlign::Left
+}
+
+/// Numeric-display check for [`cell_align`]: strip one trailing
+/// `%`, drop thousand commas, then require a finite `f64` parse
+/// whose first char is a digit or sign and which contains a digit
+/// (the finiteness check is what keeps `inf`/`NaN` out; the parse
+/// itself keeps alphabetic tokens other than the `e`/`E` exponent
+/// out).
+fn is_numeric_display(trimmed: &str) -> bool {
+    let unsigned = trimmed.strip_suffix('%').unwrap_or(trimmed);
+    let cleaned: String = unsigned.chars().filter(|c| *c != ',').collect();
+    let mut chars = cleaned.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_digit() || first == '-' || first == '+') {
+        return false;
+    }
+    if !cleaned.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    cleaned
+        .parse::<f64>()
+        .map(|value| value.is_finite())
+        .unwrap_or(false)
+}
+
+/// Date-like check for [`cell_align`]: digit-led, only `[0-9./-]`,
+/// with at least one `/`/`-` separator flanked by digits.
+fn is_date_display(trimmed: &str) -> bool {
+    if !trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '.' || c == '/' || c == '-')
+    {
+        return false;
+    }
+    let bytes: Vec<char> = trimmed.chars().collect();
+    bytes
+        .windows(3)
+        .any(|w| (w[1] == '/' || w[1] == '-') && w[0].is_ascii_digit() && w[2].is_ascii_digit())
+}
+
+/// Content-based column widths from sampled display rows: column
+/// count is the max row length (no rows / all-empty rows → empty
+/// vec); each column's width is its longest cell (in Unicode
+/// chars, not bytes) times `char_w` plus 16px padding, clamped to
+/// [56, 420]. `char_w <= 0` (or non-finite) falls back to 7.0px,
+/// the measured width of the bundled monospace at the default
+/// size, so headless callers/tests still get sane widths.
+pub fn auto_column_widths(rows: &[Vec<String>], char_w: f32) -> Vec<f32> {
+    let char_w = if char_w > 0.0 && char_w.is_finite() {
+        char_w
+    } else {
+        7.0
+    };
+    let col_count = rows.iter().map(Vec::len).max().unwrap_or(0);
+    (0..col_count)
+        .map(|col| {
+            let max_len = rows
+                .iter()
+                .filter_map(|row| row.get(col))
+                .map(|cell| cell.chars().count())
+                .max()
+                .unwrap_or(0);
+            (max_len as f32 * char_w + 16.0).clamp(56.0, GRID_COL_W_MAX)
+        })
+        .collect()
+}
+
+/// Columns intersecting `[scroll, scroll + viewport)` given each
+/// column's x-start `offsets[i]` (prefix sums; `offsets.len()` is
+/// the column count and the last offset is <= `total`). Scroll is
+/// clamped to `[0, total]`; a non-positive viewport or zero
+/// columns yields an empty range at the clamped start column. A
+/// column starting exactly at the viewport's far edge does not
+/// intersect it.
+pub fn visible_range_var(
+    offsets: &[f32],
+    total: f32,
+    scroll: f32,
+    viewport: f32,
+) -> std::ops::Range<usize> {
+    let count = offsets.len();
+    if count == 0 {
+        return 0..0;
+    }
+    let total = if total.is_finite() && total > 0.0 {
+        total
+    } else {
+        0.0
+    };
+    let clamped = if scroll.is_finite() {
+        scroll.clamp(0.0, total)
+    } else if scroll > 0.0 {
+        total
+    } else {
+        0.0
+    };
+    // Column containing `clamped` (or `count` when scrolled to/past
+    // the very end): last offset <= clamped, shifted by one.
+    let start = if clamped >= total {
+        count
+    } else {
+        offsets
+            .partition_point(|&off| off <= clamped)
+            .saturating_sub(1)
+            .min(count)
+    };
+    if viewport <= 0.0 || !viewport.is_finite() {
+        return start..start;
+    }
+    let end_pos = clamped + viewport;
+    let end = offsets.partition_point(|&off| off < end_pos).min(count);
+    start..end.max(start)
+}
+
+/// Prefix-sum x-starts for `widths` (`offsets[i]` = sum of the
+/// widths before column i).
+fn column_offsets(widths: &[f32]) -> Vec<f32> {
+    let mut offsets = Vec::with_capacity(widths.len());
+    let mut acc = 0.0f32;
+    for width in widths {
+        offsets.push(acc);
+        acc += *width;
+    }
+    offsets
+}
+
+/// Monospace char width (px) measured from a 10-digit layout job
+/// in the UI's monospace style; 7.0 fallback if the measurement
+/// is degenerate.
+fn measure_char_w(ui: &egui::Ui) -> f32 {
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Monospace)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::monospace(14.0));
+    let job = egui::text::LayoutJob::single_section(
+        "0123456789".to_string(),
+        egui::text::TextFormat {
+            font_id,
+            ..Default::default()
+        },
+    );
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let width = galley.size().x / 10.0;
+    if width > 0.0 && width.is_finite() {
+        width
+    } else {
+        7.0
+    }
+}
+
+/// Same measurement as [`measure_char_w`] but from a bare
+/// `Context` (reader open, before any `Ui` exists): default
+/// monospace style at 14px, 7.0 fallback.
+fn measure_char_w_ctx(ctx: &egui::Context) -> f32 {
+    let job = egui::text::LayoutJob::single_section(
+        "0123456789".to_string(),
+        egui::text::TextFormat {
+            font_id: egui::FontId::monospace(14.0),
+            ..Default::default()
+        },
+    );
+    let galley = ctx.fonts_mut(|f| f.layout_job(job));
+    let width = galley.size().x / 10.0;
+    if width > 0.0 && width.is_finite() {
+        width
+    } else {
+        7.0
+    }
+}
+
+/// Sampled content widths for a grid model: display strings of
+/// the first [`GRID_SAMPLE_ROWS`] rows (CSV raw cells; XLSX
+/// number-formatted display, via the model's own
+/// `cell_display`), measured once per open / sheet switch.
+fn sampled_column_widths(model: &dyn GridModel, char_w: f32) -> Vec<f32> {
+    let rows = model.row_count().min(GRID_SAMPLE_ROWS);
+    let cols = model.col_count();
+    let sample: Vec<Vec<String>> = (0..rows)
+        .map(|row| (0..cols).map(|col| model.cell_display(row, col)).collect())
+        .collect();
+    auto_column_widths(&sample, char_w)
+}
+
+/// Immutable CSV sampling for reader open: display strings are
+/// the raw cells of the first [`GRID_SAMPLE_ROWS`] rows.
+fn sampled_csv_widths(doc: &CsvDocument, char_w: f32) -> Vec<f32> {
+    let n = doc.rows.len().min(GRID_SAMPLE_ROWS);
+    auto_column_widths(&doc.rows[..n], char_w)
+}
+
+/// Immutable XLSX sampling for reader open: display strings are
+/// the number-formatted cells of the first
+/// [`GRID_SAMPLE_ROWS`] rows.
+fn sampled_xlsx_widths(sheet: &XlsxSheet, char_w: f32) -> Vec<f32> {
+    let sample: Vec<Vec<String>> = sheet
+        .rows
+        .iter()
+        .take(GRID_SAMPLE_ROWS)
+        .map(|row| row.iter().map(format_cell_display).collect())
+        .collect();
+    auto_column_widths(&sample, char_w)
+}
+
+/// Grow-on-edit: widen `grid.col_widths[col]` (extending with the
+/// fallback width up to `col`) when the committed `text` needs
+/// more room than the column has. View-only; never dirty.
+fn grow_column_to_fit(grid: &mut GridState, col: usize, text: &str) {
+    let char_w = if grid.char_w > 0.0 && grid.char_w.is_finite() {
+        grid.char_w
+    } else {
+        7.0
+    };
+    while grid.col_widths.len() <= col {
+        grid.col_widths.push(CELL_W);
+    }
+    let needed = text.chars().count() as f32 * char_w + 16.0;
+    if needed > grid.col_widths[col] && grid.col_widths[col] < GRID_COL_W_MAX {
+        grid.col_widths[col] = needed.min(GRID_COL_W_MAX);
+    }
+}
+
 /// Cells intersecting a viewport span: given the scroll `offset`
 /// (points) of the viewport's near edge within the content, the
 /// `viewport` length, the fixed `cell` stride, and the total cell
@@ -5080,15 +5402,15 @@ fn expand_visible_range(range: std::ops::Range<usize>, count: usize) -> std::ops
     range.start.saturating_sub(1)..(range.end + 1).min(count)
 }
 
-/// A cell's rect in grid-content coordinates: the fixed strides
-/// plus the gutter width and the header row height.
-fn grid_cell_rect(row: usize, col: usize) -> egui::Rect {
+/// A cell's rect in grid-content coordinates: the row-number
+/// gutter plus the column's prefix offset / sampled width, and
+/// the header row height plus fixed row strides.
+fn grid_cell_rect(row: usize, col: usize, offsets: &[f32], widths: &[f32]) -> egui::Rect {
+    let x = offsets.get(col).copied().unwrap_or(0.0);
+    let w = widths.get(col).copied().unwrap_or(CELL_W);
     egui::Rect::from_min_size(
-        egui::pos2(
-            GRID_GUTTER_W + col as f32 * CELL_W,
-            CELL_H + row as f32 * CELL_H,
-        ),
-        egui::vec2(CELL_W, CELL_H),
+        egui::pos2(GRID_GUTTER_W + x, CELL_H + row as f32 * CELL_H),
+        egui::vec2(w, CELL_H),
     )
 }
 
@@ -5104,8 +5426,10 @@ fn grid_cell_rect(row: usize, col: usize) -> egui::Rect {
 /// alignment. Total content size is preserved with spacers
 /// (above/below the rendered rows, before/after the rendered
 /// columns in each row), so scrollbars and offsets stay exact.
-/// Item spacing is zeroed inside the scroll content so the stride
-/// is exactly [`CELL_W`] x [`CELL_H`]. `keys_suppressed` (an XLSX
+/// Item spacing is zeroed inside the scroll content so each row's
+/// stride is exactly [`CELL_H`] and each column's width is its
+/// sampled entry in `grid.col_widths` (prefix-summed per frame).
+/// `keys_suppressed` (an XLSX
 /// sheet rename is in progress) makes all grid key handling inert
 /// this frame, so a rename Enter/Esc cannot leak into a cell edit —
 /// egui `key_pressed` lasts the whole frame. Returns whether a cell
@@ -5120,6 +5444,17 @@ fn render_grid(
 ) -> bool {
     let row_count = model.row_count();
     let col_count = model.col_count();
+    // Measure once per render: the commit funnel below (and any
+    // other funnel call this frame) grows columns from it.
+    grid.char_w = measure_char_w(ui);
+    // Keep widths aligned with the model's columns (sampling on
+    // open / sheet switch, `apply_grid_op` and grow-on-edit keep
+    // them in step; this only covers paths that bypassed those).
+    if grid.col_widths.len() < col_count {
+        grid.col_widths.resize(col_count, CELL_W);
+    } else if grid.col_widths.len() > col_count {
+        grid.col_widths.truncate(col_count);
+    }
 
     // Hoisted edit keys: Enter/Tab/Esc for an active edit are handled
     // here, before the (virtualised) cells render, so the draft
@@ -5175,7 +5510,11 @@ fn render_grid(
     let pending_scroll = grid.scroll_to_cell.take();
     let mut editor_focused = false;
 
-    let total_w = GRID_GUTTER_W + col_count as f32 * CELL_W;
+    // Prefix offsets per frame from the (possibly just-grown)
+    // widths: O(cols), and always consistent with the live Vec.
+    let col_offsets = column_offsets(&grid.col_widths);
+    let cols_total_w = grid.col_widths.iter().sum::<f32>();
+    let total_w = GRID_GUTTER_W + cols_total_w;
     let total_h = (row_count + 1) as f32 * CELL_H;
 
     let output = egui::ScrollArea::both().show_viewport(ui, |ui, viewport| {
@@ -5188,7 +5527,8 @@ fn render_grid(
         let origin = ui.min_rect().min;
         if let Some((row, col)) = pending_scroll {
             if row < row_count && col < col_count {
-                let rect = grid_cell_rect(row, col).translate(origin.to_vec2());
+                let rect = grid_cell_rect(row, col, &col_offsets, &grid.col_widths)
+                    .translate(origin.to_vec2());
                 ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
             }
         }
@@ -5202,16 +5542,23 @@ fn render_grid(
             row_count,
         );
         let col_range = expand_visible_range(
-            visible_range(
+            visible_range_var(
+                &col_offsets,
+                cols_total_w,
                 viewport.min.x - GRID_GUTTER_W,
                 viewport.width(),
-                CELL_W,
-                col_count,
             ),
             col_count,
         );
-        let leading_w = col_range.start as f32 * CELL_W;
-        let trailing_w = total_w - (GRID_GUTTER_W + col_range.end as f32 * CELL_W);
+        let leading_w = col_offsets
+            .get(col_range.start)
+            .copied()
+            .unwrap_or(cols_total_w);
+        let trailing_end_x = col_offsets
+            .get(col_range.end)
+            .copied()
+            .unwrap_or(cols_total_w);
+        let trailing_w = total_w - (GRID_GUTTER_W + trailing_end_x);
 
         if row_range.start == 0 {
             // Column header row (A, B, ..., Z, AA, ...) for the
@@ -5223,9 +5570,12 @@ fn render_grid(
                 );
                 ui.add_space(leading_w);
                 for col in col_range.clone() {
+                    let w = grid.col_widths.get(col).copied().unwrap_or(CELL_W);
                     ui.add_sized(
-                        [CELL_W, CELL_H],
-                        egui::Label::new(column_label(col)).selectable(false),
+                        [w, CELL_H],
+                        egui::Label::new(column_label(col))
+                            .halign(egui::Align::Center)
+                            .selectable(false),
                     );
                 }
                 ui.add_space(trailing_w);
@@ -5242,16 +5592,17 @@ fn render_grid(
                 );
                 ui.add_space(leading_w);
                 for col in col_range.clone() {
+                    let col_w = grid.col_widths.get(col).copied().unwrap_or(CELL_W);
                     if grid.editing == Some((row, col)) {
                         // Enter/Tab/Esc are handled by the hoisted
                         // block at the top of `render_grid` (so they
                         // work off-screen too); this branch only
                         // renders the editor.
                         let resp = ui.add_sized(
-                            [CELL_W, CELL_H],
+                            [col_w, CELL_H],
                             egui::TextEdit::singleline(&mut grid.draft)
                                 .id(egui::Id::new(("grid-cell-editor", row, col)))
-                                .desired_width(CELL_W),
+                                .desired_width(col_w),
                         );
                         if grid.edit_focus_requested {
                             resp.request_focus();
@@ -5262,11 +5613,43 @@ fn render_grid(
                         }
                     } else {
                         let display = model.cell_display(row, col);
+                        // Per-type alignment (numeric/date right,
+                        // booleans centered, text left); the CSV
+                        // header row (`bold_first_row`) always
+                        // centers. The empty Button keeps the
+                        // sized rect, frame/selection fill and
+                        // click sense; the text itself is painted
+                        // as a truncated galley positioned by its
+                        // measured width (6px padding, mirroring
+                        // the sampled-width padding), because
+                        // Button centers its atoms.
+                        let align = if bold_first_row && row == 0 {
+                            CellAlign::Center
+                        } else {
+                            cell_align(&display)
+                        };
                         let text = model.cell_rich_text(row, col, display, bold_first_row);
                         let resp = ui.add_sized(
-                            [CELL_W, CELL_H],
-                            egui::Button::new(text).selected(grid.in_selection(row, col)),
+                            [col_w, CELL_H],
+                            egui::Button::new("")
+                                .min_size(egui::vec2(col_w, CELL_H))
+                                .selected(grid.in_selection(row, col)),
                         );
+                        let galley = egui::WidgetText::from(text).into_galley(
+                            ui,
+                            Some(egui::TextWrapMode::Truncate),
+                            (col_w - 12.0).max(0.0),
+                            egui::FontSelection::from(egui::TextStyle::Button),
+                        );
+                        let text_w = galley.size().x;
+                        let x = match align {
+                            CellAlign::Left => resp.rect.left() + 6.0,
+                            CellAlign::Center => resp.rect.center().x - text_w / 2.0,
+                            CellAlign::Right => resp.rect.right() - 6.0 - text_w,
+                        };
+                        let y = resp.rect.center().y - galley.size().y / 2.0;
+                        ui.painter()
+                            .galley(egui::pos2(x, y), galley, egui::Color32::PLACEHOLDER);
                         if resp.double_clicked() {
                             let display = model.cell_edit_text(row, col);
                             start_grid_edit(grid, row, col, display);
@@ -8036,6 +8419,8 @@ mod tests {
                 scroll_to_cell: None,
                 anchor: None,
                 range_active: false,
+                col_widths: Vec::new(),
+                char_w: 0.0,
             },
         };
         assert!(!reader_is_dirty(&csv));
@@ -8078,6 +8463,8 @@ mod tests {
                 scroll_to_cell: None,
                 anchor: None,
                 range_active: false,
+                col_widths: Vec::new(),
+                char_w: 0.0,
             },
             renaming_sheet: None,
             rename_draft: String::new(),
@@ -8180,6 +8567,8 @@ mod tests {
             scroll_to_cell: None,
             anchor: None,
             range_active: false,
+            col_widths: Vec::new(),
+            char_w: 0.0,
         };
         let mut renaming_sheet = Some(1);
         let mut rename_draft = "Survivor Renamed".to_string();
@@ -8210,6 +8599,8 @@ mod tests {
             scroll_to_cell: None,
             anchor: Some((1, 1)),
             range_active: true,
+            col_widths: Vec::new(),
+            char_w: 0.0,
         };
         clear_selection_on_sheet_change(&mut grid);
         assert_eq!(grid.selected, None);
@@ -8271,6 +8662,8 @@ mod tests {
             scroll_to_cell: None,
             anchor: None,
             range_active: false,
+            col_widths: Vec::new(),
+            char_w: 0.0,
         };
         let mut dirty = false;
         apply_grid_op(
@@ -8295,6 +8688,8 @@ mod tests {
             scroll_to_cell: None,
             anchor: None,
             range_active: false,
+            col_widths: Vec::new(),
+            char_w: 0.0,
         };
         let mut dirty = false;
         apply_grid_op(
@@ -8325,6 +8720,8 @@ mod tests {
             scroll_to_cell: None,
             anchor: None,
             range_active: false,
+            col_widths: Vec::new(),
+            char_w: 0.0,
         };
         apply_grid_op(
             GridOp::DeleteRow,
@@ -8406,14 +8803,127 @@ mod tests {
 
     #[test]
     fn grid_cell_rect_strides_by_cell_size_past_gutter_and_header() {
+        let widths = vec![110.0, 56.0, 200.0];
+        let offsets = column_offsets(&widths);
         assert_eq!(
-            grid_cell_rect(0, 0),
+            grid_cell_rect(0, 0, &offsets, &widths),
             egui::Rect::from_min_size(egui::pos2(36.0, 24.0), egui::vec2(110.0, 24.0))
         );
         assert_eq!(
-            grid_cell_rect(1, 2),
-            egui::Rect::from_min_size(egui::pos2(36.0 + 220.0, 48.0), egui::vec2(110.0, 24.0))
+            grid_cell_rect(1, 2, &offsets, &widths),
+            egui::Rect::from_min_size(egui::pos2(36.0 + 166.0, 48.0), egui::vec2(200.0, 24.0))
         );
+    }
+
+    #[test]
+    fn cell_align_classifies_by_type() {
+        // Numbers (signs, commas, decimals, percent, exponent) right.
+        for text in [
+            "42", "-3.5", "+7", "1,234.56", "50%", "-12.5%", "1e5", "1E-3", " 42 ", "0", "1,000",
+        ] {
+            assert_eq!(cell_align(text), CellAlign::Right, "{text:?}");
+        }
+        // Dates (digit-led, `/`/`-` separated) right.
+        for text in ["2026-01-15", "15/01/2026", "2026/1/5", "01-02-2000"] {
+            assert_eq!(cell_align(text), CellAlign::Right, "{text:?}");
+        }
+        // Booleans center (case-insensitive, trimmed).
+        for text in ["true", "True", "FALSE", " false ", "TrUe"] {
+            assert_eq!(cell_align(text), CellAlign::Center, "{text:?}");
+        }
+        // Text, empty, and non-finite/alphabetic tokens left.
+        for text in [
+            "", "   ", "hello", "inf", "-inf", "NaN", "infinity", "12a", "2026-", "--1", "1.2.3",
+            "trueish", "-abc",
+        ] {
+            assert_eq!(cell_align(text), CellAlign::Left, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn auto_column_widths_clamps_and_counts_chars() {
+        // Empty input / all-empty rows -> no columns.
+        assert!(auto_column_widths(&[], 7.0).is_empty());
+        assert!(auto_column_widths(&[vec![], vec![]], 7.0).is_empty());
+        // Short cols clamp to 56; ragged rows count missing as absent.
+        let rows = vec![
+            vec!["a".to_string(), "bb".to_string()],
+            vec!["cccc".to_string()],
+        ];
+        assert_eq!(auto_column_widths(&rows, 7.0), vec![56.0, 56.0]);
+        // Unclamped: 10 chars * 7 + 16 = 86.
+        let rows = vec![vec!["0123456789".to_string()]];
+        assert_eq!(auto_column_widths(&rows, 7.0), vec![86.0]);
+        // Very long clamps to 420.
+        let rows = vec![vec!["x".repeat(200)]];
+        assert_eq!(auto_column_widths(&rows, 7.0), vec![420.0]);
+        // Unicode length counts chars, not bytes: 10 three-byte
+        // chars -> 86, not clamped-by-bytes.
+        let rows = vec![vec!["\u{20AC}".repeat(10)]];
+        assert_eq!(auto_column_widths(&rows, 7.0), vec![86.0]);
+        // char_w <= 0 falls back to 7.0.
+        let rows = vec![vec!["0123456789".to_string()]];
+        assert_eq!(auto_column_widths(&rows, 0.0), vec![86.0]);
+        assert_eq!(auto_column_widths(&rows, -3.0), vec![86.0]);
+    }
+
+    #[test]
+    fn visible_range_var_finds_intersecting_columns() {
+        // Widths 50/30/70/60 -> offsets below, total 210.
+        let offsets = vec![0.0, 50.0, 80.0, 150.0];
+        let total = 210.0;
+        // Middle window [60, 110) covers cols 1 and 2.
+        assert_eq!(visible_range_var(&offsets, total, 60.0, 50.0), 1..3);
+        // Window starting exactly at a column edge [50, 80): only
+        // col 1 (col 2 starts at the far edge, excluded).
+        assert_eq!(visible_range_var(&offsets, total, 50.0, 30.0), 1..2);
+        // Window from the very start.
+        assert_eq!(visible_range_var(&offsets, total, 0.0, 50.0), 0..1);
+        // Overscroll past the end clamps to empty at count.
+        assert_eq!(visible_range_var(&offsets, total, 999.0, 50.0), 4..4);
+        // Exactly at total also empty at count.
+        assert_eq!(visible_range_var(&offsets, total, 210.0, 50.0), 4..4);
+        // Zero viewport: empty at the column containing scroll.
+        assert_eq!(visible_range_var(&offsets, total, 60.0, 0.0), 1..1);
+        assert_eq!(visible_range_var(&offsets, total, 60.0, -5.0), 1..1);
+        // Negative scroll clamps to the start.
+        assert_eq!(visible_range_var(&offsets, total, -20.0, 60.0), 0..2);
+        // Single column.
+        assert_eq!(visible_range_var(&[0.0], 80.0, 10.0, 20.0), 0..1);
+        assert_eq!(visible_range_var(&[0.0], 80.0, 90.0, 20.0), 1..1);
+        // No columns.
+        assert_eq!(visible_range_var(&[], 0.0, 0.0, 100.0), 0..0);
+    }
+
+    #[test]
+    fn commit_grows_column_only_when_text_outgrows_it() {
+        let mut doc = CsvDocument {
+            rows: vec![vec!["a".to_string()]],
+            delimiter: b',',
+        };
+        let mut grid = GridState {
+            selected: Some((0, 0)),
+            editing: Some((0, 0)),
+            draft: "0123456789ABCDEF".to_string(),
+            col_widths: vec![56.0],
+            char_w: 7.0,
+            ..Default::default()
+        };
+        let mut dirty = false;
+        commit_grid_draft(&mut grid, &mut CsvGridAdapter { doc: &mut doc }, &mut dirty);
+        assert!(dirty);
+        // 16 chars * 7 + 16 = 128 > 56 -> grown.
+        assert_eq!(grid.col_widths, vec![128.0]);
+        // A short commit never shrinks a wide column.
+        grid.editing = Some((0, 0));
+        grid.draft = "x".to_string();
+        commit_grid_draft(&mut grid, &mut CsvGridAdapter { doc: &mut doc }, &mut dirty);
+        assert_eq!(grid.col_widths, vec![128.0]);
+        // Growth past the cap clamps at 420.
+        grid.editing = Some((0, 0));
+        grid.draft = "y".repeat(200);
+        commit_grid_draft(&mut grid, &mut CsvGridAdapter { doc: &mut doc }, &mut dirty);
+        assert_eq!(grid.col_widths, vec![420.0]);
     }
 
     #[test]
@@ -8436,6 +8946,8 @@ mod tests {
                 scroll_to_cell: None,
                 anchor: None,
                 range_active: false,
+                col_widths: Vec::new(),
+                char_w: 0.0,
             },
         };
         commit_reader_draft(&mut csv);
@@ -8467,6 +8979,8 @@ mod tests {
                 scroll_to_cell: None,
                 anchor: None,
                 range_active: false,
+                col_widths: Vec::new(),
+                char_w: 0.0,
             },
             renaming_sheet: None,
             rename_draft: String::new(),
