@@ -331,6 +331,156 @@ fn commit_enabled(staged: usize, message: &str) -> bool {
     staged > 0 && !message.trim().is_empty()
 }
 
+/// Toolbar flex widths `(crumbs, path, search)` for a given REMAINING
+/// row width (window width minus the fixed controls and gaps — see
+/// `toolbar_fixed_width`). Mins are (80, 140, 110), caps (400, 360, 240).
+/// When `remaining` cannot cover the sum of the mins (330), the mins
+/// are returned verbatim and the row intentionally overflows into its
+/// horizontal scroll area. Otherwise the mins are granted first and
+/// the surplus up to the caps sum (1000) is distributed in the
+/// historical 24:18:13 ratio, items that reach their cap dropping
+/// out so the rest absorbs the leftover; the three widths then sum
+/// to `min(remaining, 1000)` (up to float rounding). Pure, unit-tested.
+fn flex_widths(remaining: f32) -> (f32, f32, f32) {
+    const MINS: [f32; 3] = [80.0, 140.0, 110.0];
+    const HEADROOM: [f32; 3] = [320.0, 220.0, 130.0]; // caps (400, 360, 240) minus mins
+    const WEIGHTS: [f32; 3] = [0.24, 0.18, 0.13];
+    let min_sum: f32 = MINS.iter().sum();
+    if !remaining.is_finite() || remaining <= min_sum {
+        return (MINS[0], MINS[1], MINS[2]);
+    }
+    let extra = remaining.min(min_sum + HEADROOM.iter().sum::<f32>()) - min_sum;
+    let mut alloc = [0.0_f32; 3];
+    let mut active = [true; 3];
+    let mut left = extra;
+    loop {
+        let weight_sum: f32 = WEIGHTS
+            .iter()
+            .zip(active.iter())
+            .filter(|(_, on)| **on)
+            .map(|(weight, _)| weight)
+            .sum();
+        if weight_sum <= 0.0 || left <= f32::EPSILON {
+            break;
+        }
+        let mut clamped_any = false;
+        let snapshot = left;
+        for i in 0..3 {
+            if active[i] {
+                let share = snapshot * WEIGHTS[i] / weight_sum;
+                if alloc[i] + share >= HEADROOM[i] {
+                    left -= HEADROOM[i] - alloc[i];
+                    alloc[i] = HEADROOM[i];
+                    active[i] = false;
+                    clamped_any = true;
+                }
+            }
+        }
+        if !clamped_any {
+            for i in 0..3 {
+                if active[i] {
+                    alloc[i] += snapshot * WEIGHTS[i] / weight_sum;
+                }
+            }
+            break;
+        }
+    }
+    // Absorb sub-epsilon float residue into the first flex so the sum
+    // tracks the target; at the caps this is exactly zero.
+    let residue = extra - alloc.iter().sum::<f32>();
+    if residue.abs() > 0.0 && residue.abs() < 1.0 {
+        alloc[0] += residue;
+    }
+    (MINS[0] + alloc[0], MINS[1] + alloc[1], MINS[2] + alloc[2])
+}
+
+/// Measured width of the toolbar's fixed (non-flex) controls plus the
+/// inter-item gaps between EVERY row item (fixed + the three flex
+/// fields), from current text layout: button/selectable-label widths
+/// are text width + both-side `button_padding`, checkbox widths are
+/// icon + icon spacing + text, gaps are `item_spacing.x` between
+/// consecutive items. Conditional controls follow the same gates as
+/// the row itself (`Git` only in a repo, `Search` only in global
+/// mode, `Stop` only while scanning).
+fn toolbar_fixed_width(ui: &egui::Ui, repo: bool, global: bool, scanning: bool) -> f32 {
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(14.0));
+    let spacing = ui.spacing().clone();
+    let text_w = |text: &str| {
+        ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    text.to_string(),
+                    font_id.clone(),
+                    egui::Color32::TRANSPARENT,
+                )
+                .rect
+                .width()
+        })
+    };
+    let mut buttons: Vec<&str> = vec![
+        "Back",
+        "Forward",
+        "Up",
+        "Refresh",
+        "Terminal",
+        "New Folder",
+        "New File",
+        "List",
+        "Grid",
+    ];
+    if repo {
+        buttons.push("Git");
+    }
+    if global {
+        buttons.push("Search");
+    }
+    if scanning {
+        buttons.push("Stop");
+    }
+    let checkbox_w = spacing.icon_width + spacing.icon_spacing;
+    let mut fixed: f32 = buttons
+        .iter()
+        .map(|label| text_w(label) + 2.0 * spacing.button_padding.x)
+        .sum();
+    for label in ["Global", "Respect .gitignore", "Hidden"] {
+        fixed += checkbox_w + text_w(label);
+    }
+    let item_count = buttons.len() + 3 + 3; // + checkboxes + flex fields
+    if item_count > 1 {
+        fixed += (item_count - 1) as f32 * spacing.item_spacing.x;
+    }
+    fixed
+}
+
+/// Height (px) of `text` laid out in the Body font wrapped at
+/// `wrap_width` — the measurement behind the grid card heights, so a
+/// card's allocated rect (reserved before its content paints, for
+/// the selection wash) matches the content height.
+fn text_block_height(ui: &egui::Ui, text: &str, wrap_width: f32) -> f32 {
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::proportional(14.0));
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = wrap_width;
+    ui.fonts_mut(|fonts| fonts.layout_job(job)).rect.height()
+}
+
 /// Diff line color by first char: `+` green-ish, `-` red-ish, else dim.
 /// `+++`/`---` file headers stay dim so only content lines are colored.
 fn git_diff_line_color(line: &str) -> egui::Color32 {
@@ -662,6 +812,13 @@ pub enum ReaderState {
         /// Ctrl+Shift+F); consumed (and cleared) when the find
         /// field is next drawn, which then requests focus.
         find_focus_pending: bool,
+        /// Single-entry cache for the wrapped text VIEW (≤
+        /// `TEXT_VIEW_WRAP_MAX_LINES` lines): the laid-out galley
+        /// keyed by (buffer content hash, width bucket) — see
+        /// `text_view_cache_key`. A cheap `Arc` clone renders per
+        /// frame instead of re-cloning/re-laying-out the whole
+        /// buffer; any edit changes the hash and rebuilds.
+        text_view_cache: Option<((u64, u32), Arc<egui::Galley>)>,
     },
     Mermaid {
         path: PathBuf,
@@ -1052,9 +1209,6 @@ pub struct FileManagerApp {
     /// cancelled/exited; distinguishes "no search yet" from "searched,
     /// zero hits".
     search_active: bool,
-    /// Bumped on every start/cancel so batches from a superseded search
-    /// (whose receiver is dropped) can never be polled into the new one.
-    search_generation: u64,
     /// Cancel flag of a running background filename-index build
     /// (`crate::search::build_index`); `Some` while a build runs.
     /// Started alongside a live global search when the cache is
@@ -1232,7 +1386,6 @@ impl Default for FileManagerApp {
             search_scanning: false,
             search_truncated: false,
             search_active: false,
-            search_generation: 0,
             index_build: None,
             index_build_rx: None,
             startup_index_checked: false,
@@ -1962,7 +2115,6 @@ impl FileManagerApp {
         self.search_used_index = false;
         self.search_results.clear();
         self.global_search = false;
-        self.search_generation = self.search_generation.wrapping_add(1);
     }
 
     fn global_results_active(&self) -> bool {
@@ -1973,7 +2125,6 @@ impl FileManagerApp {
         if let Some(cancel) = &self.search_cancel {
             cancel.store(true, Ordering::Relaxed);
         }
-        self.search_generation = self.search_generation.wrapping_add(1);
         self.search_results.clear();
         self.search_truncated = false;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2017,22 +2168,19 @@ impl FileManagerApp {
 
     /// Drains pending batches from the current receiver without blocking.
     /// Batches from a superseded search cannot arrive: starting a new
-    /// search (or exiting global mode) drops the old receiver and bumps
-    /// `search_generation`.
+    /// search (or exiting global mode) drops the old receiver, and only
+    /// the current receiver is ever drained here.
     fn poll_search(&mut self, ctx: &egui::Context) {
         if !self.search_scanning {
             return;
         }
-        let generation = self.search_generation;
         let mut done_truncated: Option<bool> = None;
         let mut disconnected = false;
         if let Some(rx) = &self.search_rx {
             loop {
                 match rx.try_recv() {
                     Ok(SearchBatch::Hits(batch)) => {
-                        if generation == self.search_generation {
-                            self.search_results.extend(batch);
-                        }
+                        self.search_results.extend(batch);
                     }
                     Ok(SearchBatch::Done { truncated }) => {
                         done_truncated = Some(truncated);
@@ -2541,17 +2689,25 @@ impl FileManagerApp {
         // window minimum size (`eframe::NativeOptions::default()` in
         // `main.rs` sets none), so at extreme widths the row simply
         // scrolls instead of reflowing checkboxes/buttons to a
-        // second row. Flex widths are computed once from the outer
-        // width: breadcrumbs get a bounded share (~24%, clamped
-        // 80..400px, internally scrollable with the tail pinned),
-        // the path field ~18% (min 140px), search ~13% (min 110px);
-        // the Search/Stop buttons that appear in global mode sit at
-        // the very end of the row, so they appear/disappear in place
-        // without shifting anything else.
+        // second row. Flex widths are computed from the REMAINING
+        // width (outer width minus the measured fixed controls and
+        // gaps — percentages of the total width alone would overflow
+        // by that fixed ~950px on narrow windows): breadcrumbs
+        // (80..400px, internally scrollable with the tail pinned),
+        // the path field (min 140px) and search (min 110px) share
+        // what's left (`flex_widths`); below the sum of the mins the
+        // mins win and the row scrolls. The Search/Stop buttons that
+        // appear in global mode sit at the very end of the row, so
+        // they appear/disappear in place without shifting anything
+        // else.
         let outer_width = ui.available_width();
-        let crumbs_w = (outer_width * 0.24).clamp(80.0, 400.0);
-        let path_w = (outer_width * 0.18).clamp(140.0, 360.0);
-        let search_w = (outer_width * 0.13).clamp(110.0, 240.0);
+        let fixed_w = toolbar_fixed_width(
+            ui,
+            self.repo_info.is_some(),
+            self.global_search,
+            self.search_scanning,
+        );
+        let (crumbs_w, path_w, search_w) = flex_widths(outer_width - fixed_w);
         let field_h = 30.0;
         egui::ScrollArea::horizontal()
             .id_salt("toolbar-row")
@@ -2585,8 +2741,8 @@ impl FileManagerApp {
 
                     // Breadcrumbs in a bounded share of the row: internally
                     // horizontally scrollable, pinned to the tail (current
-                    // folder) via `stick_to_right`, scrollbar hidden so the
-                    // row stays one line tall. The chips coexist with the
+                    // folder) via `stick_to_right`, scrollbar shown only
+                    // when the chips overflow. The chips coexist with the
                     // editable path field on purpose (click a segment to
                     // jump, or type a whole path).
                     ui.allocate_ui_with_layout(
@@ -2598,7 +2754,7 @@ impl FileManagerApp {
                         .max_width(crumbs_w)
                         .stick_to_right(true)
                         .scroll_bar_visibility(
-                            egui::containers::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                            egui::containers::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                         )
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -3414,7 +3570,7 @@ impl FileManagerApp {
         };
         let mut pending_open: Option<SearchHit> = None;
         let mut pending_select: Option<PathBuf> = None;
-        for (index, hit) in self.search_results.iter().take(rendered).enumerate() {
+        for hit in self.search_results.iter().take(rendered) {
             let badge_text = badge_for_path(&hit.path, hit.is_dir);
             let name = hit
                 .path
@@ -3423,37 +3579,20 @@ impl FileManagerApp {
                 .unwrap_or_else(|| hit.path.display().to_string());
             let name = truncate_to_width(&name, name_max_chars);
             let path_text = hit.path.display().to_string();
-            // Full-row click area: the row's rect expanded
-            // to the full available width (inner labels are
-            // non-interactive). Single click selects the hit (row
-            // highlight), double-click opens it.
-            let row_inner = ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.add_sized(
-                    [SEARCH_BADGE_W, row_h],
-                    egui::Label::new(badge_text).selectable(false),
-                );
-                ui.add_space(SEARCH_COL_GAP);
-                ui.add_sized(
-                    [SEARCH_NAME_W, row_h],
-                    egui::Label::new(name).selectable(false).truncate(),
-                );
-                ui.add_space(SEARCH_COL_GAP);
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(path_text).color(egui::Color32::from_gray(145)),
-                    )
-                    .selectable(false),
-                );
-            });
-            let mut row_rect = row_inner.response.rect;
-            let right_edge = ui.max_rect().max.x;
-            if row_rect.max.x < right_edge {
-                row_rect.max.x = right_edge;
-            }
+            // Full-row click area reserved BEFORE the cells are drawn
+            // (mirrors `show_list`): the rect spans the full available
+            // width, the selection wash paints under the content, and
+            // the interact id is path-based so a refresh/reorder can
+            // never retarget the row's click handling to another hit.
+            // Inner labels are non-interactive. Single click selects
+            // the hit (row highlight), double-click opens it.
+            let (row_rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), row_h),
+                egui::Sense::hover(),
+            );
             let row_response = ui.interact(
                 row_rect.expand(2.0),
-                egui::Id::new(("search-hit-row", index)),
+                egui::Id::new(("search-hit-row", hit.path.clone())),
                 egui::Sense::click(),
             );
             row_response
@@ -3466,6 +3605,30 @@ impl FileManagerApp {
                     ui.visuals().selection.bg_fill.gamma_multiply(0.35),
                 );
             }
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(row_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.add_sized(
+                        [SEARCH_BADGE_W, row_h],
+                        egui::Label::new(badge_text).selectable(false),
+                    );
+                    ui.add_space(SEARCH_COL_GAP);
+                    ui.add_sized(
+                        [SEARCH_NAME_W, row_h],
+                        egui::Label::new(name).selectable(false).truncate(),
+                    );
+                    ui.add_space(SEARCH_COL_GAP);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(path_text).color(egui::Color32::from_gray(145)),
+                        )
+                        .selectable(false),
+                    );
+                },
+            );
             if row_response.clicked() {
                 pending_select = Some(hit.path.clone());
             }
@@ -3546,8 +3709,16 @@ impl FileManagerApp {
 
         for (index, entry) in visible.iter().enumerate() {
             let is_selected = self.selected.as_ref() == Some(&entry.path);
-            let (row_rect, row_response) = ui.allocate_exact_size(
+            let (row_rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), row_h),
+                egui::Sense::hover(),
+            );
+            // Path-based interact id (not allocation-order-based), so
+            // a refresh/reorder can never retarget this row's clicks
+            // or context menu to another entry.
+            let row_response = ui.interact(
+                row_rect,
+                egui::Id::new(("entry-row", entry.path.clone())),
                 egui::Sense::click(),
             );
             // Row background first (selection wins over striping),
@@ -3616,30 +3787,74 @@ impl FileManagerApp {
             self.show_empty_message(ui);
             return;
         }
+        // Manual rows (mirrors `show_list`): each card's rect is
+        // allocated BEFORE its content paints — height measured up
+        // front (thumbnail/badge + inter-item gap + wrapped name,
+        // inside the old group-frame margins and 120x64 minimum) —
+        // so the selection wash goes UNDER the thumbnail/text
+        // instead of tinting over them, and the border stroke goes
+        // after the content. The interact id is path-based, so a
+        // refresh/reorder can never retarget the card's clicks or
+        // context menu to another entry.
         let columns = ((ui.available_width() / 160.0) as usize).max(1);
+        let spacing_x = 8.0;
+        let cell_w =
+            ((ui.available_width() - (columns - 1) as f32 * spacing_x) / columns as f32).max(132.0);
+        let pad = 6.0; // `Frame::group` inner margin
+        let inner_w = (cell_w - 2.0 * pad).max(1.0);
+        let item_gap_y = ui.spacing().item_spacing.y;
         let mut pending_open: Option<Entry> = None;
-        egui::Grid::new("file-grid")
-            .num_columns(columns)
-            .spacing([8.0, 8.0])
-            .show(ui, |ui| {
-                for (index, entry) in visible.iter().enumerate() {
+        for chunk in visible.chunks(columns) {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                for (pos, entry) in chunk.iter().enumerate() {
+                    if pos > 0 {
+                        ui.add_space(spacing_x);
+                    }
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
-                    let response = egui::Frame::group(ui.style()).show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(120.0, 64.0));
-                        ui.vertical_centered(|ui| {
-                            // Image cells show their thumbnail once
-                            // ready (requested on first encounter);
-                            // while loading or after a failure the
-                            // usual extension badge stands in.
-                            let is_image =
-                                !entry.is_dir && classify(&entry.path) == ReaderKind::Image;
-                            let thumb_info = self
-                                .thumbs
-                                .get(&entry.path)
-                                .map(|texture| (texture.id(), texture.size_vec2()));
-                            if is_image && thumb_info.is_none() {
-                                self.request_thumb(&entry.path);
-                            }
+                    // Image cells show their thumbnail once ready
+                    // (requested on first encounter); while loading
+                    // or after a failure the usual extension badge
+                    // stands in.
+                    let is_image = !entry.is_dir && classify(&entry.path) == ReaderKind::Image;
+                    let thumb_info = self
+                        .thumbs
+                        .get(&entry.path)
+                        .map(|texture| (texture.id(), texture.size_vec2()));
+                    if is_image && thumb_info.is_none() {
+                        self.request_thumb(&entry.path);
+                    }
+                    let media_h = match thumb_info {
+                        Some((_, size)) => fit_size(size, egui::vec2(120.0, 96.0)).y,
+                        None => text_block_height(ui, &badge(entry), f32::INFINITY),
+                    };
+                    let name_h = text_block_height(ui, &entry.name, inner_w);
+                    let card_h = (2.0 * pad + media_h + item_gap_y + name_h).max(76.0);
+                    let (card_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(cell_w, card_h), egui::Sense::hover());
+                    let card_response = ui.interact(
+                        card_rect,
+                        egui::Id::new(("grid-card", entry.path.clone())),
+                        egui::Sense::click(),
+                    );
+                    card_response
+                        .clone()
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if is_selected {
+                        ui.painter().rect_filled(
+                            card_rect,
+                            egui::CornerRadius::same(6),
+                            ui.visuals().selection.bg_fill.gamma_multiply(0.35),
+                        );
+                    }
+                    // Non-interactive content: the whole card rect
+                    // (thumbnail, padding, label) carries the click
+                    // senses above.
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(card_rect.shrink(pad))
+                            .layout(egui::Layout::top_down(egui::Align::Center)),
+                        |ui| {
                             match thumb_info {
                                 Some((id, size)) => {
                                     let fitted = fit_size(size, egui::vec2(120.0, 96.0));
@@ -3654,34 +3869,17 @@ impl FileManagerApp {
                                     );
                                 }
                             }
-                            // Non-interactive: the whole card rect
-                            // (thumbnail, padding, label) carries
-                            // the click senses below.
-                            ui.add(egui::Label::new(&entry.name).selectable(false))
-                        })
-                        .inner
-                    });
-                    // Full-card click area: interact over the whole
-                    // frame rect (thumbnail image and padding
-                    // included). Inner image/labels are
-                    // hover-only, so they never steal the click;
-                    // single click selects, double-click opens.
-                    let card_rect = response.response.rect;
-                    let card_response = ui.interact(
-                        card_rect,
-                        egui::Id::new(("grid-card", index)),
-                        egui::Sense::click(),
+                            ui.add(egui::Label::new(&entry.name).selectable(false));
+                        },
                     );
-                    card_response
-                        .clone()
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if is_selected {
-                        ui.painter().rect_filled(
-                            card_rect,
-                            egui::CornerRadius::same(6),
-                            ui.visuals().selection.bg_fill.gamma_multiply(0.35),
-                        );
-                    }
+                    // Card border after the content (as the group
+                    // frame painted it before).
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        egui::CornerRadius::same(6),
+                        ui.visuals().widgets.noninteractive.bg_stroke,
+                        egui::StrokeKind::Inside,
+                    );
                     if card_response.clicked() {
                         self.selected = Some(entry.path.clone());
                     }
@@ -3689,11 +3887,15 @@ impl FileManagerApp {
                         pending_open = Some(entry.clone());
                     }
                     self.show_context_menu_on(card_response, entry);
-                    if (index + 1) % columns == 0 {
-                        ui.end_row();
-                    }
                 }
             });
+            // Rows were 8px apart under `egui::Grid`; the horizontal
+            // scope already consumed one `item_spacing.y` after it.
+            let extra_gap = (8.0 - item_gap_y).max(0.0);
+            if extra_gap > 0.0 {
+                ui.add_space(extra_gap);
+            }
+        }
         if let Some(entry) = pending_open {
             self.open_entry(&entry);
         }
@@ -4813,6 +5015,7 @@ impl FileManagerApp {
                     find_case,
                     find_current,
                     find_focus_pending,
+                    text_view_cache,
                 } => {
                     let truncated = preview.truncated;
                     let dirty = text_dirty(buffer, original);
@@ -5197,18 +5400,23 @@ impl FileManagerApp {
                         // wrapped label of the full buffer, so long
                         // lines wrap instead of clipping at the right
                         // edge with an invisible horizontal scroll.
+                        // The galley comes from the single-entry
+                        // cache (`wrapped_text_galley`): rendering
+                        // the cached `Arc` avoids cloning the whole
+                        // buffer into a fresh `RichText` every frame.
                         egui::ScrollArea::vertical()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                                 )
                             .max_height(editor_max_height)
                             .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(buffer.as_str()).monospace(),
-                                    )
-                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                let galley = wrapped_text_galley(
+                                    ui,
+                                    text_view_cache,
+                                    buffer,
+                                    ui.available_width(),
                                 );
+                                ui.add(egui::Label::new(galley));
                             });
                     } else {
                         // Virtualized view (large files): only visible
@@ -10455,6 +10663,7 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     find_case: false,
                     find_current: None,
                     find_focus_pending: false,
+                    text_view_cache: None,
                 }
             }
             Err(err) => ReaderState::Error {
@@ -11660,6 +11869,56 @@ fn md_cache_needs_rebuild(cached_key: Option<u64>, text: &str, base_dir: &Path) 
     cached_key != Some(md_cache_key(text, base_dir))
 }
 
+/// Cache key for the wrapped text-view galley: hash of the buffer
+/// contents plus the 64px width bucket (`docx_width_bucket`, shared
+/// with the DOCX view cache). Any edit changes the hash (rebuild);
+/// resizes inside one bucket reuse the galley, which is laid out at
+/// the bucket floor width so it never exceeds the viewport.
+fn text_view_cache_key(text: &str, width: f32) -> (u64, u32) {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    (hasher.finish(), docx_width_bucket(width))
+}
+
+/// The wrapped-view galley for `buffer` at `width`, from the
+/// single-entry `cache` (keyed by `text_view_cache_key`) when it
+/// still matches, else rebuilt via one fonts layout and stored.
+/// The returned `Arc` clone is what the per-frame label renders, so
+/// an unchanged buffer costs a hash + an `Arc` bump per frame
+/// instead of cloning and re-laying-out the whole text.
+fn wrapped_text_galley(
+    ui: &egui::Ui,
+    cache: &mut Option<((u64, u32), Arc<egui::Galley>)>,
+    buffer: &str,
+    width: f32,
+) -> Arc<egui::Galley> {
+    let key = text_view_cache_key(buffer, width);
+    if let Some((cached_key, galley)) = cache.as_ref() {
+        if *cached_key == key {
+            return galley.clone();
+        }
+    }
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Monospace)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::monospace(14.0));
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        buffer,
+        0.0,
+        egui::TextFormat {
+            font_id,
+            ..Default::default()
+        },
+    );
+    job.wrap.max_width = (key.1 as f32 * 64.0).max(1.0);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    *cache = Some((key, galley.clone()));
+    galley
+}
+
 /// Resolve a markdown link destination to something `opener::open`
 /// accepts: http(s)/mailto URLs verbatim, other `#anchor`s dropped,
 /// absolute paths verbatim, relative paths joined onto the markdown
@@ -11809,21 +12068,28 @@ fn md_info_token_extension(token: &str) -> Option<&'static str> {
     })
 }
 
+/// First lookup token of a fence info string: split on whitespace
+/// AND on `,`/`{`/`}` (so pandoc-style attributes like
+/// ```` ```rust,ignore ```` and ```` ```{.rust} ```` resolve via their
+/// language token), first non-empty piece, leading `.`s stripped.
+fn first_info_token(info: &str) -> &str {
+    info.split(|c: char| c.is_whitespace() || c == ',' || c == '{' || c == '}')
+        .find(|piece| !piece.is_empty())
+        .unwrap_or("")
+        .trim_start_matches('.')
+}
+
 /// Resolve a fenced-code info string to a syntax: first token of
-/// `info`, matched case-insensitively by syntax NAME, then via the
-/// alias table (`md_info_token_extension`) by extension, then the
-/// raw token as an extension / syntect token. Plain tokens
-/// (`text`/`txt`/empty) and unknown tokens yield `None` (caller
-/// falls back to the plain-text syntax).
+/// `info` (`first_info_token`), matched case-insensitively by
+/// syntax NAME, then via the alias table (`md_info_token_extension`)
+/// by extension, then the raw token as an extension / syntect
+/// token. Plain tokens (`text`/`txt`/empty) and unknown tokens
+/// yield `None` (caller falls back to the plain-text syntax).
 fn syntax_for_info_token<'a>(
     syntax_set: &'a syntect::parsing::SyntaxSet,
     info: &str,
 ) -> Option<&'a syntect::parsing::SyntaxReference> {
-    let token = info
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('.');
+    let token = first_info_token(info);
     if token.is_empty() || token.eq_ignore_ascii_case("text") || token.eq_ignore_ascii_case("txt") {
         return None;
     }
@@ -14313,6 +14579,7 @@ mod tests {
             find_case: false,
             find_current: None,
             find_focus_pending: false,
+            text_view_cache: None,
         };
         // Only a dirty, non-truncated text session blocks app close.
         assert!(reader_blocks_app_close(std::slice::from_ref(&text_state(
@@ -16065,6 +16332,8 @@ mod tests {
             "bash        ",
             "json",
             "md",
+            "rust,ignore",
+            "{.rust}",
         ] {
             assert!(syntax_for_info_token(set, info).is_some(), "{info}");
         }
@@ -16080,6 +16349,14 @@ mod tests {
             syntax_for_info_token(set, "rust").map(|s| s.name.as_str()),
             Some("Rust")
         );
+        for info in ["rust,ignore", "{.rust}", "{rust}", "rust {linenos}"] {
+            assert_eq!(
+                syntax_for_info_token(set, info).map(|s| s.name.as_str()),
+                Some("Rust"),
+                "{info}"
+            );
+            assert_eq!(first_info_token(info), "rust", "{info}");
+        }
         let font = egui::FontId::monospace(14.0);
         let code = "fn main() { let x: i32 = 42; println!(\"{x}\"); } // halo\n";
         let job = build_highlighted_job_for_token(code, "rust", &font);
@@ -16567,6 +16844,69 @@ mod tests {
         assert!(!commit_enabled(1, "   \t\n "));
         assert!(commit_enabled(1, "a real message"));
         assert!(commit_enabled(3, "  padded message  "));
+    }
+
+    #[test]
+    fn flex_widths_below_min_sum_returns_mins() {
+        for remaining in [-50.0, 0.0, 100.0, 329.0, 330.0] {
+            assert_eq!(
+                flex_widths(remaining),
+                (80.0, 140.0, 110.0),
+                "remaining={remaining}"
+            );
+        }
+        assert_eq!(flex_widths(f32::NAN), (80.0, 140.0, 110.0));
+        assert_eq!(flex_widths(f32::INFINITY), (80.0, 140.0, 110.0));
+    }
+
+    #[test]
+    fn flex_widths_sums_to_remaining_between_mins_and_caps() {
+        for remaining in [400.0, 500.0, 600.0, 800.0, 1000.0] {
+            let (crumbs, path, search) = flex_widths(remaining);
+            let sum = crumbs + path + search;
+            assert!(
+                (sum - remaining).abs() < 0.01,
+                "remaining={remaining} sum={sum}"
+            );
+            assert!((80.0..=400.0).contains(&crumbs), "crumbs={crumbs}");
+            assert!((140.0..=360.0).contains(&path), "path={path}");
+            assert!((110.0..=240.0).contains(&search), "search={search}");
+        }
+        // Just above the mins the surplus splits 24:18:13 over the
+        // mins: at 385 the extra 55 gives +24/+18/+13 exactly.
+        let (crumbs, path, search) = flex_widths(385.0);
+        assert!((crumbs - 104.0).abs() < 0.01, "crumbs={crumbs}");
+        assert!((path - 158.0).abs() < 0.01, "path={path}");
+        assert!((search - 123.0).abs() < 0.01, "search={search}");
+        // Mid-range keeps roughly the historical 24:18:13 split of
+        // the surplus over the mins.
+        let (crumbs, path, search) = flex_widths(600.0);
+        assert!(
+            crumbs - 80.0 > path - 140.0 && path - 140.0 > search - 110.0,
+            "surplus order {crumbs}/{path}/{search}"
+        );
+    }
+
+    #[test]
+    fn flex_widths_at_and_above_caps_sum_returns_caps() {
+        for remaining in [1000.0, 1400.0, 10_000.0] {
+            assert_eq!(
+                flex_widths(remaining),
+                (400.0, 360.0, 240.0),
+                "remaining={remaining}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_view_cache_key_tracks_content_and_width_bucket() {
+        let a = text_view_cache_key("hello\nworld", 1000.0);
+        // Same content, same 64px width bucket -> same key.
+        assert_eq!(a, text_view_cache_key("hello\nworld", 1001.0));
+        assert_eq!(a, text_view_cache_key("hello\nworld", 1023.0));
+        // An edit changes the hash; a bucket crossing changes the bucket.
+        assert_ne!(a, text_view_cache_key("hello\nworle", 1000.0));
+        assert_ne!(a, text_view_cache_key("hello\nworld", 1024.0));
     }
 
     #[test]
