@@ -5943,8 +5943,8 @@ impl FileManagerApp {
             self.archive_temp_counter = self.archive_temp_counter.wrapping_add(1);
             let base = archive_temp_base(&state_path, self.archive_temp_counter);
             match create_archive_temp_dir(&base) {
-                Ok(()) => {
-                    self.start_extract(state_path.clone(), entry_name, base, true);
+                Ok(created) => {
+                    self.start_extract(state_path.clone(), entry_name, created, true);
                 }
                 Err(err) => {
                     if let ReaderState::Archive { save_error, .. } = &mut state {
@@ -9720,29 +9720,81 @@ fn archive_temp_base(archive: &Path, counter: u64) -> PathBuf {
         .join(archive_temp_dir_name(&archive_path_hash(archive), counter))
 }
 
+/// The `attempt`-th candidate for `dir` (0 = `dir` itself): later
+/// attempts bump the trailing `-<counter>` in the leaf name
+/// (`<hash>-<counter>` → `<hash>-<counter+attempt>`), falling back to
+/// a `-retry<attempt>` suffix when the leaf has no numeric counter.
+fn archive_temp_retry_candidate(dir: &Path, attempt: u64) -> PathBuf {
+    if attempt == 0 {
+        return dir.to_path_buf();
+    }
+    let parent = dir.parent().unwrap_or_else(|| Path::new(""));
+    let leaf = dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+    let next = match leaf.rsplit_once('-') {
+        Some((prefix, counter)) if counter.parse::<u64>().is_ok() => {
+            let base: u64 = counter.parse().expect("checked parse above");
+            format!("{prefix}-{}", base.wrapping_add(attempt))
+        }
+        _ => format!("{leaf}-retry{attempt}"),
+    };
+    parent.join(next)
+}
+
 /// Create a temp extraction dir with owner-only permissions (0o700 on
 /// unix) — the path is predictable, so it must not be pre-plantable
-/// or world-readable.
-fn create_archive_temp_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        // The 0o700 mode applies to the leaf dir (DirBuilder::create);
-        // the shared parent is created normally first.
-        if let Some(parent) = dir.parent() {
+/// or world-readable. The shared parent `folder-archive-open` is
+/// likewise created 0o700; both leaf and parent are created with
+/// `create` (never reused): if the leaf name collides
+/// (`AlreadyExists` — a stale dir from an earlier run, or a planted
+/// file/dir/symlink at the predictable path), retry with the NEXT
+/// counter value (bounded to 16 attempts, mirroring the csv temp
+/// pattern) instead of silently reusing the existing leaf. Returns
+/// the directory actually created, which may differ from `dir` on a
+/// retry; the caller must extract into the returned path. If all
+/// attempts collide, `Err`.
+fn create_archive_temp_dir(dir: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = dir.parent() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)
+                .map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+        #[cfg(not(unix))]
+        {
             std::fs::create_dir_all(parent)
                 .map_err(|err| format!("{}: {err}", parent.display()))?;
         }
-        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-            Err(err) => Err(format!("{}: {err}", dir.display())),
+    }
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..16u64 {
+        let candidate = archive_temp_retry_candidate(dir, attempt);
+        #[cfg(unix)]
+        let result = {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&candidate)
+        };
+        #[cfg(not(unix))]
+        let result = std::fs::DirBuilder::new().create(&candidate);
+        match result {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(format!("{}: {err}", candidate.display())),
         }
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))
-    }
+    Err(format!(
+        "{}: {}",
+        dir.display(),
+        last_err.expect("at least one attempt ran")
+    ))
 }
 
 /// Spawn the image decode+downscale worker reporting on `tx`.
@@ -14477,6 +14529,96 @@ mod tests {
             format!("{hash}-1")
         );
         assert_eq!(archive_temp_dir_name(&hash, 7), format!("{hash}-7"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_archive_temp_dir_retries_past_planted_leaf_and_modes_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "folder-ui-archive-temp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let parent = root.join("folder-archive-open");
+        std::fs::create_dir_all(&parent).expect("temp parent");
+        // Pre-plant the predictable leaf (counter 41) with a sentinel
+        // file and loose permissions; it must NOT be reused.
+        let planted = parent.join("deadbeefcafe0000-41");
+        std::fs::create_dir_all(&planted).expect("planted leaf");
+        std::fs::write(planted.join("sentinel.txt"), b"keep me").expect("sentinel");
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod planted");
+
+        let created = create_archive_temp_dir(&planted).expect("create retries next counter");
+        assert_ne!(created, planted, "planted leaf must not be reused");
+        assert_eq!(created, parent.join("deadbeefcafe0000-42"));
+        assert!(created.is_dir());
+        // Planted contents/permissions untouched.
+        assert_eq!(
+            std::fs::read(planted.join("sentinel.txt")).expect("sentinel still there"),
+            b"keep me"
+        );
+        assert_eq!(
+            std::fs::metadata(&planted)
+                .expect("planted metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&created)
+                .expect("created metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "created leaf must be 0700"
+        );
+
+        // All 16 attempts collide (counters 100..116 planted) -> Err.
+        let first = parent.join("deadbeefcafe0000-100");
+        for counter in 100..116u64 {
+            std::fs::create_dir_all(parent.join(format!("deadbeefcafe0000-{counter}")))
+                .expect("plant collision");
+        }
+        assert!(
+            create_archive_temp_dir(&first).is_err(),
+            "exhausted retries must Err, not reuse"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_archive_temp_dir_parent_created_0700() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "folder-ui-archive-parent-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        let leaf = root.join("folder-archive-open").join("abc-1");
+        let created = create_archive_temp_dir(&leaf).expect("create leaf+parent");
+        assert_eq!(created, leaf);
+        assert_eq!(
+            std::fs::metadata(root.join("folder-archive-open"))
+                .expect("parent metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "shared parent must be created 0700"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
