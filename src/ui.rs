@@ -4527,6 +4527,23 @@ enum GridOp {
     DeleteColumn,
 }
 
+/// Per-cell visual style the grid painter applies beyond the text
+/// itself (text-level bold/italic/underline/size ride along in the
+/// [`GridModel::cell_rich_text`] RichText). Default (all-`None`/`false`)
+/// is the plain fast path: no fill painted, alignment falls back to
+/// the type heuristic, single-line truncated text. Only XLSX cells
+/// ever produce a non-default value; CSV cells always get the default.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct GridCellVisual {
+    /// Full-cell-rect background fill (parsed `#RRGGBB`), if any.
+    fill: Option<egui::Color32>,
+    /// Explicit alignment from the cell style; `None` = heuristic.
+    align: Option<CellAlign>,
+    /// Wrap display text to the column width (up to 2 rows, clipped
+    /// to the cell rect) instead of truncating to one line.
+    wrap: bool,
+}
+
 /// String-cell adapter shared by the CSV and XLSX grids. Display text
 /// is the cell string for CSV, and the number-formatted cached value
 /// for XLSX (formula cells show their cached result, not the formula
@@ -4542,9 +4559,16 @@ trait GridModel {
     fn cell_edit_text(&self, row: usize, col: usize) -> String {
         self.cell_display(row, col)
     }
+    /// Visual style (fill/alignment/wrap) for one cell; default for
+    /// CSV and for plain XLSX cells. Cheap field checks only, so the
+    /// plain path gains no allocations.
+    fn cell_visual_style(&self, _row: usize, _col: usize) -> GridCellVisual {
+        GridCellVisual::default()
+    }
     /// Styled display text for a grid cell button (CSV: plain, with
-    /// the header row strong; XLSX: cell bold/italic/underline/fill/
-    /// font-size where set).
+    /// the header row strong; XLSX: cell bold/italic/underline/
+    /// font-size where set; fill/alignment/wrap go through
+    /// [`GridModel::cell_visual_style`] instead).
     fn cell_rich_text(
         &self,
         row: usize,
@@ -4669,16 +4693,37 @@ impl GridModel for XlsxGridAdapter<'_> {
             if cell.underline {
                 text = text.underline();
             }
-            if let Some(fill) = cell.fill_color.as_deref().and_then(parse_hex_color) {
-                text = text.background_color(fill);
-            }
+            // Fill is painted as the full cell rect by the grid (see
+            // `cell_visual_style`), not as a text background.
             if let Some(size) = cell.font_size_pt {
-                if size > 0.0 {
-                    text = text.size(size.clamp(6.0, 72.0));
+                if size.is_finite() {
+                    // egui font sizes are points-ish pixels; use the
+                    // stored pt size directly, clamped to a sane grid
+                    // range so an outlier size cannot blow up the row.
+                    text = text.size(size.clamp(8.0, 32.0));
                 }
             }
+            // `font_name` is intentionally NOT honoured here: only
+            // faces loaded into egui exist in the preview, and loading
+            // a named system font per cell is out of scope. The saved
+            // file still carries the name; the preview uses the UI font.
         }
         text
+    }
+    fn cell_visual_style(&self, row: usize, col: usize) -> GridCellVisual {
+        let Some(cell) = self.sheet.rows.get(row).and_then(|r| r.get(col)) else {
+            return GridCellVisual::default();
+        };
+        GridCellVisual {
+            fill: cell.fill_color.as_deref().and_then(parse_hex_color),
+            align: match cell.alignment {
+                XlsxAlign::General => None,
+                XlsxAlign::Left => Some(CellAlign::Left),
+                XlsxAlign::Center => Some(CellAlign::Center),
+                XlsxAlign::Right => Some(CellAlign::Right),
+            },
+            wrap: cell.wrap_text,
+        }
     }
     fn set_cell(&mut self, row: usize, col: usize, draft: String) {
         while self.sheet.rows.len() <= row {
@@ -5099,15 +5144,205 @@ fn format_number_with_code(value: f64, code: &str) -> Option<String> {
     })
 }
 
+/// Whether a number-format code is a date/time code: (ignoring
+/// `"…"` quoted literal segments) it contains `y` or `d`, or it
+/// contains `m` together with `h` or `s` (time-only codes like
+/// `hh:mm:ss` / `mm:ss` have minutes but no year/day letters).
+fn is_date_format_code(code: &str) -> bool {
+    let mut cleaned = String::with_capacity(code.len());
+    let mut chars = code.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                // Copy nothing inside the quoted literal.
+                for inner in chars.by_ref() {
+                    if inner == '"' {
+                        break;
+                    }
+                }
+            }
+            '\\' => {
+                let _ = chars.next();
+            }
+            _ => cleaned.push(ch),
+        }
+    }
+    let lower = cleaned.to_lowercase();
+    lower.contains('y')
+        || lower.contains('d')
+        || (lower.contains('m') && (lower.contains('h') || lower.contains('s')))
+}
+
+/// Format an Excel date serial under a date/time format code.
+///
+/// Epoch note: the serial is treated uniformly as days since
+/// 1899-12-30. Real Excel has the 1900 leap-year bug (serials before
+/// 1900-03-01 are off by one vs. this mapping); modern dates
+/// (>= 1900-03-01, effectively every real file) agree either way, so
+/// the simplification is invisible in practice. Negative or
+/// non-finite serials yield `None` (caller keeps the raw text).
+///
+/// Token replacement is case-insensitive: `yyyy`/`yy` year, `mm`/`m`
+/// month or minutes (minutes when the previous field is an hour or
+/// the next field is seconds, per Excel's rule), `dd`/`d` day,
+/// `hh`/`h` hour (12-hour when an `am/pm`/`a/p` token is present),
+/// `ss`/`s` second — doubled letters zero-pad, single letters don't.
+/// `"…"` quoted segments and `\x` escapes copy literally without
+/// tokenizing inside; everything else copies verbatim. Bracketed
+/// prefixes (`[Red]`, `[$-409]`) and `;` section splits are not
+/// interpreted (out of scope; they pass through the literal path).
+fn format_excel_date(serial: f64, code: &str) -> Option<String> {
+    if !serial.is_finite() || serial < 0.0 {
+        return None;
+    }
+    let mut days = serial.floor() as i64;
+    let frac = serial - days as f64;
+    let mut secs_of_day = (frac * 86_400.0).round() as i64;
+    if secs_of_day >= 86_400 {
+        days += 1;
+        secs_of_day -= 86_400;
+    }
+    let hour24 = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // 1899-12-30 is 25569 days before the Unix epoch (1970-01-01).
+    let (year, month, day) = civil_from_days(days - 25_569);
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Tok {
+        Lit(char),
+        /// `(letter, run length)` for y/m/d/h/s runs.
+        Field(char, usize),
+        /// `am/pm` (5) or `a/p` (3), by source length.
+        AmPm(usize),
+    }
+    let chars: Vec<char> = code.chars().collect();
+    let mut tokens: Vec<Tok> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                tokens.push(Tok::Lit(chars[i]));
+                i += 1;
+            }
+            i += 1; // closing quote (or one past the end)
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            tokens.push(Tok::Lit(chars[i + 1]));
+            i += 2;
+            continue;
+        }
+        let starts_with = |pat: &str| {
+            chars.get(i..i + pat.len()).is_some_and(|s| {
+                s.iter()
+                    .zip(pat.chars())
+                    .all(|(a, b)| a.to_ascii_lowercase() == b)
+            })
+        };
+        if starts_with("am/pm") {
+            tokens.push(Tok::AmPm(5));
+            i += 5;
+            continue;
+        }
+        if starts_with("a/p") {
+            tokens.push(Tok::AmPm(3));
+            i += 3;
+            continue;
+        }
+        let lower = ch.to_ascii_lowercase();
+        if matches!(lower, 'y' | 'm' | 'd' | 'h' | 's') {
+            let mut len = 1;
+            while i + len < chars.len() && chars[i + len].to_ascii_lowercase() == lower {
+                len += 1;
+            }
+            tokens.push(Tok::Field(lower, len));
+            i += len;
+            continue;
+        }
+        tokens.push(Tok::Lit(ch));
+        i += 1;
+    }
+
+    let has_ampm = tokens.iter().any(|t| matches!(t, Tok::AmPm(_)));
+    let hour12 = match hour24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    let pad = |value: i64, len: usize| {
+        if len >= 2 {
+            format!("{value:02}")
+        } else {
+            value.to_string()
+        }
+    };
+
+    let mut out = String::new();
+    let mut prev_field: Option<char> = None;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match *tok {
+            Tok::Lit(ch) => out.push(ch),
+            Tok::AmPm(len) => {
+                if len == 5 {
+                    out.push_str(if hour24 < 12 { "AM" } else { "PM" });
+                } else {
+                    out.push(if hour24 < 12 { 'A' } else { 'P' });
+                }
+            }
+            Tok::Field(letter, len) => {
+                let next_field = tokens[idx + 1..].iter().find_map(|t| match t {
+                    Tok::Field(c, _) => Some(*c),
+                    Tok::AmPm(_) => Some('a'),
+                    Tok::Lit(_) => None,
+                });
+                let text = match letter {
+                    'y' => {
+                        if len >= 4 {
+                            format!("{year:04}")
+                        } else {
+                            format!("{:02}", year.rem_euclid(100))
+                        }
+                    }
+                    'm' => {
+                        let is_minutes = prev_field == Some('h') || next_field == Some('s');
+                        if is_minutes {
+                            pad(minute, len)
+                        } else {
+                            pad(i64::from(month), len)
+                        }
+                    }
+                    'd' => pad(i64::from(day), len),
+                    'h' => pad(if has_ampm { hour12 } else { hour24 }, len),
+                    's' => pad(second, len),
+                    _ => unreachable!(),
+                };
+                out.push_str(&text);
+                prev_field = Some(letter);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Grid display text for an XLSX cell: the stored (cached) value,
 /// run through its number format when one is present and the value
-/// parses as f64. Formula cells display their cached result like
-/// any other cell (the formula itself lives in the formula bar /
-/// cell editor); unrecognised codes and non-numeric values pass
-/// through unchanged.
+/// parses as f64. Date/time codes take precedence over numeric
+/// codes. Formula cells display their cached result like any other
+/// cell (the formula itself lives in the formula bar / cell editor);
+/// unrecognised codes and non-numeric values pass through unchanged.
 fn format_cell_display(cell: &XlsxCell) -> String {
     if let Some(code) = &cell.number_format {
         if let Ok(value) = cell.value.trim().parse::<f64>() {
+            if value.is_finite() && is_date_format_code(code) {
+                if let Some(formatted) = format_excel_date(value, code) {
+                    return formatted;
+                }
+                // Negative/non-finite serials keep the raw text
+                // (and never fall through to numeric codes).
+                return cell.value.clone();
+            }
             if let Some(formatted) = format_number_with_code(value, code) {
                 return formatted;
             }
@@ -5224,6 +5459,23 @@ pub enum CellAlign {
 /// date-like (`2026-01-15`, `15/01/2026`: digit-led, only
 /// `[0-9./-]`, a `/`/`-` separator with digits on both sides) →
 /// Right; anything else → Left.
+/// Alignment for one grid cell: the CSV header row always centers;
+/// an explicit XLSX cell alignment wins next; otherwise the
+/// [`cell_align`] type heuristic applies.
+fn resolve_cell_align(
+    header_center: bool,
+    explicit: Option<CellAlign>,
+    display: &str,
+) -> CellAlign {
+    if header_center {
+        CellAlign::Center
+    } else if let Some(align) = explicit {
+        align
+    } else {
+        cell_align(display)
+    }
+}
+
 pub fn cell_align(text: &str) -> CellAlign {
     let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
     if trimmed.is_empty() {
@@ -5719,33 +5971,91 @@ fn render_grid(
                         // measured width (6px padding, mirroring
                         // the sampled-width padding), because
                         // Button centers its atoms.
-                        let align = if bold_first_row && row == 0 {
-                            CellAlign::Center
-                        } else {
-                            cell_align(&display)
-                        };
+                        // XLSX-only visual style (CSV always default):
+                        // explicit alignment wins over the heuristic,
+                        // fill paints the whole cell rect, wrap texts
+                        // flow to a second row. Plain cells take the
+                        // exact pre-existing path (Truncate, no fill).
+                        let visual = model.cell_visual_style(row, col);
+                        let align =
+                            resolve_cell_align(bold_first_row && row == 0, visual.align, &display);
                         let text = model.cell_rich_text(row, col, display, bold_first_row);
+                        let selected = grid.in_selection(row, col);
                         let resp = ui.add_sized(
                             [col_w, CELL_H],
                             egui::Button::new("")
                                 .min_size(egui::vec2(col_w, CELL_H))
-                                .selected(grid.in_selection(row, col)),
+                                .selected(selected),
                         );
-                        let galley = egui::WidgetText::from(text).into_galley(
+                        // Cell fill over the Button background, then a
+                        // translucent selection tint over the fill, so
+                        // the selection stays discernible on filled
+                        // cells (plus a border after the text below).
+                        if let Some(fill) = visual.fill {
+                            ui.painter()
+                                .rect_filled(resp.rect, egui::CornerRadius::same(0), fill);
+                            if selected {
+                                ui.painter().rect_filled(
+                                    resp.rect,
+                                    egui::CornerRadius::same(0),
+                                    egui::Color32::from_rgba_unmultiplied(80, 130, 210, 90),
+                                );
+                            }
+                        }
+                        let mut galley = egui::WidgetText::from(text).into_galley(
                             ui,
-                            Some(egui::TextWrapMode::Truncate),
+                            Some(if visual.wrap {
+                                egui::TextWrapMode::Wrap
+                            } else {
+                                egui::TextWrapMode::Truncate
+                            }),
                             (col_w - 12.0).max(0.0),
                             egui::FontSelection::from(egui::TextStyle::Button),
                         );
+                        if visual.wrap && galley.rows.len() > 2 {
+                            // Up to 2 visible rows; the rest is clipped
+                            // away by the cell-rect clip below anyway.
+                            let galley_mut = std::sync::Arc::make_mut(&mut galley);
+                            galley_mut.rows.truncate(2);
+                            if let Some(last) = galley_mut.rows.last() {
+                                galley_mut.rect.max.y = last.rect().max.y;
+                            }
+                        }
                         let text_w = galley.size().x;
                         let x = match align {
                             CellAlign::Left => resp.rect.left() + 6.0,
                             CellAlign::Center => resp.rect.center().x - text_w / 2.0,
                             CellAlign::Right => resp.rect.right() - 6.0 - text_w,
                         };
-                        let y = resp.rect.center().y - galley.size().y / 2.0;
-                        ui.painter()
-                            .galley(egui::pos2(x, y), galley, egui::Color32::PLACEHOLDER);
+                        let y = if visual.wrap {
+                            // A wrapped block taller than the fixed row
+                            // top-aligns (then clips) instead of
+                            // centering its overflow over neighbours.
+                            resp.rect.top() + ((CELL_H - galley.size().y) / 2.0).max(0.0)
+                        } else {
+                            resp.rect.center().y - galley.size().y / 2.0
+                        };
+                        if visual.wrap {
+                            ui.painter().with_clip_rect(resp.rect).galley(
+                                egui::pos2(x, y),
+                                galley,
+                                egui::Color32::PLACEHOLDER,
+                            );
+                        } else {
+                            ui.painter().galley(
+                                egui::pos2(x, y),
+                                galley,
+                                egui::Color32::PLACEHOLDER,
+                            );
+                        }
+                        if visual.fill.is_some() && selected {
+                            ui.painter().rect_stroke(
+                                resp.rect,
+                                egui::CornerRadius::same(0),
+                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(70, 120, 200)),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         if resp.double_clicked() {
                             let display = model.cell_edit_text(row, col);
                             start_grid_edit(grid, row, col, display);
@@ -9457,6 +9767,203 @@ mod tests {
             ..plain
         };
         assert_eq!(format_cell_display(&no_format), "0.5");
+    }
+
+    #[test]
+    fn is_date_format_code_detects_date_and_time_codes() {
+        assert!(is_date_format_code("yyyy-mm-dd"));
+        assert!(is_date_format_code("m/d/yyyy"));
+        assert!(is_date_format_code("mm/yyyy"));
+        assert!(is_date_format_code("hh:mm:ss"));
+        assert!(is_date_format_code("mm:ss"));
+        assert!(is_date_format_code("h:mm AM/PM"));
+        assert!(is_date_format_code("YYYY-MM-DD"));
+        assert!(!is_date_format_code("0.00"));
+        assert!(!is_date_format_code("0%"));
+        assert!(!is_date_format_code("#,##0.00"));
+        assert!(!is_date_format_code("General"));
+        // Quoted literal letters do not make a numeric code a date.
+        assert!(!is_date_format_code("0.00 \"days\""));
+    }
+
+    #[test]
+    fn format_excel_date_formats_serials() {
+        // 44927 = 2023-01-01, 45292 = 2024-01-01 (Excel serials).
+        assert_eq!(
+            format_excel_date(44927.0, "yyyy-mm-dd").as_deref(),
+            Some("2023-01-01")
+        );
+        assert_eq!(
+            format_excel_date(45292.5, "yyyy-mm-dd hh:mm").as_deref(),
+            Some("2024-01-01 12:00")
+        );
+        assert_eq!(
+            format_excel_date(44927.0, "m/d/yyyy").as_deref(),
+            Some("1/1/2023")
+        );
+        assert_eq!(
+            format_excel_date(44927.0, "yy-mm-dd").as_deref(),
+            Some("23-01-01")
+        );
+        assert_eq!(
+            format_excel_date(0.75, "hh:mm:ss").as_deref(),
+            Some("18:00:00")
+        );
+        // Minutes vs month: after `hh` it is minutes, elsewhere month.
+        assert_eq!(
+            format_excel_date(45292.5, "yyyy-mm-dd hh:mm").as_deref(),
+            Some("2024-01-01 12:00")
+        );
+        assert_eq!(
+            format_excel_date(45292.0, "mm/yyyy").as_deref(),
+            Some("01/2024")
+        );
+        // Before `ss` it is minutes (time-only code, no date fields).
+        assert_eq!(
+            format_excel_date(3661.0 / 86_400.0, "mm:ss").as_deref(),
+            Some("01:01")
+        );
+        assert_eq!(
+            format_excel_date(3661.0 / 86_400.0, "m:ss").as_deref(),
+            Some("1:01")
+        );
+        // AM/PM switch.
+        assert_eq!(
+            format_excel_date(0.75, "h:mm AM/PM").as_deref(),
+            Some("6:00 PM")
+        );
+        assert_eq!(
+            format_excel_date(0.0, "h:mm AM/PM").as_deref(),
+            Some("12:00 AM")
+        );
+        assert_eq!(
+            format_excel_date(0.75, "hh:mm a/p").as_deref(),
+            Some("06:00 P")
+        );
+        // Quoted literals copy verbatim and are not tokenised.
+        assert_eq!(
+            format_excel_date(44927.0, "yyyy\" year\"").as_deref(),
+            Some("2023 year")
+        );
+        assert_eq!(
+            format_excel_date(44927.0, "d \"day\" m").as_deref(),
+            Some("1 day 1")
+        );
+        // Seconds round up and carry into the next day.
+        assert_eq!(
+            format_excel_date(44927.0 + 86_399.9 / 86_400.0, "yyyy-mm-dd hh:mm:ss").as_deref(),
+            Some("2023-01-02 00:00:00")
+        );
+        // Serial 0 is the epoch itself (1899-12-30).
+        assert_eq!(
+            format_excel_date(0.0, "yyyy-mm-dd").as_deref(),
+            Some("1899-12-30")
+        );
+        // Negative / non-finite serials have no date rendering.
+        assert_eq!(format_excel_date(-1.0, "yyyy-mm-dd"), None);
+        assert_eq!(format_excel_date(f64::NAN, "yyyy-mm-dd"), None);
+        assert_eq!(format_excel_date(f64::INFINITY, "yyyy-mm-dd"), None);
+    }
+
+    #[test]
+    fn format_cell_display_applies_date_codes() {
+        let cell = |value: &str, code: Option<&str>| XlsxCell {
+            value: value.to_string(),
+            number_format: code.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_cell_display(&cell("44927", Some("yyyy-mm-dd"))),
+            "2023-01-01"
+        );
+        assert_eq!(
+            format_cell_display(&cell("0.75", Some("hh:mm:ss"))),
+            "18:00:00"
+        );
+        // Negative serial passes the raw text through.
+        assert_eq!(format_cell_display(&cell("-1", Some("yyyy-mm-dd"))), "-1");
+        // A date code over a non-numeric value stays raw (also the
+        // pre-existing `2026-01-02` case above).
+        assert_eq!(
+            format_cell_display(&cell("tomorrow", Some("yyyy-mm-dd"))),
+            "tomorrow"
+        );
+        // Formula cells format their cached serial too.
+        let formula = XlsxCell {
+            value: "45292.5".to_string(),
+            formula: Some("=DATE(2024,1,1)+0.5".to_string()),
+            number_format: Some("yyyy-mm-dd hh:mm".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(format_cell_display(&formula), "2024-01-01 12:00");
+    }
+
+    #[test]
+    fn resolve_cell_align_prefers_header_then_explicit_then_heuristic() {
+        // CSV header row always centers, even over a numeric heuristic.
+        assert_eq!(
+            resolve_cell_align(true, Some(CellAlign::Left), "42"),
+            CellAlign::Center
+        );
+        // Explicit XLSX alignment wins over the type heuristic.
+        assert_eq!(
+            resolve_cell_align(false, Some(CellAlign::Left), "42"),
+            CellAlign::Left
+        );
+        assert_eq!(
+            resolve_cell_align(false, Some(CellAlign::Right), "hello"),
+            CellAlign::Right
+        );
+        assert_eq!(
+            resolve_cell_align(false, Some(CellAlign::Center), "42"),
+            CellAlign::Center
+        );
+        // General falls back to the heuristic.
+        assert_eq!(resolve_cell_align(false, None, "42"), CellAlign::Right);
+        assert_eq!(resolve_cell_align(false, None, "hello"), CellAlign::Left);
+    }
+
+    #[test]
+    fn xlsx_visual_style_maps_fill_align_and_wrap() {
+        let mut sheet = XlsxSheet {
+            name: "S".to_string(),
+            rows: vec![vec![
+                XlsxCell::default(),
+                XlsxCell {
+                    fill_color: Some("#FF8800".to_string()),
+                    alignment: XlsxAlign::Center,
+                    wrap_text: true,
+                    ..Default::default()
+                },
+                XlsxCell {
+                    fill_color: Some("not-a-color".to_string()),
+                    alignment: XlsxAlign::Right,
+                    ..Default::default()
+                },
+            ]],
+        };
+        let adapter = XlsxGridAdapter { sheet: &mut sheet };
+        // Plain cell: the cheap default (no fill/align/wrap).
+        assert_eq!(adapter.cell_visual_style(0, 0), GridCellVisual::default());
+        assert_eq!(
+            adapter.cell_visual_style(0, 1),
+            GridCellVisual {
+                fill: Some(egui::Color32::from_rgb(0xFF, 0x88, 0x00)),
+                align: Some(CellAlign::Center),
+                wrap: true,
+            }
+        );
+        // Invalid fill parses to no fill; alignment still applies.
+        assert_eq!(
+            adapter.cell_visual_style(0, 2),
+            GridCellVisual {
+                fill: None,
+                align: Some(CellAlign::Right),
+                wrap: false,
+            }
+        );
+        // Missing cells are plain.
+        assert_eq!(adapter.cell_visual_style(9, 9), GridCellVisual::default());
     }
 
     #[test]
