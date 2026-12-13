@@ -35,13 +35,17 @@ const TEXT_EXTENSIONS: &[&str] = &[
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 
 /// Classify by lower-cased extension; extensionless files are sniffed as text.
-/// Archives win over the extension fallthroughs (`archive::archive_kind`:
-/// `.zip`/`.tar`/`.tar.gz`/`.tgz`, plus zip magic): a plain `.gz` is not
-/// `TarGz`, so there is no conflict with the text/unsupported arms below.
-/// The archive check (whose magic sniff opens the file) is skipped for
-/// extensions a later arm already claims — `classify` runs per grid cell
-/// per frame, so it must stay IO-free for ordinary files; this mirrors
-/// `archive_kind`'s own "magic only for unrecognized extensions" rule.
+///
+/// Archive precedence (spec decision 16): archive *extensions*
+/// (`.zip`/`.tar`/`.tar.gz`/`.tgz`, via the IO-free
+/// `archive_kind_by_extension`) win over every other arm — a plain `.gz`
+/// is not `TarGz`. Extensions claimed by a later arm (txt/png/pdf/…)
+/// keep that arm's classification with NO magic sniff: `classify` runs
+/// per grid cell per frame, so it must stay IO-free for ordinary files.
+/// A zip-magic file misnamed with a claimed extension (e.g. `.txt`)
+/// therefore classifies as Text here; it is routed to the Archive
+/// reader at OPEN time instead (the dispatch checks full
+/// `archive_kind`), so only its grid icon lies until clicked.
 pub fn classify(path: &Path) -> ReaderKind {
     let extension = path
         .extension()
@@ -58,7 +62,9 @@ pub fn classify(path: &Path) -> ReaderKind {
         }
         None => false,
     };
-    if !claimed && crate::archive::archive_kind(path).is_some() {
+    if crate::archive::archive_kind_by_extension(path).is_some()
+        || (!claimed && crate::archive::archive_kind(path).is_some())
+    {
         return ReaderKind::Archive;
     }
 
@@ -244,6 +250,17 @@ mod tests {
         let binary = write_temp("extensionless-binary", &[0x00, 0xFF, 0xFE]);
         assert_eq!(classify(&binary), ReaderKind::Unsupported);
         let _ = std::fs::remove_file(&binary);
+
+        // Decision 16: zip magic is sniffed only for UNCLAIMED
+        // extensions; a claimed extension (.txt) keeps its arm (the
+        // open-time dispatch re-checks magic — see ui.rs). The grid
+        // icon for a misnamed zip stays Text until clicked.
+        let magic_bin = write_temp("misnamed.bin", b"PK\x03\x04rest");
+        assert_eq!(classify(&magic_bin), ReaderKind::Archive);
+        let _ = std::fs::remove_file(&magic_bin);
+        let magic_txt = write_temp("misnamed.txt", b"PK\x03\x04rest");
+        assert_eq!(classify(&magic_txt), ReaderKind::Text);
+        let _ = std::fs::remove_file(&magic_txt);
     }
 
     #[test]

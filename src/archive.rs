@@ -33,19 +33,25 @@ pub struct ArchiveEntry {
 /// block that other formats also use), so tar files are only recognized by
 /// extension.
 pub fn archive_kind(path: &Path) -> Option<ArchiveKind> {
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-            return Some(ArchiveKind::TarGz);
-        }
-        if lower.ends_with(".tar") {
-            return Some(ArchiveKind::Tar);
-        }
-        if lower.ends_with(".zip") {
-            return Some(ArchiveKind::Zip);
-        }
+    archive_kind_by_extension(path).or_else(|| sniff_zip_magic(path))
+}
+
+/// Extension-only archive detection (case-insensitive `.zip` / `.tar` /
+/// `.tar.gz` / `.tgz`), with NO file IO. Per-frame callers (grid
+/// classification) use this so ordinary files never trigger a magic
+/// sniff; open-time dispatch uses full [`archive_kind`] instead.
+pub fn archive_kind_by_extension(path: &Path) -> Option<ArchiveKind> {
+    let name = path.file_name().and_then(|n| n.to_str())?;
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        Some(ArchiveKind::TarGz)
+    } else if lower.ends_with(".tar") {
+        Some(ArchiveKind::Tar)
+    } else if lower.ends_with(".zip") {
+        Some(ArchiveKind::Zip)
+    } else {
+        None
     }
-    sniff_zip_magic(path)
 }
 
 fn sniff_zip_magic(path: &Path) -> Option<ArchiveKind> {
@@ -113,7 +119,12 @@ fn tar_reader(path: &Path, kind: ArchiveKind) -> Result<Box<dyn Read>, String> {
     Ok(match kind {
         ArchiveKind::Tar => Box::new(file),
         ArchiveKind::TarGz => Box::new(flate2::read::GzDecoder::new(file)),
-        ArchiveKind::Zip => unreachable!("tar_reader called for a zip archive"),
+        ArchiveKind::Zip => {
+            return Err(format!(
+                "{}: tar_reader called for a zip archive",
+                path.display()
+            ))
+        }
     })
 }
 
@@ -215,7 +226,17 @@ fn file_dest(dest_dir: &Path, relative: &Path) -> Result<PathBuf, String> {
     let file_name = dest
         .file_name()
         .ok_or_else(|| format!("invalid archive entry path: {}", relative.display()))?;
-    Ok(canonical_parent.join(file_name))
+    let dest_file = canonical_parent.join(file_name);
+    // Refuse a pre-planted symlink at the final component: the parent
+    // check above cannot see it, and `File::create` would follow it and
+    // truncate a file outside the destination.
+    if fs::symlink_metadata(&dest_file).is_ok_and(|md| md.file_type().is_symlink()) {
+        return Err(format!(
+            "unsafe archive entry path {}: destination is a symlink",
+            relative.display()
+        ));
+    }
+    Ok(dest_file)
 }
 
 /// Same as [`file_dest`] but for a directory entry: creates the directory
@@ -724,5 +745,23 @@ mod tests {
             !dest.join("big.txt").exists(),
             "partial dest must be removed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_at_dest_file_is_refused_and_victim_unchanged() {
+        let dir = temp_dir("symlinkdest");
+        let zip_path = dir.join("ok.zip");
+        write_zip(&zip_path, &[], &[("hello.txt", b"extracted")]);
+
+        let dest = dir.join("out");
+        fs::create_dir_all(&dest).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, b"victim-content").unwrap();
+        std::os::unix::fs::symlink(&victim, dest.join("hello.txt")).unwrap();
+
+        let err = extract_entry(&zip_path, "hello.txt", &dest).unwrap_err();
+        assert!(err.contains("symlink"), "err: {err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-content");
     }
 }

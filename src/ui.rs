@@ -446,6 +446,49 @@ pub(crate) struct ThumbResult {
     result: Result<(Vec<u8>, u32, u32), String>,
 }
 
+/// The one app-level thumbnail worker (mirrors `PdfWorker`'s ownership
+/// shape): a FIFO request queue and a results channel. Lazily created
+/// on first request; the app state holds the ONLY request sender, so
+/// the worker thread exits when the app is dropped. Requests are
+/// independent paths (no latest-wins collapse like PDF pages).
+struct ThumbWorker {
+    tx: mpsc::Sender<PathBuf>,
+    rx: mpsc::Receiver<ThumbResult>,
+}
+
+/// Worker loop: block on the next path, decode+downscale it (single
+/// thread — in-flight decodes are bounded to 1 + queue, never one
+/// thread per file), report back. Exits when the request sender is
+/// dropped. A panicking decode is reported as the usual `Err` result
+/// so the UI's pending bookkeeping always completes.
+fn thumb_worker_loop(rx: mpsc::Receiver<PathBuf>, tx: mpsc::Sender<ThumbResult>) {
+    while let Ok(path) = rx.recv() {
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            load_thumbnail_rgba(&path)
+        })) {
+            Ok(result) => result,
+            Err(_) => Err("gambarnya gagal dimuat (decode error)".to_string()),
+        };
+        if tx.send(ThumbResult { path, result }).is_err() {
+            return;
+        }
+    }
+}
+
+/// One finished archive extraction (worker → UI). `archive_path` is
+/// the session key the result routes by (set on the session whose
+/// path matches, dropped silently if that tab was closed meanwhile);
+/// `dest` is the extracted file path on success. `open_after` is the
+/// double-click flow (open the copy); otherwise the Extract… flow
+/// (refresh the current folder listing).
+pub(crate) struct ExtractDone {
+    archive_path: PathBuf,
+    dest: PathBuf,
+    entry_name: String,
+    result: Result<(), String>,
+    open_after: bool,
+}
+
 /// Whether `path` names a markdown file (`.md` / `.markdown`,
 /// case-insensitive): decides the Text state's Preview toggle.
 fn is_markdown_path(path: &Path) -> bool {
@@ -864,24 +907,31 @@ pub struct FileManagerApp {
     /// Cached `.gitignore` matcher keyed by repo root; rebuilt when the
     /// repo root changes.
     gitignore_matcher: Option<(PathBuf, IgnoreMatcher)>,
-    /// Grid-view image thumbnails (app-level, path-keyed). Workers are
-    /// one short thread per requested thumb (like the PDF/image Reader
-    /// workers); `thumb_pending` dedupes and bounds in-flight requests
-    /// to cells actually encountered, `thumb_failed` stops retries.
+    /// Grid-view image thumbnails (app-level, path-keyed). ONE lazily
+    /// created worker thread drains a FIFO request queue (see
+    /// `ThumbWorker`); `thumb_pending` dedupes per path so a path is
+    /// enqueued at most once while queued/decoding, `thumb_failed`
+    /// stops retries.
     thumbs: HashMap<PathBuf, egui::TextureHandle>,
     thumb_order: VecDeque<PathBuf>,
     thumb_pending: HashSet<PathBuf>,
     thumb_failed: HashSet<PathBuf>,
-    thumb_tx: Option<mpsc::Sender<ThumbResult>>,
-    thumb_rx: Option<mpsc::Receiver<ThumbResult>>,
+    thumb_worker: Option<ThumbWorker>,
     /// Monotonic counter making each loaded texture name unique.
     thumb_counter: u64,
+    /// In-flight archive extraction (at most one; `Some(rx)` = busy).
+    extract_rx: Option<mpsc::Receiver<ExtractDone>>,
+    /// Per-app counter making each temp extraction dir unique.
+    archive_temp_counter: u64,
     /// Folder watcher: NON-recursive, current folder only (changes in
     /// subfolders do not auto-refresh; manual Refresh still works).
     watcher: Option<notify::RecommendedWatcher>,
     watch_rx: Option<mpsc::Receiver<notify::Result<notify::Event>>>,
     watched_path: Option<PathBuf>,
     last_watch_refresh: Instant,
+    /// Trailing-edge debounce flag: events arrived inside the
+    /// cooldown and are owed one refresh once it elapses.
+    watch_pending: bool,
 }
 
 impl Default for FileManagerApp {
@@ -946,15 +996,17 @@ impl Default for FileManagerApp {
             thumb_order: VecDeque::new(),
             thumb_pending: HashSet::new(),
             thumb_failed: HashSet::new(),
-            thumb_tx: None,
-            thumb_rx: None,
+            thumb_worker: None,
             thumb_counter: 0,
+            extract_rx: None,
+            archive_temp_counter: 0,
             watcher: None,
             watch_rx: None,
             watched_path: None,
             last_watch_refresh: Instant::now()
                 .checked_sub(Duration::from_millis(301))
                 .unwrap_or_else(Instant::now),
+            watch_pending: false,
         };
         app.refresh();
         app
@@ -1019,6 +1071,9 @@ impl FileManagerApp {
         let current = self.navigator.current.clone();
         self.watcher = None;
         self.watch_rx = None;
+        // An owed trailing refresh belonged to the old folder; the
+        // navigation itself already refreshed via its own funnel.
+        self.watch_pending = false;
         if let Some((watcher, rx)) = make_watcher(&current) {
             self.watcher = Some(watcher);
             self.watch_rx = Some(rx);
@@ -1029,11 +1084,15 @@ impl FileManagerApp {
     /// Drain pending watcher events; any non-Access event (Create /
     /// Modify / Remove / Any / Other — Access is ignored to avoid
     /// refresh loops from our own reads) triggers a debounced
-    /// `refresh()` (at most once per `WATCH_DEBOUNCE`). Drained-but-
-    /// debounced events are dropped; the next event re-arms. Refresh
-    /// runs even while global results are active (the folder listing
-    /// behind them refreshes; harmless).
-    fn poll_watcher(&mut self) {
+    /// `refresh()` (at most once per `WATCH_DEBOUNCE`, leading-edge
+    /// immediate for the first event after startup). Events arriving
+    /// inside the cooldown set `watch_pending` instead of being
+    /// dropped (trailing edge): a repaint is scheduled for the rest
+    /// of the cooldown and the owed refresh fires once it elapses
+    /// (see `watch_debounce_decision`). Refresh runs even while
+    /// global results are active (the folder listing behind them
+    /// refreshes; harmless).
+    fn poll_watcher(&mut self, ctx: &egui::Context) {
         let mut seen = false;
         if let Some(rx) = &self.watch_rx {
             loop {
@@ -1048,14 +1107,39 @@ impl FileManagerApp {
                 }
             }
         }
-        if seen && self.last_watch_refresh.elapsed() >= WATCH_DEBOUNCE {
+        let elapsed = self.last_watch_refresh.elapsed();
+        let (refresh_now, pending) = watch_debounce_decision(seen, self.watch_pending, elapsed);
+        self.watch_pending = pending;
+        if refresh_now {
             self.last_watch_refresh = Instant::now();
             self.refresh();
+        } else if self.watch_pending {
+            // Wake exactly when the cooldown ends so the trailing
+            // refresh fires even if no further event/frame arrives.
+            ctx.request_repaint_after(WATCH_DEBOUNCE.saturating_sub(elapsed));
         }
     }
 
-    /// Ensure the shared thumb channel exists and queue one worker for
-    /// `path` (no-op when cached, pending, or previously failed).
+    /// Create the single thumbnail worker thread on first use. It
+    /// exits when the request sender is dropped — the app state holds
+    /// the only sender, so that is app shutdown.
+    fn ensure_thumb_worker(&mut self) {
+        if self.thumb_worker.is_some() {
+            return;
+        }
+        let (req_tx, req_rx) = mpsc::channel::<PathBuf>();
+        let (res_tx, res_rx) = mpsc::channel::<ThumbResult>();
+        std::thread::spawn(move || thumb_worker_loop(req_rx, res_tx));
+        self.thumb_worker = Some(ThumbWorker {
+            tx: req_tx,
+            rx: res_rx,
+        });
+    }
+
+    /// Queue `path` on the single thumbnail worker (no-op when cached,
+    /// pending, or previously failed). The pending set dedupes per
+    /// path; the worker being single-threaded bounds concurrent
+    /// decodes to one regardless of queue depth.
     fn request_thumb(&mut self, path: &Path) {
         if self.thumbs.contains_key(path)
             || self.thumb_pending.contains(path)
@@ -1063,22 +1147,19 @@ impl FileManagerApp {
         {
             return;
         }
-        if self.thumb_tx.is_none() {
-            let (tx, rx) = mpsc::channel();
-            self.thumb_tx = Some(tx);
-            self.thumb_rx = Some(rx);
-        }
-        let Some(tx) = self.thumb_tx.clone() else {
+        self.ensure_thumb_worker();
+        let Some(worker) = self.thumb_worker.as_mut() else {
             return;
         };
         self.thumb_pending.insert(path.to_path_buf());
-        spawn_thumb_load(path, tx);
+        if worker.tx.send(path.to_path_buf()).is_err() {
+            // Worker thread gone: forget the request (and the worker,
+            // so the next request lazily recreates it).
+            self.thumb_pending.remove(path);
+            self.thumb_worker = None;
+        }
     }
 
-    /// Drain finished thumbnails into textures (evicting oldest past
-    /// [`THUMB_CACHE_MAX`]); failures land in `thumb_failed` (badge
-    /// shown, never retried this session). Keeps repaints coming
-    /// while any worker is still in flight.
     /// Create the single PDF worker thread on first use. It exits
     /// when every sender is dropped — the app state holds the only
     /// sender, so that is app shutdown (the process exits without
@@ -1189,11 +1270,16 @@ impl FileManagerApp {
         }
     }
 
+    /// Drain finished thumbnails into textures (evicting oldest past
+    /// [`THUMB_CACHE_MAX`]); failures land in `thumb_failed` (badge
+    /// shown, never retried this session). Polled from `update()`
+    /// every frame (so results land even in list view) and keeps
+    /// repaints coming while any decode is still queued/in flight.
     fn poll_thumbs(&mut self, ctx: &egui::Context) {
         let mut disconnected = false;
-        if let Some(rx) = &self.thumb_rx {
+        if let Some(worker) = &self.thumb_worker {
             loop {
-                match rx.try_recv() {
+                match worker.rx.try_recv() {
                     Ok(result) => {
                         self.thumb_pending.remove(&result.path);
                         match result.result {
@@ -1212,6 +1298,7 @@ impl FileManagerApp {
                                     &mut self.thumb_order,
                                     result.path,
                                     texture,
+                                    THUMB_CACHE_MAX,
                                 );
                             }
                             Err(_) => {
@@ -1228,11 +1315,113 @@ impl FileManagerApp {
             }
         }
         if disconnected {
-            self.thumb_rx = None;
-            self.thumb_tx = None;
+            // Worker thread exited without reporting (should not
+            // happen): drop it (recreated lazily on next request) and
+            // forget pending marks so paths can be re-requested.
+            self.thumb_worker = None;
+            self.thumb_pending.clear();
         }
         if !self.thumb_pending.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    /// Start the (single) in-flight archive extraction on a worker
+    /// thread; returns false (no-op) when one is already running.
+    /// `dest_dir` for the double-click flow is a fresh unique temp
+    /// dir (created by the caller); for Extract… it is the current
+    /// folder. The worker owns only paths/strings + the result
+    /// sender, so closing/navigating away mid-extraction cannot
+    /// panic — the result routes back by `archive_path`.
+    fn start_extract(
+        &mut self,
+        archive_path: PathBuf,
+        entry_name: String,
+        dest_dir: PathBuf,
+        open_after: bool,
+    ) -> bool {
+        if self.extract_rx.is_some() {
+            return false;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.extract_rx = Some(rx);
+        std::thread::spawn(move || {
+            let (dest, result) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    crate::archive::extract_entry(&archive_path, &entry_name, &dest_dir)
+                })) {
+                    Ok(Ok(file_path)) => (file_path, Ok(())),
+                    Ok(Err(err)) => (dest_dir, Err(err)),
+                    Err(_) => (
+                        dest_dir,
+                        Err("arsipnya gagal diekstrak (extract error)".to_string()),
+                    ),
+                };
+            let _ = tx.send(ExtractDone {
+                archive_path,
+                dest,
+                entry_name,
+                result,
+                open_after,
+            });
+        });
+        true
+    }
+
+    /// Poll the in-flight extraction (mirrors the other pollers):
+    /// completion frees the busy slot and applies the result;
+    /// while running, keep repainting at ~20fps.
+    fn poll_extract(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.extract_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.extract_rx = None;
+                self.apply_extract_done(done);
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.extract_rx = None;
+            }
+        }
+    }
+
+    /// Apply one finished extraction. Success clears the archive
+    /// session's save_error and either opens the copy
+    /// (`open_after`) or refreshes the current folder listing.
+    /// Failure routes the wrapped error to the session whose path
+    /// matches `archive_path`; if that tab was closed meanwhile the
+    /// error is dropped silently.
+    fn apply_extract_done(&mut self, done: ExtractDone) {
+        let archive_abs = absolutize(&done.archive_path);
+        let session_idx = self
+            .sessions
+            .iter()
+            .position(|s| absolutize(reader_path(s)) == archive_abs);
+        match done.result {
+            Ok(()) => {
+                if let Some(idx) = session_idx {
+                    if let ReaderState::Archive { save_error, .. } = &mut self.sessions[idx] {
+                        *save_error = None;
+                    }
+                }
+                if done.open_after {
+                    self.open_file_path(&absolutize(&done.dest));
+                } else {
+                    self.refresh();
+                }
+            }
+            Err(err) => {
+                if let Some(idx) = session_idx {
+                    reader_set_save_error(
+                        &mut self.sessions[idx],
+                        wrap_reader_error(ReaderKind::Archive, &err),
+                    );
+                }
+            }
         }
     }
 
@@ -1466,7 +1655,7 @@ impl FileManagerApp {
     }
 
     fn open_file_path(&mut self, path: &Path) {
-        if classify(path) != ReaderKind::Unsupported {
+        if reader_kind_for_open(path) != ReaderKind::Unsupported {
             self.reader_request = Some(path.to_path_buf());
         } else if let Err(err) = opener::open(path) {
             self.error = Some(format!("tidak bisa membuka {}: {err}", path.display()));
@@ -2363,7 +2552,6 @@ impl FileManagerApp {
     }
 
     fn show_grid(&mut self, ui: &mut egui::Ui) {
-        self.poll_thumbs(ui.ctx());
         let visible = self.visible_entries();
         if visible.is_empty() {
             self.show_empty_message(ui);
@@ -3368,6 +3556,9 @@ impl FileManagerApp {
         // on after it closes (extraction + open/refresh need `self`).
         let mut archive_open_request: Option<String> = None;
         let mut archive_extract_clicked = false;
+        // Extraction in flight (any archive): the Archive view's
+        // Extract button + double-click extraction disable meanwhile.
+        let extracting_now = self.extract_rx.is_some();
         let mut window = egui::Window::new(title)
             .open(&mut open)
             .default_size([760.0, 560.0]);
@@ -5464,10 +5655,15 @@ impl FileManagerApp {
                         .weak(),
                     );
                     ui.horizontal(|ui| {
+                        let label = if extracting_now {
+                            "Extracting\u{2026}"
+                        } else {
+                            "Extract\u{2026}"
+                        };
                         if ui
                             .add_enabled(
-                                selected.is_some(),
-                                egui::Button::new("Extract\u{2026}"),
+                                selected.is_some() && !extracting_now,
+                                egui::Button::new(label),
                             )
                             .clicked()
                         {
@@ -5510,7 +5706,10 @@ impl FileManagerApp {
                                 if name_resp.clicked() {
                                     *selected = Some(entry.name.clone());
                                 }
-                                if name_resp.double_clicked() && !entry.is_dir {
+                                if name_resp.double_clicked()
+                                    && !entry.is_dir
+                                    && !extracting_now
+                                {
                                     archive_open_request = Some(entry.name.clone());
                                 }
                             }
@@ -5524,10 +5723,13 @@ impl FileManagerApp {
                 }
             }
         });
-        // Archive actions (see the `Archive` arm above): double-click
-        // extracts to a temp copy and opens it through the normal
-        // reader dispatch; Extract… extracts the selected entry into
-        // the current folder and refreshes the listing so it appears.
+        // Archive actions (see the `Archive` arm above): both flows
+        // start a worker-thread extraction (never on the UI thread);
+        // completion is applied by `poll_extract`/`apply_extract_done`
+        // in a later frame. Double-click extracts into a fresh unique
+        // temp dir (hash+counter, 0o700) and opens the copy on
+        // success; Extract… extracts into the current folder and
+        // refreshes the listing on success.
         if archive_extract_clicked {
             let selected_name = match &state {
                 ReaderState::Archive { selected, .. } => selected.clone(),
@@ -5535,42 +5737,19 @@ impl FileManagerApp {
             };
             if let Some(entry_name) = selected_name {
                 let dest_dir = self.navigator.current.clone();
-                match crate::archive::extract_entry(&state_path, &entry_name, &dest_dir) {
-                    Ok(_) => {
-                        if let ReaderState::Archive { save_error, .. } = &mut state {
-                            *save_error = None;
-                        }
-                        self.refresh();
-                    }
-                    Err(err) => {
-                        if let ReaderState::Archive { save_error, .. } = &mut state {
-                            *save_error = Some(wrap_reader_error(ReaderKind::Archive, &err));
-                        }
-                    }
-                }
+                self.start_extract(state_path.clone(), entry_name, dest_dir, false);
             }
         }
         if let Some(entry_name) = archive_open_request {
-            let base = archive_temp_base(&state_path);
-            if let Err(err) = std::fs::create_dir_all(&base) {
-                if let ReaderState::Archive { save_error, .. } = &mut state {
-                    *save_error = Some(wrap_reader_error(
-                        ReaderKind::Archive,
-                        &format!("{}: {err}", base.display()),
-                    ));
+            self.archive_temp_counter = self.archive_temp_counter.wrapping_add(1);
+            let base = archive_temp_base(&state_path, self.archive_temp_counter);
+            match create_archive_temp_dir(&base) {
+                Ok(()) => {
+                    self.start_extract(state_path.clone(), entry_name, base, true);
                 }
-            } else {
-                match crate::archive::extract_entry(&state_path, &entry_name, &base) {
-                    Ok(file_path) => {
-                        if let ReaderState::Archive { save_error, .. } = &mut state {
-                            *save_error = None;
-                        }
-                        self.open_file_path(&absolutize(&file_path));
-                    }
-                    Err(err) => {
-                        if let ReaderState::Archive { save_error, .. } = &mut state {
-                            *save_error = Some(wrap_reader_error(ReaderKind::Archive, &err));
-                        }
+                Err(err) => {
+                    if let ReaderState::Archive { save_error, .. } = &mut state {
+                        *save_error = Some(wrap_reader_error(ReaderKind::Archive, &err));
                     }
                 }
             }
@@ -6115,7 +6294,12 @@ impl eframe::App for FileManagerApp {
         // (covers navigation that bypassed `refresh()`), then drain
         // events into a debounced auto-refresh.
         self.sync_watcher();
-        self.poll_watcher();
+        self.poll_watcher(ctx);
+        // Thumbnail + extraction results drain every frame (not only
+        // while their views are on screen), with 50ms repaints while
+        // workers are busy (inside the pollers).
+        self.poll_thumbs(ctx);
+        self.poll_extract(ctx);
 
         egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
             self.show_toolbar(ui);
@@ -8557,11 +8741,28 @@ fn poll_run_ui(state: &mut RunUiState, ctx: &egui::Context) {
     }
 }
 
+/// Open-time classification (spec decision 16): `classify` keeps
+/// claimed extensions IO-free for per-frame grid use, so a zip-magic
+/// file misnamed `.txt` classifies as Text there. At open time (once
+/// per click, file IO acceptable) the full `archive_kind` magic sniff
+/// promotes such a file to Archive. Grid icons still show Text for
+/// misnamed zips until clicked — accepted.
+fn reader_kind_for_open(path: &Path) -> ReaderKind {
+    let kind = classify(path);
+    if kind != ReaderKind::Archive
+        && crate::archive::archive_kind(path) == Some(crate::archive::ArchiveKind::Zip)
+    {
+        ReaderKind::Archive
+    } else {
+        kind
+    }
+}
+
 /// Builds one Reader state for `path` (no session bookkeeping;
 /// `open_reader` pushes/activates it). Failure becomes an `Error`
 /// state shown inside the Reader window.
 fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
-    match classify(&path) {
+    match reader_kind_for_open(&path) {
         ReaderKind::Text => match load_text(&path) {
             Ok(preview) => {
                 let text = preview.text.clone();
@@ -9201,6 +9402,23 @@ fn render_pdf_thumb(path: &Path, page: u32, dpi: u32) -> Result<(Vec<u8>, u32, u
     render_pdf_page_png(path, page, dpi).and_then(|png| decode_pdf_page_rgba(&png))
 }
 
+/// Pure trailing-edge debounce decision for the folder watcher:
+/// given whether (relevant) events were just seen, whether a refresh
+/// is already owed (`pending`), and the time since the last refresh,
+/// returns `(refresh_now, pending_after)`. Inside the cooldown the
+/// debt is carried in `pending_after` (never dropped); once the
+/// cooldown has elapsed the debt — fresh or carried — refreshes now
+/// and clears the flag. The first-ever event refreshes immediately
+/// because `last_watch_refresh` starts 301ms in the past.
+fn watch_debounce_decision(event_seen: bool, pending: bool, elapsed: Duration) -> (bool, bool) {
+    let owed = pending || event_seen;
+    if owed && elapsed >= WATCH_DEBOUNCE {
+        (true, false)
+    } else {
+        (false, owed)
+    }
+}
+
 /// Create a NON-recursive watcher on `dir` (current folder only;
 /// recursive watching is deliberately out) reporting events on a new
 /// std mpsc channel. `None` when the platform watcher cannot be
@@ -9238,22 +9456,6 @@ fn load_thumbnail_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     Ok((thumb.to_rgba8().into_raw(), thumb.width(), thumb.height()))
 }
 
-/// Spawn one short decode+downscale worker thread for one thumbnail,
-/// reporting on `tx` (thread-per-thumb v1, like the PDF/image
-/// workers; `thumb_pending` dedupes and bounds in-flight requests).
-fn spawn_thumb_load(path: &Path, tx: mpsc::Sender<ThumbResult>) {
-    let path = path.to_path_buf();
-    std::thread::spawn(move || {
-        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            load_thumbnail_rgba(&path)
-        })) {
-            Ok(result) => result,
-            Err(_) => Err("gambarnya gagal dimuat (decode error)".to_string()),
-        };
-        let _ = tx.send(ThumbResult { path, result });
-    });
-}
-
 /// Evict oldest-inserted entries until `cache.len() <= max`.
 fn evict_thumb_cache<T>(
     cache: &mut HashMap<PathBuf, T>,
@@ -9268,53 +9470,78 @@ fn evict_thumb_cache<T>(
     }
 }
 
-/// Insert a texture into the thumbnail cache, evicting oldest-inserted
-/// entries past [`THUMB_CACHE_MAX`]. Thumbnails are all expendable
-/// (re-requestable), so no entry is protected.
-fn thumb_cache_insert(
-    cache: &mut HashMap<PathBuf, egui::TextureHandle>,
+/// Insert `value` into the thumbnail cache, evicting oldest-inserted
+/// entries past `max`. Generic over the value type (production:
+/// `egui::TextureHandle`; tests exercise this same fn with dummy
+/// values). Thumbnails are all expendable (re-requestable), so no
+/// entry is protected.
+fn thumb_cache_insert<T>(
+    cache: &mut HashMap<PathBuf, T>,
     order: &mut VecDeque<PathBuf>,
     path: PathBuf,
-    texture: egui::TextureHandle,
+    value: T,
+    max: usize,
 ) {
     if !cache.contains_key(&path) {
         order.push_back(path.clone());
     }
-    cache.insert(path, texture);
-    evict_thumb_cache(cache, order, THUMB_CACHE_MAX);
+    cache.insert(path, value);
+    evict_thumb_cache(cache, order, max);
 }
 
-/// Sanitized archive file stem for the temp-open base dir: keep
-/// alphanumerics and `.`/`-`/`_`, map everything else to `_`.
-fn sanitize_archive_stem(stem: &str) -> String {
-    let sanitized: String = stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() {
-        "archive".to_string()
-    } else {
-        sanitized
-    }
+/// Stable 16-hex-char hash of an archive's canonical path (std
+/// `DefaultHasher` over the path string; canonicalize falls back to
+/// the absolutized path when the file cannot be canonicalized).
+fn archive_path_hash(archive: &Path) -> String {
+    let canonical = std::fs::canonicalize(archive).unwrap_or_else(|_| absolutize(archive));
+    let mut hasher = DefaultHasher::new();
+    canonical.to_string_lossy().hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
-/// Temp base dir double-clicked archive entries extract into:
-/// `<temp>/folder-archive-open/<sanitized archive stem>`. Same-stem
-/// archives collide there (acceptable: these are disposable copies).
-fn archive_temp_base(archive: &Path) -> PathBuf {
-    let stem = archive
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+/// Directory NAME for one temp extraction: `<hash>-<counter>`. The
+/// counter makes every extraction's dir unique (never reused), so a
+/// second archive with the same file name — or a re-open of the same
+/// archive — can never truncate the copy behind an already-open tab
+/// (which dedupe would otherwise re-activate with stale content).
+fn archive_temp_dir_name(hash: &str, counter: u64) -> String {
+    format!("{hash}-{counter}")
+}
+
+/// Temp base dir for one double-click extraction:
+/// `<temp>/folder-archive-open/<hash>-<counter>`. Old dirs are left
+/// in /tmp (leaking disposable copies is accepted v1; deleting
+/// same-hash siblings instead could unlink the dir backing a copy
+/// that is currently open in a tab — the hazard uniqueness fixes).
+fn archive_temp_base(archive: &Path, counter: u64) -> PathBuf {
     std::env::temp_dir()
         .join("folder-archive-open")
-        .join(sanitize_archive_stem(&stem))
+        .join(archive_temp_dir_name(&archive_path_hash(archive), counter))
+}
+
+/// Create a temp extraction dir with owner-only permissions (0o700 on
+/// unix) — the path is predictable, so it must not be pre-plantable
+/// or world-readable.
+fn create_archive_temp_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // The 0o700 mode applies to the leaf dir (DirBuilder::create);
+        // the shared parent is created normally first.
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("{}: {err}", parent.display()))?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(format!("{}: {err}", dir.display())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))
+    }
 }
 
 /// Spawn the image decode+downscale worker reporting on `tx`.
@@ -13879,29 +14106,109 @@ mod tests {
     }
 
     #[test]
-    fn thumb_cache_evicts_oldest_beyond_cap() {
+    fn thumb_cache_insert_evicts_oldest_beyond_cap() {
+        // Exercises the REAL insert fn (generic over dummy values).
         let mut cache: HashMap<PathBuf, String> = HashMap::new();
         let mut order: VecDeque<PathBuf> = VecDeque::new();
         for name in ["a.png", "b.png", "c.png"] {
-            let path = PathBuf::from(name);
-            if !cache.contains_key(&path) {
-                order.push_back(path.clone());
-            }
-            cache.insert(path, name.to_string());
-            evict_thumb_cache(&mut cache, &mut order, 2);
+            thumb_cache_insert(
+                &mut cache,
+                &mut order,
+                PathBuf::from(name),
+                name.to_string(),
+                2,
+            );
         }
         assert_eq!(cache.len(), 2);
         assert!(!cache.contains_key(Path::new("a.png")), "oldest first out");
         assert!(cache.contains_key(Path::new("b.png")));
         assert!(cache.contains_key(Path::new("c.png")));
+        // Re-inserting an existing key must not grow the order deque.
+        thumb_cache_insert(
+            &mut cache,
+            &mut order,
+            PathBuf::from("b.png"),
+            "b2".to_string(),
+            2,
+        );
+        assert_eq!(order.len(), 2);
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]
-    fn sanitize_archive_stem_maps_unsafe_chars() {
-        assert_eq!(sanitize_archive_stem("my archive.v2"), "my_archive.v2");
-        assert_eq!(sanitize_archive_stem("a/b\\c:d"), "a_b_c_d");
-        assert_eq!(sanitize_archive_stem("ok-name_1.tar"), "ok-name_1.tar");
-        assert_eq!(sanitize_archive_stem(""), "archive");
+    fn archive_temp_dirs_are_unique_and_hash_stable() {
+        let hash = archive_path_hash(Path::new("/tmp/some/folder/archive.zip"));
+        assert_eq!(hash.len(), 16);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        // Stable for the same path, different for a different path.
+        assert_eq!(
+            hash,
+            archive_path_hash(Path::new("/tmp/some/folder/archive.zip"))
+        );
+        assert_ne!(hash, archive_path_hash(Path::new("/tmp/other/archive.zip")));
+        // Same archive, successive counters → different dirs.
+        let first = archive_temp_base(Path::new("/tmp/some/folder/archive.zip"), 1);
+        let second = archive_temp_base(Path::new("/tmp/some/folder/archive.zip"), 2);
+        assert_ne!(first, second);
+        assert_eq!(
+            first.file_name().unwrap().to_string_lossy(),
+            format!("{hash}-1")
+        );
+        assert_eq!(archive_temp_dir_name(&hash, 7), format!("{hash}-7"));
+    }
+
+    #[test]
+    fn watch_debounce_decision_trailing_edge() {
+        let within = Duration::from_millis(100);
+        let past = Duration::from_millis(301);
+        // Nothing seen, nothing owed.
+        assert_eq!(
+            watch_debounce_decision(false, false, within),
+            (false, false)
+        );
+        assert_eq!(watch_debounce_decision(false, false, past), (false, false));
+        // First event (last refresh 301ms ago at startup): immediate.
+        assert_eq!(watch_debounce_decision(true, false, past), (true, false));
+        // Event inside cooldown: owed, carried as pending (not dropped).
+        assert_eq!(watch_debounce_decision(true, false, within), (false, true));
+        // Carried debt fires once the cooldown elapses, no new event needed.
+        assert_eq!(watch_debounce_decision(false, true, past), (true, false));
+        assert_eq!(watch_debounce_decision(false, true, within), (false, true));
+        // Event + already-owed inside cooldown stays owed.
+        assert_eq!(watch_debounce_decision(true, true, within), (false, true));
+        assert_eq!(watch_debounce_decision(true, true, past), (true, false));
+    }
+
+    #[test]
+    fn reader_kind_for_open_sniffs_misnamed_zip() {
+        // Decision 16: classify() says Text for a claimed .txt (grid
+        // icon), but open-time dispatch promotes zip magic to Archive.
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-misnamed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let misnamed = dir.join("actually-a-zip.txt");
+        {
+            use std::io::Write as _;
+            let file = std::fs::File::create(&misnamed).expect("create");
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("in.txt", zip::write::SimpleFileOptions::default())
+                .expect("start");
+            zip.write_all(b"x").expect("write");
+            zip.finish().expect("finish");
+        }
+        assert_eq!(classify(&misnamed), ReaderKind::Text);
+        assert_eq!(reader_kind_for_open(&misnamed), ReaderKind::Archive);
+        // A genuine text file stays Text at open time too.
+        let plain = dir.join("plain.txt");
+        std::fs::write(&plain, b"hello\n").expect("write plain");
+        assert_eq!(reader_kind_for_open(&plain), ReaderKind::Text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
