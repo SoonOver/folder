@@ -327,12 +327,25 @@ fn trash_root() -> PathBuf {
 /// UTF-8 sequence becomes U+FFFD rather than panicking — such an
 /// original path will simply not restore to its exact bytes.
 fn percent_decode(s: &str) -> String {
+    fn hex_value(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    // Decode purely from the byte slice: slicing `s` at byte indices
+    // would panic when a %-candidate is followed by a multibyte char.
     let bytes = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+            match (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                (Some(hi), Some(lo)) => Some((hi << 4) | lo),
+                _ => None,
+            }
         } else {
             None
         };
@@ -360,18 +373,24 @@ fn parse_trashinfo(info_path: &Path) -> Result<(PathBuf, Option<String>), String
     let mut original: Option<PathBuf> = None;
     let mut deletion_date: Option<String> = None;
     for line in text.lines() {
+        // First wins: a later duplicate line must not poison (or
+        // replace) the entry the first line established.
         if let Some(value) = line.strip_prefix("Path=") {
-            let decoded = percent_decode(value.trim());
-            let candidate = PathBuf::from(&decoded);
-            if !candidate.is_absolute() {
-                return Err(format!(
-                    "{}: trash info Path is not absolute: {decoded}",
-                    info_path.display()
-                ));
+            if original.is_none() {
+                let decoded = percent_decode(value.trim());
+                let candidate = PathBuf::from(&decoded);
+                if !candidate.is_absolute() {
+                    return Err(format!(
+                        "{}: trash info Path is not absolute: {decoded}",
+                        info_path.display()
+                    ));
+                }
+                original = Some(candidate);
             }
-            original = Some(candidate);
         } else if let Some(value) = line.strip_prefix("DeletionDate=") {
-            deletion_date = Some(value.trim().to_string());
+            if deletion_date.is_none() {
+                deletion_date = Some(value.trim().to_string());
+            }
         }
     }
     match original {
@@ -387,6 +406,18 @@ fn trashed_name_from(info_file_name: &str) -> &str {
     info_file_name
         .strip_suffix(".trashinfo")
         .unwrap_or(info_file_name)
+}
+
+/// A stem is safe as a payload name only when it is a single normal
+/// path component: non-empty and not `.`/`..` (which would resolve
+/// the payload to `files/` or the Trash root itself).
+fn valid_trash_stem(stem: &str) -> bool {
+    if stem.is_empty() || stem == "." || stem == ".." {
+        return false;
+    }
+    let mut components = Path::new(stem).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 pub fn list_trash() -> Vec<TrashEntry> {
@@ -414,7 +445,7 @@ pub fn list_trash_in(root: &Path) -> Vec<TrashEntry> {
         let Some(trashed_name) = file_name.strip_suffix(".trashinfo") else {
             continue;
         };
-        if trashed_name.is_empty() {
+        if !valid_trash_stem(trashed_name) {
             continue;
         }
         let Ok((original_path, deletion_date)) = parse_trashinfo(&info_path) else {
@@ -454,7 +485,29 @@ pub fn list_trash_in(root: &Path) -> Vec<TrashEntry> {
 /// the payload moved, this still returns `Ok(restored)` — the stale
 /// info is self-healing because [`list_trash_in`] skips infos whose
 /// payload is gone.
+///
+/// Trust model: restore trusts the recorded absolute original path
+/// from the `.trashinfo`. The collision guard prevents overwriting
+/// existing files, but a crafted trashinfo inside the user's own
+/// Trash dir could aim a restore at any absent path (including
+/// recreating its parents). That is acceptable for a local
+/// single-user file manager — the trash dir is user-writable and
+/// restore is user-initiated — and the UI should confirm restores.
+/// The absent-check then rename is a check-then-rename window on
+/// Unix (an atomic `renameat2` NOREPLACE is out of scope), matching
+/// the app-wide `move_entry` pattern.
 pub fn restore_trash_entry(info_path: &Path) -> Result<PathBuf, String> {
+    let file_name = info_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("{}: trash info has no file name", info_path.display()))?;
+    let stem = trashed_name_from(&file_name);
+    if !valid_trash_stem(stem) {
+        return Err(format!(
+            "{}: invalid trash stem {stem:?} in info file name",
+            info_path.display()
+        ));
+    }
     let (original_path, _date) = parse_trashinfo(info_path)
         .map_err(|e| format!("cannot restore {}: {e}", info_path.display()))?;
     let info_dir = info_path.parent().ok_or_else(|| {
@@ -469,11 +522,7 @@ pub fn restore_trash_entry(info_path: &Path) -> Result<PathBuf, String> {
             info_path.display()
         )
     })?;
-    let file_name = info_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .ok_or_else(|| format!("{}: trash info has no file name", info_path.display()))?;
-    let payload_path = root.join("files").join(trashed_name_from(&file_name));
+    let payload_path = root.join("files").join(stem);
     if fs::symlink_metadata(&payload_path).is_err() {
         return Err(format!(
             "{}: trashed file missing ({})",
@@ -499,7 +548,9 @@ pub fn empty_trash() -> Result<usize, String> {
 
 /// Permanently remove every payload in `root/files` and every
 /// `*.trashinfo` in `root/info`. Returns the number of payloads
-/// removed. Missing dirs are fine (`Ok(0)` when both are missing).
+/// removed. Missing dirs are fine (`Ok(0)` when both are missing);
+/// other `read_dir` errors (e.g. permissions) are recorded as the
+/// first error instead of being mistaken for an empty dir.
 /// All entries are attempted: on the first failure the rest are
 /// still removed and that first error is returned at the end
 /// (partial-empty semantics).
@@ -513,7 +564,15 @@ pub fn empty_trash_in(root: &Path) -> Result<usize, String> {
     let mut removed = 0usize;
 
     let files_dir = root.join("files");
-    if let Ok(read_dir) = fs::read_dir(&files_dir) {
+    let files_read = match fs::read_dir(&files_dir) {
+        Ok(read_dir) => Some(read_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            first_error.get_or_insert_with(|| format!("{}: {e}", files_dir.display()));
+            None
+        }
+    };
+    if let Some(read_dir) = files_read {
         for item in read_dir {
             let path = match item {
                 Ok(item) => item.path(),
@@ -532,7 +591,15 @@ pub fn empty_trash_in(root: &Path) -> Result<usize, String> {
     }
 
     let info_dir = root.join("info");
-    if let Ok(read_dir) = fs::read_dir(&info_dir) {
+    let info_read = match fs::read_dir(&info_dir) {
+        Ok(read_dir) => Some(read_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            first_error.get_or_insert_with(|| format!("{}: {e}", info_dir.display()));
+            None
+        }
+    };
+    if let Some(read_dir) = info_read {
         for item in read_dir {
             let path = match item {
                 Ok(item) => item.path(),
@@ -988,6 +1055,135 @@ mod tests {
         assert_eq!(percent_decode("plain"), "plain");
         // Invalid UTF-8 byte decodes lossily, never panics.
         assert_eq!(percent_decode("%FF"), "\u{fffd}");
+        // %-candidates followed by multibyte chars land mid-char when sliced
+        // as str: must stay literal, never panic.
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("100%éx"), "100%éx");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%2"), "%2");
+    }
+
+    #[test]
+    fn valid_trash_stem_accepts_only_single_normal_components() {
+        assert!(valid_trash_stem("a.txt"));
+        assert!(valid_trash_stem("..a"));
+        assert!(valid_trash_stem("a."));
+        assert!(!valid_trash_stem(""));
+        assert!(!valid_trash_stem("."));
+        assert!(!valid_trash_stem(".."));
+        assert!(!valid_trash_stem("a/b"));
+        assert!(!valid_trash_stem("/a"));
+        assert!(!valid_trash_stem("../a"));
+    }
+
+    #[test]
+    fn trash_stem_escape_infos_are_invisible_and_unrestorable() {
+        let (base, files, info) = trash_fixture("trash-stem-escape");
+        let original = base.join("victim.txt");
+        // Stems ".", "..", "" would resolve payloads to files/ and the
+        // Trash root itself if not rejected.
+        for trashed_name in [".", "..", ""] {
+            write_info(
+                &info,
+                trashed_name,
+                &original.to_string_lossy(),
+                Some("2024-01-02T03:04:05"),
+            );
+        }
+        // Plus one legitimate entry, to prove the fixture otherwise lists.
+        fs::write(files.join("good.txt"), b"good").unwrap();
+        write_info(
+            &info,
+            "good.txt",
+            &original.to_string_lossy(),
+            Some("2024-01-02T03:04:05"),
+        );
+
+        let entries = list_trash_in(&base.join("Trash"));
+        let names: Vec<&str> = entries.iter().map(|e| e.trashed_name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["good.txt"],
+            "escape stems must be skipped: {names:?}"
+        );
+
+        for file_name in ["..trashinfo", ".trashinfo", "...trashinfo"] {
+            let info_path = info.join(file_name);
+            let err = restore_trash_entry(&info_path).unwrap_err();
+            assert!(
+                err.contains("stem") || err.contains("name"),
+                "contextual Err: {err}"
+            );
+            assert!(info_path.exists(), "info untouched: {file_name}");
+        }
+        // Trash root and payloads untouched by the refused restores.
+        assert!(base.join("Trash").is_dir());
+        assert_eq!(fs::read(files.join("good.txt")).unwrap(), b"good");
+        assert!(
+            fs::symlink_metadata(&original).is_err(),
+            "original must not be created by a refused restore"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn duplicate_path_and_date_lines_first_wins() {
+        let (base, files, info) = trash_fixture("trash-duplicate-path");
+        let first = base.join("first.txt");
+        fs::write(files.join("a.txt"), b"data").unwrap();
+        fs::write(
+            info.join("a.txt.trashinfo"),
+            format!(
+                "[Trash Info]\nPath={}\nPath=relative/second.txt\nDeletionDate=2024-01-02T03:04:05\nDeletionDate=2026-01-01T00:00:00\n",
+                first.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let entries = list_trash_in(&base.join("Trash"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].original_path, first);
+        assert_eq!(
+            entries[0].deletion_date.as_deref(),
+            Some("2024-01-02T03:04:05")
+        );
+        assert_eq!(
+            restore_trash_entry(&entries[0].info_path.clone()).unwrap(),
+            first
+        );
+        assert_eq!(fs::read(&first).unwrap(), b"data");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_trash_unreadable_files_dir_is_err_not_ok_zero() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (base, files, info) = trash_fixture("trash-empty-unreadable");
+        fs::write(files.join("a.txt"), b"a").unwrap();
+        write_info(&info, "a.txt", &base.join("a.txt").to_string_lossy(), None);
+        fs::set_permissions(&files, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&files).is_ok() {
+            // Running as root: chmod does not block; nothing to prove here.
+            fs::set_permissions(&files, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let result = empty_trash_in(&base.join("Trash"));
+        fs::set_permissions(&files, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(
+            result.is_err(),
+            "unreadable files/ must not be Ok(0): {result:?}"
+        );
+        // Attempt-all across dirs: info entries still removed.
+        assert_eq!(fs::read_dir(&info).unwrap().count(), 0);
+        assert!(files.join("a.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
