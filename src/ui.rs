@@ -4762,7 +4762,7 @@ impl FileManagerApp {
             if ui
                 .add_sized(
                     [modified_w, row_h],
-                    egui::Button::new(self.sort_label("Modified (UTC)", SortKey::Modified)),
+                    egui::Button::new(self.sort_label("Modified", SortKey::Modified)),
                 )
                 .clicked()
             {
@@ -4850,7 +4850,7 @@ impl FileManagerApp {
                     ui.add_space(gap);
                     ui.add_sized(
                         [modified_w, row_h],
-                        egui::Label::new(format_modified_list(entry.modified)).selectable(false),
+                        egui::Label::new(format_modified(entry.modified)).selectable(false),
                     );
                 },
             );
@@ -17016,40 +17016,52 @@ fn badge_for_path(path: &Path, is_dir: bool) -> String {
         .unwrap_or_else(|| "FILE".to_string())
 }
 
-/// Formats a timestamp as `YYYY-MM-DD HH:MM UTC` (no date crate
-/// available; the `UTC` suffix labels the zone explicitly). Missing
-/// timestamps render as an empty cell. Used by the Properties
-/// dialog, which keeps the explicit suffix; the file list drops it
-/// per-row (its header reads `Modified (UTC)`) via
-/// [`format_modified_list`].
+/// Formats `ts` (unix seconds) as `YYYY-MM-DD HH:MM` at a fixed
+/// `offset_secs` east of UTC. Pure: no timezone lookup, so tests are
+/// deterministic in any environment. The offset shift is applied
+/// before the civil conversion, so day/month/year rollovers fall out
+/// of [`civil_from_days`].
+fn format_modified_at(ts: i64, offset_secs: i32) -> String {
+    let shifted = ts.saturating_add(i64::from(offset_secs));
+    let days = shifted.div_euclid(86_400);
+    let time_of_day = shifted.rem_euclid(86_400);
+    let hour = time_of_day / 3_600;
+    let minute = (time_of_day % 3_600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+/// UTC offset (seconds east) in effect locally at `ts`, via chrono's
+/// `Local`. Returns 0 if `ts` is outside chrono's representable range.
+fn local_offset_secs(ts: i64) -> i32 {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).offset().local_minus_utc())
+        .unwrap_or(0)
+}
+
+/// Formats a timestamp as local `YYYY-MM-DD HH:MM` (no zone suffix;
+/// local time is implied). Missing timestamps render as an empty
+/// cell. Used by the file list and the Properties dialog.
 fn format_modified(modified: Option<SystemTime>) -> String {
-    format_modified_inner(modified, true)
-}
-
-/// List-row variant of [`format_modified`]: same `YYYY-MM-DD HH:MM`
-/// UTC wall time without the repeated suffix.
-fn format_modified_list(modified: Option<SystemTime>) -> String {
-    format_modified_inner(modified, false)
-}
-
-fn format_modified_inner(modified: Option<SystemTime>, utc_suffix: bool) -> String {
     let Some(modified) = modified else {
         return String::new();
     };
     let secs = match modified.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs() as i64,
-        Err(err) => -(err.duration().as_secs() as i64),
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(err) => {
+            // The error duration is the magnitude before the epoch;
+            // floor it to whole seconds so fractional pre-epoch
+            // stamps land in the correct minute.
+            let duration = err.duration();
+            let whole = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
+            if duration.subsec_nanos() > 0 {
+                whole.saturating_add(1).saturating_neg()
+            } else {
+                whole.saturating_neg()
+            }
+        }
     };
-    let days = secs.div_euclid(86_400);
-    let time_of_day = secs.rem_euclid(86_400);
-    let hour = time_of_day / 3_600;
-    let minute = (time_of_day % 3_600) / 60;
-    let (year, month, day) = civil_from_days(days);
-    if utc_suffix {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
-    } else {
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
-    }
+    format_modified_at(secs, local_offset_secs(secs))
 }
 
 /// Days since 1970-01-01 -> (year, month, day); Howard Hinnant's algorithm.
@@ -19971,20 +19983,71 @@ mod tests {
     }
 
     #[test]
-    fn format_modified_suffixes_utc() {
-        assert_eq!(format_modified(None), "");
-        assert_eq!(format_modified(Some(UNIX_EPOCH)), "1970-01-01 00:00 UTC");
-        // 2026-01-15 12:30:00 UTC
-        let stamp = UNIX_EPOCH + Duration::from_secs(1_768_480_200);
-        assert_eq!(format_modified(Some(stamp)), "2026-01-15 12:30 UTC");
+    fn format_modified_at_applies_fixed_offsets() {
+        // Zero offset reproduces the old UTC output (minus the suffix).
+        assert_eq!(format_modified_at(0, 0), "1970-01-01 00:00");
+        // +7h / -5h from the epoch.
+        assert_eq!(format_modified_at(0, 7 * 3_600), "1970-01-01 07:00");
+        assert_eq!(format_modified_at(0, -5 * 3_600), "1969-12-31 19:00");
+        // 2026-01-01 00:30 UTC: +7 stays on the day, -2 crosses into 2025.
+        assert_eq!(
+            format_modified_at(1_767_227_400, 7 * 3_600),
+            "2026-01-01 07:30"
+        );
+        assert_eq!(
+            format_modified_at(1_767_227_400, -2 * 3_600),
+            "2025-12-31 22:30"
+        );
+        // 2026-01-31 23:30 UTC at +2 rolls into February.
+        assert_eq!(
+            format_modified_at(1_769_902_200, 2 * 3_600),
+            "2026-02-01 01:30"
+        );
+        // 2026-01-15 12:30 UTC at +7.
+        assert_eq!(
+            format_modified_at(1_768_480_200, 7 * 3_600),
+            "2026-01-15 19:30"
+        );
     }
 
     #[test]
-    fn format_modified_list_drops_utc_suffix() {
-        assert_eq!(format_modified_list(None), "");
-        assert_eq!(format_modified_list(Some(UNIX_EPOCH)), "1970-01-01 00:00");
+    fn format_modified_at_handles_pre_epoch_and_far_dates() {
+        assert_eq!(format_modified_at(-1, 0), "1969-12-31 23:59");
+        // 1960-06-15 12:00 UTC, plain and shifted.
+        assert_eq!(format_modified_at(-301_233_600, 0), "1960-06-15 12:00");
+        assert_eq!(
+            format_modified_at(-301_233_600, 7 * 3_600),
+            "1960-06-15 19:00"
+        );
+        // 1900-01-01 00:00 UTC and 2100-01-01 00:00 UTC.
+        assert_eq!(format_modified_at(-2_208_988_800, 0), "1900-01-01 00:00");
+        assert_eq!(format_modified_at(4_102_444_800, 0), "2100-01-01 00:00");
+    }
+
+    #[test]
+    fn format_modified_matches_local_time() {
+        assert_eq!(format_modified(None), "");
+        // Independent oracle: chrono's own Local conversion. This
+        // does not hardcode the host offset (+7 on the dev machine),
+        // so it passes in any timezone configuration.
+        let oracle = |ts: i64| {
+            chrono::DateTime::from_timestamp(ts, 0)
+                .unwrap()
+                .with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        };
+        assert_eq!(format_modified(Some(UNIX_EPOCH)), oracle(0));
+        // 2026-01-15 12:30:00 UTC
         let stamp = UNIX_EPOCH + Duration::from_secs(1_768_480_200);
-        assert_eq!(format_modified_list(Some(stamp)), "2026-01-15 12:30");
+        let rendered = format_modified(Some(stamp));
+        assert_eq!(rendered, oracle(1_768_480_200));
+        assert!(!rendered.contains("UTC"));
+        // Pre-epoch stamps, whole-second and fractional.
+        let before = UNIX_EPOCH - Duration::from_secs(1);
+        assert_eq!(format_modified(Some(before)), oracle(-1));
+        let fractional = UNIX_EPOCH - Duration::new(0, 500_000_000);
+        assert_eq!(format_modified(Some(fractional)), oracle(-1));
     }
 
     #[test]
