@@ -719,6 +719,10 @@ pub enum ReaderState {
         /// is still up (the banner only blocks its own page, whose
         /// Retry owns re-enqueueing).
         failed_page: Option<u32>,
+        /// Page-jump TextEdit draft in the toolbar (typed page;
+        /// Enter jumps, clamped). Reseeded whenever Prev/Next/the
+        /// jump itself changes the page.
+        page_jump_draft: String,
     },
     Docx {
         path: PathBuf,
@@ -846,12 +850,17 @@ impl DocxViewJobsKey {
     }
 }
 
-/// 8px width bucket for the DOCX view cache key: sub-bucket width
-/// differences only shift the jobs' `max_width` by <8px (egui wraps
-/// at render inside that), while a bucket crossing rebuilds.
+/// 64px width bucket for the DOCX view cache key: sub-bucket width
+/// differences only shift the jobs' `max_width` by <64px (egui wraps
+/// at render inside that), while a bucket crossing rebuilds. The
+/// bucket is wider than a scrollbar (~12-16px), so a scrollbar
+/// appearing/disappearing cannot by itself cross one unless the
+/// width already sat within that distance of a boundary, and the
+/// view ScrollArea now keeps its scrollbar always visible, so the
+/// measured width is stable while scrolling anyway.
 fn docx_width_bucket(available_width: f32) -> u32 {
     if available_width.is_finite() && available_width > 0.0 {
-        (available_width / 8.0) as u32
+        (available_width / 64.0) as u32
     } else {
         0
     }
@@ -959,6 +968,13 @@ pub struct FileManagerApp {
     /// Internal clipboard: (sources, cut?).
     clipboard: Option<(Vec<PathBuf>, bool)>,
     error: Option<String>,
+    /// Last listing failure from `refresh()` (the same error that
+    /// raises the error dialog). Unlike `error`, it survives the
+    /// dialog being dismissed, so the main area can show a
+    /// load-error placeholder instead of the empty-folder art for a
+    /// folder that could not be opened at all. Cleared on the next
+    /// successful listing.
+    last_load_error: Option<String>,
     path_text: String,
     /// Set by Ctrl+L; consumed (and cleared) when the path field is next drawn.
     path_focus: bool,
@@ -1045,6 +1061,11 @@ pub struct FileManagerApp {
     /// Integrated shell terminal panel open flag (independent of
     /// the Git panel; both may be open and stack).
     shell_panel_open: bool,
+    /// Whether the shell bottom panel was registered visible last
+    /// frame; the panel is now registered every frame (height 0
+    /// when hidden) and this gates clearing its stored PanelState
+    /// on the hidden -> visible transition.
+    shell_panel_was_visible: bool,
     /// Live shell session behind the terminal panel, if any.
     /// Closing the panel stops and drops it.
     shell_state: Option<ShellUiState>,
@@ -1081,6 +1102,9 @@ pub struct FileManagerApp {
     /// Git panel (bottom section) open flag; only rendered when
     /// `repo_info` is `Some` for the current folder.
     git_panel_open: bool,
+    /// Whether the Git bottom panel was registered visible last
+    /// frame (same every-frame registration as the shell panel).
+    git_panel_was_visible: bool,
     /// Repo containing the current folder, recomputed (via the
     /// `repo_for_path` memo) whenever `navigator.current` changes.
     repo_info: Option<RepoInfo>,
@@ -1158,6 +1182,7 @@ impl Default for FileManagerApp {
             show_hidden: false,
             clipboard: None,
             error: None,
+            last_load_error: None,
             path_text: start.display().to_string(),
             path_focus: false,
             synced_to: start,
@@ -1190,6 +1215,7 @@ impl Default for FileManagerApp {
             run_state: None,
             use_pty: true,
             shell_panel_open: false,
+            shell_panel_was_visible: false,
             shell_state: None,
             shell_input_has_focus: false,
             terminal_capture: None,
@@ -1198,6 +1224,7 @@ impl Default for FileManagerApp {
             find_has_focus: false,
             show_missing_tools: false,
             git_panel_open: false,
+            git_panel_was_visible: false,
             repo_info: None,
             repo_for_path: None,
             git_entries: Vec::new(),
@@ -1871,10 +1898,12 @@ impl FileManagerApp {
                 }
                 self.entries = entries;
                 self.error = None;
+                self.last_load_error = None;
             }
             Err(err) => {
                 self.entries.clear();
                 self.selected = None;
+                self.last_load_error = Some(err.clone());
                 self.error = Some(err);
             }
         }
@@ -2737,6 +2766,9 @@ impl FileManagerApp {
                 let stick_to_bottom = shell.run.running || shell.run.output_changed;
                 let scroll_height = (ui.available_height() - 40.0).max(60.0);
                 let inner = egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
                     .id_salt("shell-output")
                     .auto_shrink([false, false])
                     .max_height(scroll_height)
@@ -3007,6 +3039,9 @@ impl FileManagerApp {
                     ui.label("No commits yet.");
                 }
                 egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
                     .id_salt("git-log")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -3025,9 +3060,12 @@ impl FileManagerApp {
             }
             GitTab::Changes => {
                 let avail = ui.available_size();
-                // Reserve the commit footer (separator + one row)
-                // below the list/diff columns.
-                let body_h = (avail.y - 44.0).max(0.0);
+                // Reserve the commit footer (separator + one row,
+                // incl. spacing) below the list/diff columns: the
+                // columns get only what remains, so the footer can
+                // never be pushed below the panel's bottom edge.
+                const GIT_FOOTER_H: f32 = 48.0;
+                let body_h = (avail.y - GIT_FOOTER_H).max(0.0);
                 let left_width = (avail.x * 0.35).clamp(avail.x.min(120.0), avail.x.max(0.0));
                 let mut clicked: Option<GitEntry> = None;
                 let mut stage_clicked: Option<GitEntry> = None;
@@ -3036,12 +3074,25 @@ impl FileManagerApp {
                         egui::vec2(left_width, body_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
+                            // The scroll area gets only the column
+                            // height left after the optional label,
+                            // so label + scroll can never exceed the
+                            // reserved body height.
+                            let label_h = if self.git_entries.is_empty() {
+                                28.0
+                            } else {
+                                0.0
+                            };
                             if self.git_entries.is_empty() {
                                 ui.label("No changes.");
                             }
                             egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                                 .id_salt("git-changes")
                                 .auto_shrink([false, false])
+                                .max_height((body_h - label_h).max(0.0))
                                 .show(ui, |ui| {
                                     let total = self.git_entries.len();
                                     for entry in self.git_entries.iter().take(1_000) {
@@ -3094,12 +3145,21 @@ impl FileManagerApp {
                         egui::vec2(right_width, body_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
+                            let label_h = if self.git_selected.is_none() {
+                                28.0
+                            } else {
+                                0.0
+                            };
                             if self.git_selected.is_none() {
                                 ui.label("Select a change to see its diff.");
                             }
                             egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                                 .id_salt("git-diff")
                                 .auto_shrink([false, false])
+                                .max_height((body_h - label_h).max(0.0))
                                 .show(ui, |ui| {
                                     let total_lines = self.git_diff_text.lines().count();
                                     for line in self.git_diff_text.lines().take(2_000) {
@@ -3343,6 +3403,34 @@ impl FileManagerApp {
             ui.label(
                 egui::RichText::new("No items in this folder").color(egui::Color32::from_gray(115)),
             );
+        });
+    }
+
+    /// Load-failure placeholder: shown instead of the empty-folder
+    /// art when the last listing failed (`last_load_error`), so a
+    /// folder that could not be opened does not look like an empty
+    /// one. Same relaxed tone as the error dialog.
+    fn show_load_error_placeholder(&self, ui: &mut egui::Ui) {
+        let detail = self.last_load_error.as_deref().unwrap_or("");
+        let first_line = detail.lines().next().unwrap_or(detail);
+        ui.vertical_centered(|ui| {
+            let spacer = (ui.available_height() / 2.0 - 60.0).max(0.0);
+            ui.add_space(spacer);
+            ui.label(
+                egui::RichText::new("Foldernya nggak bisa dibuka")
+                    .color(egui::Color32::from_rgb(190, 100, 100)),
+            );
+            ui.label(
+                egui::RichText::new(self.navigator.current.display().to_string())
+                    .color(egui::Color32::from_gray(140)),
+            );
+            if !first_line.is_empty() {
+                ui.label(
+                    egui::RichText::new(first_line)
+                        .small()
+                        .color(egui::Color32::from_rgb(160, 90, 90)),
+                );
+            }
         });
     }
 
@@ -3720,6 +3808,7 @@ impl FileManagerApp {
         egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label("Nama:");
@@ -3777,6 +3866,7 @@ impl FileManagerApp {
         egui::Window::new("Timpa?")
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label("Item berikut sudah ada di folder tujuan dan akan ditimpa:");
@@ -3828,6 +3918,7 @@ impl FileManagerApp {
         egui::Window::new("Timpa?")
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label("Item berikut sudah ada dan akan ditimpa:");
@@ -3870,6 +3961,7 @@ impl FileManagerApp {
         egui::Window::new("Hapus Permanen")
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label("Item berikut akan dihapus permanen dan tidak bisa dikembalikan:");
@@ -3907,6 +3999,7 @@ impl FileManagerApp {
         egui::Window::new("Properties")
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 egui::Grid::new("properties").num_columns(2).show(ui, |ui| {
@@ -4115,6 +4208,7 @@ impl FileManagerApp {
                 cache_order,
                 pending,
                 failed_page,
+                ..
             } => {
                 // Drain the single worker into the app buffer, then
                 // take this session's results out of it (other tabs'
@@ -4309,12 +4403,41 @@ impl FileManagerApp {
         // Extraction in flight (any archive): the Archive view's
         // Extract button + double-click extraction disable meanwhile.
         let extracting_now = self.extract_rx.is_some();
-        let mut window = egui::Window::new(title)
-            .open(&mut open)
-            .default_size([760.0, 560.0]);
-        if spreadsheet_sized {
-            window = window.min_width(720.0).min_height(480.0);
+        // First-open placement/size: centered on screen and bounded
+        // by it (screen minus 24px margins), wider for spreadsheets,
+        // aspect-fitted for a PDF page whose texture is known.
+        // `default_*` only applies the first time this window id is
+        // shown in the session; afterwards the window stays freely
+        // movable/resizable.
+        // `content_rect` is what the deprecated `screen_rect` returned.
+        let screen_rect = ctx.content_rect();
+        let screen_size = screen_rect.size();
+        let mut reader_size = reader_window_size(screen_size, spreadsheet_sized);
+        // PDF: when a page texture is already known (tab switch back
+        // to a cached page), fit the default size to the page aspect
+        // inside those bounds. On first open the render is async and
+        // the generic default applies; the page itself fits the
+        // viewport at render time regardless.
+        if let ReaderState::Pdf {
+            cache,
+            displayed_page,
+            page,
+            ..
+        } = &state
+        {
+            if let Some(texture) = displayed_page
+                .and_then(|p| cache.get(&p))
+                .or_else(|| cache.get(page))
+            {
+                reader_size = fit_size(texture.size_vec2(), reader_size);
+            }
         }
+        let reader_pos = screen_rect.min + reader_window_pos(screen_size, reader_size).to_vec2();
+        let window = egui::Window::new(title)
+            .open(&mut open)
+            .default_size(reader_size)
+            .default_pos(reader_pos)
+            .constrain(true);
         window.show(ctx, |ui| {
             // Tab bar (U-D1 v1): horiz. scrollable chips; the X is
             // rendered only on the active chip (documented
@@ -4687,6 +4810,9 @@ impl FileManagerApp {
                                 ui.fonts_mut(|f| f.layout_job(job))
                             };
                         egui::ScrollArea::both()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                             .max_height(editor_max_height)
                             .show(ui, |ui| {
                                 let editor_font = ui
@@ -4719,6 +4845,9 @@ impl FileManagerApp {
                             *md_cache_hash = Some(md_cache_key(buffer, base_dir));
                         }
                         egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                             .max_height(editor_max_height)
                             .show(ui, |ui| {
                                 render_markdown_blocks(
@@ -4731,6 +4860,9 @@ impl FileManagerApp {
                             });
                     } else if buffer.is_empty() {
                         egui::ScrollArea::both()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                             .max_height(editor_max_height)
                             .show(ui, |ui| {
                                 ui.label("(file kosong)");
@@ -4745,6 +4877,9 @@ impl FileManagerApp {
                         let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
                         let total_rows = line_ranges.len();
                         egui::ScrollArea::both()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                             .max_height(editor_max_height)
                             .show_rows(ui, row_height, total_rows, |ui, row_range| {
                                 for row in row_range {
@@ -4833,6 +4968,9 @@ impl FileManagerApp {
                             .is_some_and(|run| run.running || run.output_changed);
                         let (mono_cw, mono_lh) = mono_char_size(ui);
                         let run_inner = egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                             .id_salt("reader-run-output")
                             .auto_shrink([false, false])
                             .max_height(RUN_OUTPUT_PANEL_HEIGHT - 84.0)
@@ -5298,7 +5436,10 @@ impl FileManagerApp {
                                 "Showing first 1,000 paragraphs — the rest are unchanged on save",
                             );
                         }
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                ).show(ui, |ui| {
                             if paragraphs.is_empty() {
                                 ui.label("(dokumen kosong)");
                             }
@@ -5329,7 +5470,10 @@ impl FileManagerApp {
                             }
                         });
                     } else {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                ).show(ui, |ui| {
                             if paragraphs.is_empty() {
                                 ui.label("(dokumen kosong)");
                             } else {
@@ -6366,7 +6510,10 @@ impl FileManagerApp {
                     }
                     if *show_source {
                         if *editing && !*truncated {
-                            egui::ScrollArea::both().show(ui, |ui| {
+                            egui::ScrollArea::both()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                ).show(ui, |ui| {
                                 let editor_font = ui
                                     .style()
                                     .text_styles
@@ -6382,7 +6529,10 @@ impl FileManagerApp {
                                 reader_editor_focus = editor_response.has_focus();
                             });
                         } else {
-                            egui::ScrollArea::both().show(ui, |ui| {
+                            egui::ScrollArea::both()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                ).show(ui, |ui| {
                                 let shown = if source.is_empty() {
                                     " "
                                 } else {
@@ -6402,7 +6552,10 @@ impl FileManagerApp {
                         } else {
                             source.as_str()
                         };
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                ).show(ui, |ui| {
                             show_mermaid_diagram(ui, diagram, fallback);
                         });
                     }
@@ -6425,7 +6578,10 @@ impl FileManagerApp {
                             *zoom = 1.0;
                         }
                     });
-                    egui::ScrollArea::both().show(ui, |ui| match texture {
+                    egui::ScrollArea::both()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                ).show(ui, |ui| match texture {
                         Some(texture) => {
                             let fitted = fit_size(*size, ui.available_size());
                             ui.image((texture.id(), fitted * *zoom));
@@ -6441,6 +6597,7 @@ impl FileManagerApp {
                     displayed_page,
                     cache,
                     pending,
+                    page_jump_draft,
                     ..
                 } => {
                     ui.horizontal(|ui| {
@@ -6449,6 +6606,7 @@ impl FileManagerApp {
                             .clicked()
                         {
                             pending_page = Some(*page - 1);
+                            *page_jump_draft = (*page - 1).to_string();
                         }
                         ui.label(format!("Page {} of {}", page, pages));
                         if ui
@@ -6456,6 +6614,20 @@ impl FileManagerApp {
                             .clicked()
                         {
                             pending_page = Some(*page + 1);
+                            *page_jump_draft = (*page + 1).to_string();
+                        }
+                        ui.label("Go to:");
+                        let jump_response = ui.add(
+                            egui::TextEdit::singleline(page_jump_draft).desired_width(52.0),
+                        );
+                        if jump_response.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            if let Some(target) = parse_pdf_page_jump(page_jump_draft, *pages)
+                            {
+                                pending_page = Some(target);
+                                *page_jump_draft = target.to_string();
+                            }
                         }
                     });
                     if let Some(err) = &page_error {
@@ -6479,11 +6651,32 @@ impl FileManagerApp {
                         .or_else(|| displayed_page.and_then(|p| cache.get(&p)));
                     match shown {
                         Some(texture) => {
-                            let fitted = fit_size(texture.size_vec2(), ui.available_size());
-                            ui.image((texture.id(), fitted));
-                            if *displayed_page != Some(*page) {
-                                ui.label(format!("Rendering page {}…", page));
-                            }
+                            // Fit (default; the Pdf state has no zoom
+                            // field): the whole page scales into the
+                            // viewport both axes, centered
+                            // horizontally, inside a vertical scroll
+                            // area as a safety net for non-finite
+                            // available sizes. The fit is computed
+                            // from the outer (window) ui — inside the
+                            // scroll area the height is unbounded.
+                            let fitted =
+                                pdf_page_fit_size(texture.size_vec2(), ui.available_size());
+                            egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
+                                .id_salt("pdf-page")
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let offset =
+                                            ((ui.available_width() - fitted.x) / 2.0).max(0.0);
+                                        ui.add_space(offset);
+                                        ui.image((texture.id(), fitted));
+                                    });
+                                    if *displayed_page != Some(*page) {
+                                        ui.label(format!("Rendering page {}…", page));
+                                    }
+                                });
                         }
                         None => {
                             if pending.contains(page) {
@@ -6527,6 +6720,9 @@ impl FileManagerApp {
                     }
                     let row_height = ui.text_style_height(&egui::TextStyle::Body);
                     egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
                         .id_salt("archive-entries")
                         .show_rows(ui, row_height, entries.len(), |ui, row_range| {
                             for row in row_range {
@@ -6857,6 +7053,7 @@ impl FileManagerApp {
             egui::Window::new("Perubahan belum disimpan")
                 .collapsible(false)
                 .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .open(&mut confirm_open)
                 .show(ctx, |ui| {
                     ui.label("Ada perubahan yang belum disimpan. Simpan dulu sebelum ditutup, ya?");
@@ -7082,6 +7279,7 @@ impl FileManagerApp {
         egui::Window::new("Toolchain needed")
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(format!(
@@ -7133,6 +7331,7 @@ impl FileManagerApp {
         egui::Window::new("Error")
             .collapsible(false)
             .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(error);
@@ -7200,7 +7399,23 @@ impl eframe::App for FileManagerApp {
         // Terminal panel before the Git panel, so Git stacks above
         // it (first panel added is outermost/closest to the edge):
         // status bar, then Terminal, then Git.
-        if self.shell_panel_open {
+        //
+        // Both bottom panels are registered EVERY frame in this
+        // same order (hidden ones at exact height 0): egui panel
+        // layout is order-sensitive, and conditionally skipping a
+        // panel made the Git panel jump when it reappeared after
+        // navigating between repos. A hidden panel's stored
+        // PanelState (height 0 from the exact-height frames) is
+        // cleared on the hidden -> visible transition so the
+        // resizable panel reopens at its default height.
+        let shell_visible = self.shell_panel_open;
+        if shell_visible && !self.shell_panel_was_visible {
+            ctx.data_mut(|data| {
+                data.remove::<egui::containers::panel::PanelState>(egui::Id::new("shell-panel"));
+            });
+        }
+        self.shell_panel_was_visible = shell_visible;
+        if shell_visible {
             egui::TopBottomPanel::bottom("shell-panel")
                 .resizable(true)
                 .default_height(220.0)
@@ -7208,16 +7423,37 @@ impl eframe::App for FileManagerApp {
                 .show(ctx, |ui| {
                     self.show_shell_panel(ui);
                 });
+        } else {
+            self.shell_output_rect = None;
+            egui::TopBottomPanel::bottom("shell-panel")
+                .exact_height(0.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |_ui| {});
         }
 
-        if self.git_panel_open && self.repo_info.is_some() {
+        let git_visible = self.git_panel_open && self.repo_info.is_some();
+        if git_visible && !self.git_panel_was_visible {
+            ctx.data_mut(|data| {
+                data.remove::<egui::containers::panel::PanelState>(egui::Id::new("git-panel"));
+            });
+        }
+        self.git_panel_was_visible = git_visible;
+        if git_visible {
             egui::TopBottomPanel::bottom("git-panel")
                 .resizable(true)
-                .default_height(220.0)
+                .default_height(240.0)
                 .min_height(80.0)
                 .show(ctx, |ui| {
                     self.show_git_panel(ui);
                 });
+        } else {
+            self.git_commit_has_focus = false;
+            egui::TopBottomPanel::bottom("git-panel")
+                .exact_height(0.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE)
+                .show(ctx, |_ui| {});
         }
 
         egui::SidePanel::left("sidebar")
@@ -7245,16 +7481,30 @@ impl eframe::App for FileManagerApp {
                 });
             }
             if self.global_results_active() {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    self.show_global_results(ui);
-                });
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
+                    .show(ui, |ui| {
+                        self.show_global_results(ui);
+                    });
+            } else if self.entries.is_empty() && self.last_load_error.is_some() {
+                // The listing failed: an error placeholder, not the
+                // empty-folder art (which is for genuinely empty
+                // successful listings). Checked before the art and
+                // independent of the (dismissable) error dialog.
+                self.show_load_error_placeholder(ui);
             } else if self.entries.is_empty() && self.error.is_none() {
                 self.show_empty_state_art(ui);
             } else {
-                egui::ScrollArea::vertical().show(ui, |ui| match self.view_mode {
-                    ViewMode::List => self.show_list(ui),
-                    ViewMode::Grid => self.show_grid(ui),
-                });
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(
+                        egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                    )
+                    .show(ui, |ui| match self.view_mode {
+                        ViewMode::List => self.show_list(ui),
+                        ViewMode::Grid => self.show_grid(ui),
+                    });
             }
         });
 
@@ -8769,231 +9019,242 @@ fn render_grid(
     let total_w = GRID_GUTTER_W + cols_total_w;
     let total_h = (row_count + 1) as f32 * CELL_H;
 
-    let output = egui::ScrollArea::both().show_viewport(ui, |ui, viewport| {
-        ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
-        if row_count == 0 || col_count == 0 {
-            ui.label("Belum ada sel — pakai Add Row / Add Column, ya.");
-            return editor_focused;
-        }
-        // Content origin in screen coordinates, for scroll targets.
-        let origin = ui.min_rect().min;
-        if let Some((row, col)) = pending_scroll {
-            if row < row_count && col < col_count {
-                let rect = grid_cell_rect(row, col, &col_offsets, &grid.col_widths)
-                    .translate(origin.to_vec2());
-                ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
+    let output = egui::ScrollArea::both()
+        .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .show_viewport(ui, |ui, viewport| {
+            ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+            if row_count == 0 || col_count == 0 {
+                ui.label("Belum ada sel — pakai Add Row / Add Column, ya.");
+                return editor_focused;
             }
-        }
-        let row_range = expand_visible_range(
-            visible_range(
-                viewport.min.y - CELL_H,
-                viewport.height(),
-                CELL_H,
-                row_count,
-            ),
-            row_count,
-        );
-        let col_range = expand_visible_range(
-            visible_range_var(
-                &col_offsets,
-                cols_total_w,
-                viewport.min.x - GRID_GUTTER_W,
-                viewport.width(),
-            ),
-            col_count,
-        );
-        let leading_w = col_offsets
-            .get(col_range.start)
-            .copied()
-            .unwrap_or(cols_total_w);
-        let trailing_end_x = col_offsets
-            .get(col_range.end)
-            .copied()
-            .unwrap_or(cols_total_w);
-        let trailing_w = total_w - (GRID_GUTTER_W + trailing_end_x);
-
-        if row_range.start == 0 {
-            // Column header row (A, B, ..., Z, AA, ...) for the
-            // visible columns, aligned under their cells.
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [GRID_GUTTER_W, CELL_H],
-                    egui::Label::new("").selectable(false),
-                );
-                ui.add_space(leading_w);
-                for col in col_range.clone() {
-                    let w = grid.col_widths.get(col).copied().unwrap_or(CELL_W);
-                    ui.add_sized(
-                        [w, CELL_H],
-                        egui::Label::new(column_label(col))
-                            .halign(egui::Align::Center)
-                            .selectable(false),
-                    );
+            // Content origin in screen coordinates, for scroll targets.
+            let origin = ui.min_rect().min;
+            if let Some((row, col)) = pending_scroll {
+                if row < row_count && col < col_count {
+                    let rect = grid_cell_rect(row, col, &col_offsets, &grid.col_widths)
+                        .translate(origin.to_vec2());
+                    ui.scroll_to_rect_animation(rect, None, egui::style::ScrollAnimation::none());
                 }
-                ui.add_space(trailing_w);
-            });
-        } else {
-            ui.add_space(CELL_H + row_range.start as f32 * CELL_H);
-        }
+            }
+            let row_range = expand_visible_range(
+                visible_range(
+                    viewport.min.y - CELL_H,
+                    viewport.height(),
+                    CELL_H,
+                    row_count,
+                ),
+                row_count,
+            );
+            let col_range = expand_visible_range(
+                visible_range_var(
+                    &col_offsets,
+                    cols_total_w,
+                    viewport.min.x - GRID_GUTTER_W,
+                    viewport.width(),
+                ),
+                col_count,
+            );
+            let leading_w = col_offsets
+                .get(col_range.start)
+                .copied()
+                .unwrap_or(cols_total_w);
+            let trailing_end_x = col_offsets
+                .get(col_range.end)
+                .copied()
+                .unwrap_or(cols_total_w);
+            let trailing_w = total_w - (GRID_GUTTER_W + trailing_end_x);
 
-        for row in row_range.clone() {
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [GRID_GUTTER_W, CELL_H],
-                    egui::Label::new(format!("{}", row + 1)).selectable(false),
-                );
-                ui.add_space(leading_w);
-                for col in col_range.clone() {
-                    let col_w = grid.col_widths.get(col).copied().unwrap_or(CELL_W);
-                    if grid.editing == Some((row, col)) {
-                        // Enter/Tab/Esc are handled by the hoisted
-                        // block at the top of `render_grid` (so they
-                        // work off-screen too); this branch only
-                        // renders the editor.
-                        let resp = ui.add_sized(
-                            [col_w, CELL_H],
-                            egui::TextEdit::singleline(&mut grid.draft)
-                                .id(egui::Id::new(("grid-cell-editor", row, col)))
-                                .desired_width(col_w),
+            if row_range.start == 0 {
+                // Column header row (A, B, ..., Z, AA, ...) for the
+                // visible columns, aligned under their cells.
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [GRID_GUTTER_W, CELL_H],
+                        egui::Label::new("").selectable(false),
+                    );
+                    ui.add_space(leading_w);
+                    for col in col_range.clone() {
+                        let w = grid.col_widths.get(col).copied().unwrap_or(CELL_W);
+                        ui.add_sized(
+                            [w, CELL_H],
+                            egui::Label::new(column_label(col))
+                                .halign(egui::Align::Center)
+                                .selectable(false),
                         );
-                        if grid.edit_focus_requested {
-                            resp.request_focus();
-                            grid.edit_focus_requested = false;
-                        }
-                        if resp.has_focus() {
-                            editor_focused = true;
-                        }
-                    } else {
-                        let display = model.cell_display(row, col);
-                        // Per-type alignment (numeric/date right,
-                        // booleans centered, text left); the CSV
-                        // header row (`bold_first_row`) always
-                        // centers. The empty Button keeps the
-                        // sized rect, frame/selection fill and
-                        // click sense; the text itself is painted
-                        // as a truncated galley positioned by its
-                        // measured width (6px padding, mirroring
-                        // the sampled-width padding), because
-                        // Button centers its atoms.
-                        // XLSX-only visual style (CSV always default):
-                        // explicit alignment wins over the heuristic,
-                        // fill paints the whole cell rect, wrap texts
-                        // flow to a second row. Plain cells take the
-                        // exact pre-existing path (Truncate, no fill).
-                        let visual = model.cell_visual_style(row, col);
-                        let align =
-                            resolve_cell_align(bold_first_row && row == 0, visual.align, &display);
-                        // Wrapped cells only ever show 2 rows: cap the
-                        // layout input so a huge cell is not re-laid
-                        // out in full every frame (display-only).
-                        let display = if visual.wrap {
-                            wrap_layout_text(&display).to_owned()
+                    }
+                    ui.add_space(trailing_w);
+                });
+            } else {
+                ui.add_space(CELL_H + row_range.start as f32 * CELL_H);
+            }
+
+            for row in row_range.clone() {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [GRID_GUTTER_W, CELL_H],
+                        egui::Label::new(format!("{}", row + 1)).selectable(false),
+                    );
+                    ui.add_space(leading_w);
+                    for col in col_range.clone() {
+                        let col_w = grid.col_widths.get(col).copied().unwrap_or(CELL_W);
+                        if grid.editing == Some((row, col)) {
+                            // Enter/Tab/Esc are handled by the hoisted
+                            // block at the top of `render_grid` (so they
+                            // work off-screen too); this branch only
+                            // renders the editor.
+                            let resp = ui.add_sized(
+                                [col_w, CELL_H],
+                                egui::TextEdit::singleline(&mut grid.draft)
+                                    .id(egui::Id::new(("grid-cell-editor", row, col)))
+                                    .desired_width(col_w),
+                            );
+                            if grid.edit_focus_requested {
+                                resp.request_focus();
+                                grid.edit_focus_requested = false;
+                            }
+                            if resp.has_focus() {
+                                editor_focused = true;
+                            }
                         } else {
-                            display
-                        };
-                        let text = model.cell_rich_text(row, col, display, bold_first_row);
-                        let selected = grid.in_selection(row, col);
-                        let resp = ui.add_sized(
-                            [col_w, CELL_H],
-                            egui::Button::new("")
-                                .min_size(egui::vec2(col_w, CELL_H))
-                                .selected(selected),
-                        );
-                        // Cell fill over the Button background, then a
-                        // translucent selection tint over the fill, so
-                        // the selection stays discernible on filled
-                        // cells (plus a border after the text below).
-                        if let Some(fill) = visual.fill {
-                            ui.painter()
-                                .rect_filled(resp.rect, egui::CornerRadius::same(0), fill);
-                            if selected {
+                            let display = model.cell_display(row, col);
+                            // Per-type alignment (numeric/date right,
+                            // booleans centered, text left); the CSV
+                            // header row (`bold_first_row`) always
+                            // centers. The empty Button keeps the
+                            // sized rect, frame/selection fill and
+                            // click sense; the text itself is painted
+                            // as a truncated galley positioned by its
+                            // measured width (6px padding, mirroring
+                            // the sampled-width padding), because
+                            // Button centers its atoms.
+                            // XLSX-only visual style (CSV always default):
+                            // explicit alignment wins over the heuristic,
+                            // fill paints the whole cell rect, wrap texts
+                            // flow to a second row. Plain cells take the
+                            // exact pre-existing path (Truncate, no fill).
+                            let visual = model.cell_visual_style(row, col);
+                            let align = resolve_cell_align(
+                                bold_first_row && row == 0,
+                                visual.align,
+                                &display,
+                            );
+                            // Wrapped cells only ever show 2 rows: cap the
+                            // layout input so a huge cell is not re-laid
+                            // out in full every frame (display-only).
+                            let display = if visual.wrap {
+                                wrap_layout_text(&display).to_owned()
+                            } else {
+                                display
+                            };
+                            let text = model.cell_rich_text(row, col, display, bold_first_row);
+                            let selected = grid.in_selection(row, col);
+                            let resp = ui.add_sized(
+                                [col_w, CELL_H],
+                                egui::Button::new("")
+                                    .min_size(egui::vec2(col_w, CELL_H))
+                                    .selected(selected),
+                            );
+                            // Cell fill over the Button background, then a
+                            // translucent selection tint over the fill, so
+                            // the selection stays discernible on filled
+                            // cells (plus a border after the text below).
+                            if let Some(fill) = visual.fill {
                                 ui.painter().rect_filled(
                                     resp.rect,
                                     egui::CornerRadius::same(0),
-                                    egui::Color32::from_rgba_unmultiplied(80, 130, 210, 90),
+                                    fill,
+                                );
+                                if selected {
+                                    ui.painter().rect_filled(
+                                        resp.rect,
+                                        egui::CornerRadius::same(0),
+                                        egui::Color32::from_rgba_unmultiplied(80, 130, 210, 90),
+                                    );
+                                }
+                            }
+                            let mut galley = egui::WidgetText::from(text).into_galley(
+                                ui,
+                                Some(if visual.wrap {
+                                    egui::TextWrapMode::Wrap
+                                } else {
+                                    egui::TextWrapMode::Truncate
+                                }),
+                                (col_w - 12.0).max(0.0),
+                                egui::FontSelection::from(egui::TextStyle::Button),
+                            );
+                            if visual.wrap && galley.rows.len() > 2 {
+                                // Up to 2 visible rows; the rest is clipped
+                                // away by the cell-rect clip below anyway.
+                                let galley_mut = std::sync::Arc::make_mut(&mut galley);
+                                galley_mut.rows.truncate(2);
+                                if let Some(last) = galley_mut.rows.last() {
+                                    galley_mut.rect.max.y = last.rect().max.y;
+                                }
+                            }
+                            let text_w = galley.size().x;
+                            let x = match align {
+                                CellAlign::Left => resp.rect.left() + 6.0,
+                                CellAlign::Center => resp.rect.center().x - text_w / 2.0,
+                                CellAlign::Right => resp.rect.right() - 6.0 - text_w,
+                            };
+                            let y = if visual.wrap {
+                                // A wrapped block taller than the fixed row
+                                // top-aligns (then clips) instead of
+                                // centering its overflow over neighbours.
+                                resp.rect.top() + ((CELL_H - galley.size().y) / 2.0).max(0.0)
+                            } else {
+                                resp.rect.center().y - galley.size().y / 2.0
+                            };
+                            if visual.wrap {
+                                ui.painter().with_clip_rect(resp.rect).galley(
+                                    egui::pos2(x, y),
+                                    galley,
+                                    egui::Color32::PLACEHOLDER,
+                                );
+                            } else {
+                                ui.painter().galley(
+                                    egui::pos2(x, y),
+                                    galley,
+                                    egui::Color32::PLACEHOLDER,
                                 );
                             }
-                        }
-                        let mut galley = egui::WidgetText::from(text).into_galley(
-                            ui,
-                            Some(if visual.wrap {
-                                egui::TextWrapMode::Wrap
-                            } else {
-                                egui::TextWrapMode::Truncate
-                            }),
-                            (col_w - 12.0).max(0.0),
-                            egui::FontSelection::from(egui::TextStyle::Button),
-                        );
-                        if visual.wrap && galley.rows.len() > 2 {
-                            // Up to 2 visible rows; the rest is clipped
-                            // away by the cell-rect clip below anyway.
-                            let galley_mut = std::sync::Arc::make_mut(&mut galley);
-                            galley_mut.rows.truncate(2);
-                            if let Some(last) = galley_mut.rows.last() {
-                                galley_mut.rect.max.y = last.rect().max.y;
+                            if visual.fill.is_some() && selected {
+                                ui.painter().rect_stroke(
+                                    resp.rect,
+                                    egui::CornerRadius::same(0),
+                                    egui::Stroke::new(
+                                        1.5_f32,
+                                        egui::Color32::from_rgb(70, 120, 200),
+                                    ),
+                                    egui::StrokeKind::Inside,
+                                );
                             }
-                        }
-                        let text_w = galley.size().x;
-                        let x = match align {
-                            CellAlign::Left => resp.rect.left() + 6.0,
-                            CellAlign::Center => resp.rect.center().x - text_w / 2.0,
-                            CellAlign::Right => resp.rect.right() - 6.0 - text_w,
-                        };
-                        let y = if visual.wrap {
-                            // A wrapped block taller than the fixed row
-                            // top-aligns (then clips) instead of
-                            // centering its overflow over neighbours.
-                            resp.rect.top() + ((CELL_H - galley.size().y) / 2.0).max(0.0)
-                        } else {
-                            resp.rect.center().y - galley.size().y / 2.0
-                        };
-                        if visual.wrap {
-                            ui.painter().with_clip_rect(resp.rect).galley(
-                                egui::pos2(x, y),
-                                galley,
-                                egui::Color32::PLACEHOLDER,
-                            );
-                        } else {
-                            ui.painter().galley(
-                                egui::pos2(x, y),
-                                galley,
-                                egui::Color32::PLACEHOLDER,
-                            );
-                        }
-                        if visual.fill.is_some() && selected {
-                            ui.painter().rect_stroke(
-                                resp.rect,
-                                egui::CornerRadius::same(0),
-                                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(70, 120, 200)),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        if resp.double_clicked() {
-                            let display = model.cell_edit_text(row, col);
-                            start_grid_edit(grid, row, col, display);
-                        } else if resp.clicked() {
-                            let shift = ui.input(|input| input.modifiers.shift);
-                            if shift {
-                                // Extend the range from the anchor
-                                // (last plain-clicked cell; fall back
-                                // to the previous selection).
-                                if grid.anchor.is_none() {
-                                    grid.anchor = grid.selected;
+                            if resp.double_clicked() {
+                                let display = model.cell_edit_text(row, col);
+                                start_grid_edit(grid, row, col, display);
+                            } else if resp.clicked() {
+                                let shift = ui.input(|input| input.modifiers.shift);
+                                if shift {
+                                    // Extend the range from the anchor
+                                    // (last plain-clicked cell; fall back
+                                    // to the previous selection).
+                                    if grid.anchor.is_none() {
+                                        grid.anchor = grid.selected;
+                                    }
+                                    grid.selected = Some((row, col));
+                                    grid.range_active = true;
+                                } else {
+                                    grid.select_single(row, col);
                                 }
-                                grid.selected = Some((row, col));
-                                grid.range_active = true;
-                            } else {
-                                grid.select_single(row, col);
                             }
                         }
                     }
-                }
-                ui.add_space(trailing_w);
-            });
-        }
-        ui.add_space(total_h - (CELL_H + row_range.end as f32 * CELL_H));
-        editor_focused
-    });
+                    ui.add_space(trailing_w);
+                });
+            }
+            ui.add_space(total_h - (CELL_H + row_range.end as f32 * CELL_H));
+            editor_focused
+        });
     output.inner
 }
 
@@ -9839,6 +10100,7 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     cache_order: VecDeque::new(),
                     pending,
                     failed_page: None,
+                    page_jump_draft: "1".to_string(),
                 }
             }
             Err(err) => ReaderState::Error {
@@ -12688,6 +12950,110 @@ fn fit_size(original: egui::Vec2, available: egui::Vec2) -> egui::Vec2 {
     original * scale
 }
 
+/// Default Reader window size for a `screen`-sized display: width
+/// is `clamp(screen_w * 0.68, 560, 980)` (spreadsheets:
+/// `min(screen_w * 0.88, 1180)`) and height is
+/// `clamp(screen_h * 0.78, 420, 760)`, never exceeding the screen
+/// minus 24px margins on each side. Pure helper behind the Reader
+/// window's `default_size` (first open only; the window stays
+/// freely resizable/movable afterwards).
+fn reader_window_size(screen: egui::Vec2, wide: bool) -> egui::Vec2 {
+    let screen = egui::vec2(
+        if screen.x.is_finite() && screen.x > 0.0 {
+            screen.x
+        } else {
+            800.0
+        },
+        if screen.y.is_finite() && screen.y > 0.0 {
+            screen.y
+        } else {
+            600.0
+        },
+    );
+    let max_w = (screen.x - 48.0).max(280.0);
+    let max_h = (screen.y - 48.0).max(280.0);
+    egui::vec2(
+        if wide {
+            (screen.x * 0.88).min(1180.0)
+        } else {
+            (screen.x * 0.68).clamp(560.0, 980.0)
+        }
+        .min(max_w),
+        (screen.y * 0.78).clamp(420.0, 760.0).min(max_h),
+    )
+}
+
+/// Top-left corner that centers a `size` window on a `screen`-sized
+/// display, clamped so the corner stays at least 12px from the
+/// screen edges. Pure helper behind the Reader window's
+/// `default_pos`. Non-finite/degenerate screens fall back to the
+/// same 800x600 the size helper uses.
+fn reader_window_pos(screen: egui::Vec2, size: egui::Vec2) -> egui::Pos2 {
+    let screen_x = if screen.x.is_finite() && screen.x > 0.0 {
+        screen.x
+    } else {
+        800.0
+    };
+    let screen_y = if screen.y.is_finite() && screen.y > 0.0 {
+        screen.y
+    } else {
+        600.0
+    };
+    let size_x = if size.x.is_finite() && size.x > 0.0 {
+        size.x
+    } else {
+        0.0
+    };
+    let size_y = if size.y.is_finite() && size.y > 0.0 {
+        size.y
+    } else {
+        0.0
+    };
+    egui::pos2(
+        ((screen_x - size_x) / 2.0).max(12.0),
+        ((screen_y - size_y) / 2.0).max(12.0),
+    )
+}
+
+/// PDF page display size: the page fitted into `available` (both
+/// axes), preserving aspect, upscaling by at most 1.5x for small
+/// pages. Non-finite/non-positive available axes (an unbounded
+/// scroll viewport) fall back to the page's own size on that axis,
+/// so the other axis alone drives the scale instead of producing
+/// an infinite size.
+fn pdf_page_fit_size(page: egui::Vec2, available: egui::Vec2) -> egui::Vec2 {
+    if page.x <= 0.0 || page.y <= 0.0 || !page.x.is_finite() || !page.y.is_finite() {
+        return egui::Vec2::ZERO;
+    }
+    let available = egui::vec2(
+        if available.x.is_finite() && available.x > 0.0 {
+            available.x
+        } else {
+            page.x
+        },
+        if available.y.is_finite() && available.y > 0.0 {
+            available.y
+        } else {
+            page.y
+        },
+    );
+    let scale = (available.x / page.x)
+        .min(available.y / page.y)
+        .min(1.5_f32);
+    page * scale
+}
+
+/// Parses a typed PDF page number, clamped into `1..=pages`.
+/// Non-numeric or empty input (and a page-less document) yields
+/// `None` (no jump).
+fn parse_pdf_page_jump(draft: &str, pages: u32) -> Option<u32> {
+    if pages == 0 {
+        return None;
+    }
+    let parsed: u32 = draft.trim().parse().ok()?;
+    Some(parsed.clamp(1, pages))
+}
+
 fn path_exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
@@ -13417,6 +13783,7 @@ mod tests {
             cache_order: VecDeque::new(),
             pending: HashSet::new(),
             failed_page: None,
+            page_jump_draft: "1".to_string(),
         };
         assert!(!reader_blocks_app_close(std::slice::from_ref(&pdf)));
         let error = ReaderState::Error {
@@ -13860,6 +14227,7 @@ mod tests {
             cache_order: VecDeque::new(),
             pending: HashSet::new(),
             failed_page: None,
+            page_jump_draft: "1".to_string(),
         };
         assert!(retarget_reader_path(
             &mut pdf,
@@ -14148,9 +14516,13 @@ mod tests {
                 egui::Color32::LIGHT_GRAY,
             )
         };
-        // Same 8px bucket (100/8=12, 103/8=12) hits; next bucket misses.
+        // Same 64px bucket (100/64=1, 103/64=1, 127/64=1) hits; the
+        // next bucket misses. A scrollbar-width shift (~16px) from
+        // 100px stays inside the bucket.
         assert_eq!(key(1, 100.0), key(1, 103.0));
-        assert_ne!(key(1, 100.0), key(1, 112.0));
+        assert_eq!(key(1, 100.0), key(1, 116.0));
+        assert_eq!(key(1, 100.0), key(1, 127.0));
+        assert_ne!(key(1, 100.0), key(1, 128.0));
         // A model-version bump always misses.
         assert_ne!(key(1, 100.0), key(2, 100.0));
         assert_eq!(docx_width_bucket(0.0), 0);
@@ -15394,6 +15766,78 @@ mod tests {
             fit_size(egui::Vec2::ZERO, egui::vec2(100.0, 100.0)),
             egui::Vec2::ZERO
         );
+    }
+
+    #[test]
+    fn reader_window_size_clamps_to_screen_and_centers() {
+        // Large screen: 68%/78% inside the 560..=980 / 420..=760 clamps.
+        let size = reader_window_size(egui::vec2(1920.0, 1080.0), false);
+        assert_eq!(size, egui::vec2(980.0, 760.0));
+        // Small screen: never exceeds the screen minus 24px margins.
+        let size = reader_window_size(egui::vec2(800.0, 600.0), false);
+        // 68% of 800 (544) is below the 560 floor, so the floor wins.
+        assert_eq!(size.x, 560.0);
+        assert_eq!(size.y, 600.0 * 0.78);
+        let size = reader_window_size(egui::vec2(640.0, 480.0), false);
+        assert!(size.x <= 640.0 - 48.0 && size.y <= 480.0 - 48.0);
+        // Centered position: pos + size/2 == screen center.
+        let pos = reader_window_pos(egui::vec2(640.0, 480.0), size);
+        assert_eq!(pos.x + size.x / 2.0, 320.0);
+        assert_eq!(pos.y + size.y / 2.0, 240.0);
+        assert!(pos.x >= 24.0 - f32::EPSILON && pos.y >= 24.0 - f32::EPSILON);
+        // Degenerate/oversized requests clamp the corner to >= 12px.
+        let pos = reader_window_pos(egui::vec2(640.0, 480.0), egui::vec2(900.0, 700.0));
+        assert_eq!(pos, egui::pos2(12.0, 12.0));
+        let pos = reader_window_pos(egui::Vec2::ZERO, egui::vec2(100.0, 100.0));
+        assert!(pos.x.is_finite() && pos.y.is_finite() && pos.x >= 12.0 && pos.y >= 12.0);
+        // Spreadsheet: wider formula, still margin-clamped.
+        let wide = reader_window_size(egui::vec2(1920.0, 1080.0), true);
+        assert_eq!(wide.x, 1180.0);
+        let wide_small = reader_window_size(egui::vec2(800.0, 600.0), true);
+        assert_eq!(wide_small.x, (800.0f32 * 0.88).min(800.0f32 - 48.0));
+        // Degenerate screen sizes fall back instead of NaN/negative.
+        let fallback = reader_window_size(egui::Vec2::ZERO, false);
+        assert!(fallback.x > 0.0 && fallback.y > 0.0);
+        assert!(fallback.x.is_finite() && fallback.y.is_finite());
+    }
+
+    #[test]
+    fn pdf_page_fit_size_handles_unbounded_axes() {
+        let page = egui::vec2(595.0, 842.0);
+        // Both axes bounded: the whole page fits (height-driven).
+        assert_eq!(
+            pdf_page_fit_size(page, egui::vec2(700.0, 400.0)),
+            fit_size(page, egui::vec2(700.0, 400.0))
+        );
+        // Unbounded height: width drives the scale (aspect preserved).
+        let fitted = pdf_page_fit_size(page, egui::vec2(700.0, f32::INFINITY));
+        assert_eq!(fitted, page * (700.0 / page.x).min(1.0));
+        // Both unbounded: natural page size, never infinite.
+        assert_eq!(
+            pdf_page_fit_size(page, egui::vec2(f32::INFINITY, f32::INFINITY)),
+            page
+        );
+        // Upscaling a small page is capped at 1.5x.
+        assert_eq!(
+            pdf_page_fit_size(egui::vec2(100.0, 200.0), egui::vec2(2_000.0, 2_000.0)),
+            egui::vec2(150.0, 300.0)
+        );
+        assert_eq!(
+            pdf_page_fit_size(egui::Vec2::ZERO, egui::vec2(700.0, 400.0)),
+            egui::Vec2::ZERO
+        );
+    }
+
+    #[test]
+    fn parse_pdf_page_jump_clamps_and_rejects_junk() {
+        assert_eq!(parse_pdf_page_jump("3", 10), Some(3));
+        assert_eq!(parse_pdf_page_jump(" 7 ", 10), Some(7));
+        assert_eq!(parse_pdf_page_jump("999", 10), Some(10));
+        assert_eq!(parse_pdf_page_jump("0", 10), Some(1));
+        assert_eq!(parse_pdf_page_jump("", 10), None);
+        assert_eq!(parse_pdf_page_jump("abc", 10), None);
+        assert_eq!(parse_pdf_page_jump("2.5", 10), None);
+        assert_eq!(parse_pdf_page_jump("3", 0), None);
     }
 
     #[test]
