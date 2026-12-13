@@ -14,6 +14,7 @@ pub enum ReaderKind {
     Xlsx,
     Csv,
     Mermaid,
+    Archive,
     Unsupported,
 }
 
@@ -34,11 +35,32 @@ const TEXT_EXTENSIONS: &[&str] = &[
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp"];
 
 /// Classify by lower-cased extension; extensionless files are sniffed as text.
+/// Archives win over the extension fallthroughs (`archive::archive_kind`:
+/// `.zip`/`.tar`/`.tar.gz`/`.tgz`, plus zip magic): a plain `.gz` is not
+/// `TarGz`, so there is no conflict with the text/unsupported arms below.
+/// The archive check (whose magic sniff opens the file) is skipped for
+/// extensions a later arm already claims — `classify` runs per grid cell
+/// per frame, so it must stay IO-free for ordinary files; this mirrors
+/// `archive_kind`'s own "magic only for unrecognized extensions" rule.
 pub fn classify(path: &Path) -> ReaderKind {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase());
+    let claimed = match extension.as_deref() {
+        Some(ext) => {
+            TEXT_EXTENSIONS.contains(&ext)
+                || IMAGE_EXTENSIONS.contains(&ext)
+                || matches!(
+                    ext,
+                    "pdf" | "docx" | "xlsx" | "csv" | "tsv" | "mmd" | "mermaid"
+                )
+        }
+        None => false,
+    };
+    if !claimed && crate::archive::archive_kind(path).is_some() {
+        return ReaderKind::Archive;
+    }
 
     match extension.as_deref() {
         Some(ext) if TEXT_EXTENSIONS.contains(&ext) => ReaderKind::Text,
@@ -200,7 +222,10 @@ mod tests {
         assert_eq!(classify(Path::new("A.TXT")), ReaderKind::Text);
         assert_eq!(classify(Path::new("x.PDF")), ReaderKind::Pdf);
         assert_eq!(classify(Path::new("p.Png")), ReaderKind::Image);
-        assert_eq!(classify(Path::new("a.zip")), ReaderKind::Unsupported);
+        assert_eq!(classify(Path::new("a.zip")), ReaderKind::Archive);
+        assert_eq!(classify(Path::new("a.tar.gz")), ReaderKind::Archive);
+        assert_eq!(classify(Path::new("a.tgz")), ReaderKind::Archive);
+        assert_eq!(classify(Path::new("a.tar")), ReaderKind::Archive);
         assert_eq!(classify(Path::new("d.DOCX")), ReaderKind::Docx);
         assert_eq!(classify(Path::new("s.Xlsx")), ReaderKind::Xlsx);
         assert_eq!(classify(Path::new("t.CSV")), ReaderKind::Csv);
