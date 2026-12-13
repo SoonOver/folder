@@ -39,9 +39,10 @@
 //! step run piped exactly as in [`start`]; only the FINAL step runs
 //! under a pseudo-terminal (merged stdout+stderr stream, emitted as
 //! [`OutStream::Stdout`] lines — the stream distinction is lost under
-//! a PTY). A 1-step plan's single step is the PTY step. PTY stdin is
-//! still line-oriented: `write_stdin` appends `\n` exactly as piped
-//! mode (raw-mode TUIs need per-keystroke writes — a future API).
+//! a PTY). A 1-step plan's single step is the PTY step. PTY stdin
+//! offers both the line-oriented `write_stdin` (appends `\n`, exactly
+//! as piped mode) and the raw-byte `write_raw` for per-keystroke
+//! forwarding to raw-mode TUIs (bytes verbatim, no newline).
 //! `close_stdin` on a PTY handle writes the cooked-mode VEOF byte
 //! (0x04, Ctrl-D, no newline), which gives the reader EOF on a
 //! canonical-mode line discipline, and takes the writer slot so later
@@ -381,9 +382,9 @@ pub fn plan_for(path: &Path) -> Option<RunPlan> {
 }
 
 /// Stdin side of a running step: a pipe for piped steps, or the PTY
-/// master writer for the PTY step. Both accept line+`\n` writes;
-/// they differ only in `close_stdin` semantics (see
-/// [`RunHandle::close_stdin`]).
+/// master writer for the PTY step. Both accept line+`\n` writes
+/// (`write_stdin`) and verbatim raw bytes (`write_raw`); they differ
+/// only in `close_stdin` semantics (see [`RunHandle::close_stdin`]).
 enum StdinWriter {
     Pipe(ChildStdin),
     Pty(Box<dyn Write + Send>),
@@ -550,9 +551,45 @@ impl RunHandle {
             .map_err(|e| format!("failed to write to program stdin: {e}"))
     }
 
+    /// Write raw bytes verbatim to the running child's stdin: no
+    /// newline is appended and no translation is done — one
+    /// `write_all` of the full slice plus a flush, under the
+    /// stdin-slot lock. Mode-agnostic at the byte level: on a PTY
+    /// handle the bytes go to the PTY master writer (for forwarding
+    /// individual keystrokes / escape sequences to a raw-mode TUI);
+    /// on a piped handle they go to `ChildStdin` as-is (line
+    /// discipline is then the caller's choice). [`Self::write_stdin`]
+    /// remains the line-oriented API.
+    ///
+    /// An empty slice writes nothing and returns `Ok(())` — provided
+    /// the stdin slot is still present: the slot is checked first, so
+    /// after finish/`close_stdin` even an empty write returns
+    /// `Err("program is not running")` like any other write. After
+    /// [`Self::close_stdin`] in either mode (pipe slot dropped, or PTY
+    /// VEOF sent and writer slot taken) `write_raw` always Errs.
+    /// IO errors (broken pipe, PTY EIO after exit) map to `Err` with
+    /// context, never panic. Lock discipline matches `write_stdin`:
+    /// only the stdin slot is locked, only for write+flush.
+    pub fn write_raw(&self, bytes: &[u8]) -> Result<(), String> {
+        let mut guard = match self.stdin.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(stdin) = guard.as_mut() else {
+            return Err("program is not running".to_string());
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        stdin
+            .write_all(bytes)
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("failed to write to program stdin: {e}"))
+    }
+
     /// Close the child's stdin (the child sees EOF). Takes the
     /// stdin handle out of the shared slot and drops it; subsequent
-    /// [`Self::write_stdin`] calls return
+    /// [`Self::write_stdin`] and [`Self::write_raw`] calls return
     /// `Err("program is not running")`. Harmless no-op when no stdin
     /// slot is present (e.g. after the run already finished). The
     /// manager thread also clears the slot at the end of each step,
@@ -1311,6 +1348,24 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => panic!("write_stdin({:?}) failed: {}", line, e),
+            }
+        }
+    }
+
+    /// Retry the first raw write on "not running" (spawn window),
+    /// bounded like [`write_stdin_ready`].
+    fn write_raw_ready(handle: &RunHandle, bytes: &[u8]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match handle.write_raw(bytes) {
+                Ok(()) => return,
+                Err(e) if e.contains("not running") => {
+                    if Instant::now() > deadline {
+                        panic!("write_raw({:?}) stayed not-running: {}", bytes, e);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("write_raw({:?}) failed: {}", bytes, e),
             }
         }
     }
@@ -2091,6 +2146,195 @@ mod tests {
             events
         );
         wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pty_raw_keystrokes_echo_hex() {
+        if !python_available() {
+            eprintln!("SKIP pty_raw_keystrokes_echo_hex: no python3/python");
+            return;
+        }
+        // Skip-guard: tty module is stdlib on Linux; if it somehow is
+        // missing, the script exits with a noraw line and we skip.
+        let dir = temp_dir("pty-raw");
+        let path = dir.join("raw_echo.py");
+        write_file(
+            &path,
+            r#"import sys
+try:
+    import tty
+    tty.setraw(sys.stdin.fileno())
+except Exception as e:
+    print("noraw:" + str(e), flush=True)
+    sys.exit(2)
+print("ready-raw", flush=True)
+while True:
+    b = sys.stdin.buffer.read(1)
+    if not b:
+        break
+    sys.stdout.write("byte:" + b.hex() + "\n")
+    sys.stdout.flush()
+    if b == b"\x04":
+        break
+"#,
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start_pty(&plan, &path, 80, 24).expect("pty start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(5),
+            "ready-raw or noraw line",
+            |e| {
+                matches!(e, RunEvent::Line(OutStream::Stdout, s)
+                    if s.contains("ready-raw") || s.contains("noraw:"))
+            },
+        );
+        if stdout_lines(&events).iter().any(|l| l.contains("noraw:")) {
+            handle.stop();
+            collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(5));
+            eprintln!("SKIP pty_raw_keystrokes_echo_hex: tty.setraw unavailable");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        // Empty slice on a running PTY handle: documented Ok no-op.
+        handle
+            .write_raw(b"")
+            .expect("empty write_raw on running PTY must be Ok no-op");
+        let cases: Vec<(&[u8], Vec<&str>)> = vec![
+            (b"a", vec!["byte:61"]),
+            (b"\x7f", vec!["byte:7f"]),
+            (b"\x1b[A", vec!["byte:1b", "byte:5b", "byte:41"]),
+        ];
+        for (bytes, expected) in cases {
+            handle
+                .write_raw(bytes)
+                .unwrap_or_else(|e| panic!("write_raw({bytes:?}) failed: {e}"));
+            for want in expected {
+                wait_for_event(
+                    &handle.rx,
+                    &mut events,
+                    Duration::from_secs(5),
+                    "raw byte echo",
+                    |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s.contains(want)),
+                );
+            }
+        }
+        // Raw 0x04 is just a byte in raw mode; the script exits on it.
+        handle.write_raw(b"\x04").expect("write raw EOF byte");
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(5));
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn piped_raw_no_implicit_newline() {
+        if !python_available() {
+            eprintln!("SKIP piped_raw_no_implicit_newline: no python3/python");
+            return;
+        }
+        let dir = temp_dir("piped-raw");
+        let path = dir.join("line_echo.py");
+        write_file(
+            &path,
+            "import sys\nprint('ready', flush=True)\nfor line in sys.stdin:\n    print('got:' + line.rstrip('\\n'), flush=True)\nprint('done', flush=True)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start(&plan, &path).expect("start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(5),
+            "ready line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s == "ready"),
+        );
+        write_raw_ready(&handle, b"abc");
+        // No implicit newline: the line-reading script must not emit
+        // anything until the newline arrives.
+        match handle.rx.recv_timeout(Duration::from_millis(400)) {
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            other => panic!(
+                "expected no output before newline, got {:?} (events so far {:?})",
+                other, events
+            ),
+        }
+        handle.write_raw(b"\n").expect("write_raw newline");
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(5),
+            "got:abc line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s == "got:abc"),
+        );
+        handle.close_stdin();
+        let after_close = handle.write_raw(b"x");
+        assert!(
+            after_close.is_err(),
+            "write_raw after close_stdin must Err, got {:?}",
+            after_close
+        );
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(5));
+        let lines = stdout_lines(&events);
+        assert!(
+            lines.contains(&"done"),
+            "lines={:?} events={:?}",
+            lines,
+            events
+        );
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_raw_after_finish_err_and_empty_running_pty_ok() {
+        if !python_available() {
+            eprintln!("SKIP write_raw_after_finish_err...: no python3/python");
+            return;
+        }
+        let dir = temp_dir("raw-after-finish");
+        let path = dir.join("sleeper.py");
+        write_file(
+            &path,
+            "import time\nprint('ready', flush=True)\ntime.sleep(60)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start_pty(&plan, &path, 80, 24).expect("pty start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(5),
+            "ready line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s == "ready"),
+        );
+        // Documented choice: empty slice on a RUNNING handle is Ok no-op.
+        handle
+            .write_raw(b"")
+            .expect("empty write_raw on running PTY must be Ok");
+        handle.stop();
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(5));
+        wait_not_running(&handle);
+        let err = handle
+            .write_raw(b"x")
+            .expect_err("write_raw after finish must Err");
+        assert!(
+            err.contains("not running"),
+            "err should say not running, got {:?}",
+            err
+        );
+        // Slot-first precedence (documented): empty after finish also Err.
+        let empty_err = handle
+            .write_raw(b"")
+            .expect_err("empty write_raw after finish must Err (slot-first)");
+        assert!(empty_err.contains("not running"), "err={:?}", empty_err);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
