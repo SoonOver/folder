@@ -4,30 +4,41 @@
 //! `word/document.xml`; every other zip entry is preserved unchanged. An
 //! unchanged paragraph is copied through verbatim, events untouched.
 //!
-//! Run-level preservation for changed paragraphs (heuristic, based on the
-//! edited text `new` vs the original text `old`): a format-only edit
-//! (`new == old`) keeps every run and its text, touching only the first
-//! run's `w:rPr` and the `w:pPr`; a pure append (`new` starts with `old`)
-//! keeps all runs and appends the suffix to the last run's last `w:t`
-//! (creating one if that run has none, or a synthesized run if the
-//! paragraph has no runs at all); a pure prepend (`new` ends with `old`)
-//! keeps all runs and prepends the prefix to the first run's first `w:t`.
-//! Joining (merging into that `w:t`) happens only when the target `w:t`
-//! is at the run's textual boundary — no `w:t`/`w:br`/`w:cr`/`w:tab`
-//! after it (append) or before it besides the `w:rPr` (prepend). Otherwise
-//! (e.g. a run ending `<w:t>a</w:t><w:br/>`, appending "b") the segmented
-//! chunk is inserted as new `w:t`/`w:br`/`w:tab` content at the run end
-//! (append) or immediately after the `w:rPr` (prepend), so text never
-//! lands on the wrong side of an existing break. `\n`/`\t`/`\r` in an
-//! appended/prepended chunk are segmented into `w:br`/`w:tab` elements
-//! at the join boundary. Any other (arbitrary)
-//! edit collapses the paragraph into its first run with synthesized text
-//! (the historical behavior, which may drop hyperlink/textbox wrappers
-//! and other non-run content outside `w:pPr` and the first run).
-//! Formatting from the model always targets the FIRST run's `w:rPr`
-//! (whole-paragraph formatting = first run); later runs keep their own
-//! formatting, which the derived model does not represent — the known
-//! limit of the pure append/prepend/format-only modes.
+//! Run-level preservation for changed paragraphs (localized edit
+//! mapping, based on the edited text `new` vs the original text `old`):
+//! the longest common character prefix/suffix between `old` and `new`
+//! (suffix shrunk so prefix+suffix never overlap) delimits the old
+//! middle segment that actually changed. Runs fully before the prefix
+//! or fully after the suffix pass through verbatim. Runs overlapping
+//! the old middle are rebuilt around the new middle segment: the first
+//! overlapped run keeps its head fragment (chars before the prefix),
+//! the last keeps its tail fragment (chars after the old middle), runs
+//! in between are emptied but keep their element and `w:rPr`. A pure
+//! insertion (empty old middle) lands in exactly one run — at the
+//! paragraph start the first run, at the end the last run, at a run
+//! boundary the following run, otherwise the run containing the point
+//! (splitting its `w:t` there) — so pure append/prepend fall out as
+//! the end/start subcases. Joining (merging into a boundary `w:t`)
+//! happens only when that `w:t` is at the run's textual boundary — no
+//! `w:t`/`w:br`/`w:cr`/`w:tab` after it (append) or before it besides
+//! the `w:rPr` (prepend). Otherwise (e.g. a run ending
+//! `<w:t>a</w:t><w:br/>`, appending "b") the segmented chunk is inserted
+//! as new `w:t`/`w:br`/`w:tab` content at the run end (append) or
+//! immediately after the `w:rPr` (prepend), so text never lands on the
+//! wrong side of an existing break. `\n`/`\t`/`\r` in inserted text are
+//! segmented into `w:br`/`w:tab` elements. A format-only edit
+//! (`new == old`) keeps every run verbatim. An empty original text
+//! keeps the historical synthesized-run/append behavior, as does text
+//! living outside any run (unmappable spans). Limitation: inside a
+//! *rebuilt* (overlapped) run the content is re-emitted as
+//! head/new-middle/tail text and non-`w:rPr` non-text children are
+//! dropped (the historical collapse convention), so an overlapped
+//! run's internal `w:br`/`w:tab` structure is re-segmented from the
+//! plain head/tail strings rather than preserved event-for-event;
+//! untouched runs are never rebuilt. Formatting from the model always
+//! targets the FIRST run's `w:rPr` (whole-paragraph formatting = first
+//! run); later runs keep their own formatting, which the derived model
+//! does not represent.
 //!
 //! Inserted modelled elements (`w:rFonts`/`w:b`/`w:i`/`w:sz`/`w:szCs`/
 //! `w:u` in `w:rPr`; `w:pStyle`/`w:jc` in `w:pPr`) are emitted at their
@@ -1470,17 +1481,19 @@ fn after_rpr_pos(inner: &[Ev], span: (usize, usize)) -> usize {
 }
 
 fn apply_append(inner: &mut Vec<Ev>, suffix: &str) {
-    let Some(mut span) = find_last_run_span(inner) else {
-        return;
-    };
+    if let Some(span) = find_last_run_span(inner) {
+        apply_append_to_run(inner, span, suffix);
+    }
+}
+
+/// Append `suffix` to the run at `span_in` (indices into `inner`).
+fn apply_append_to_run(inner: &mut Vec<Ev>, span_in: (usize, usize), suffix: &str) {
+    let mut span = span_in;
     if span.0 == span.1 {
-        // Empty last run: expand it (its own formatting is untouched).
+        // Empty run: expand it (its own formatting is untouched).
         let attrs = inner[span.0].attrs.clone();
         inner.splice(span.0..=span.1, [gen_start("w:r", &attrs), gen_end("w:r")]);
-        let Some(s) = find_last_run_span(inner) else {
-            return;
-        };
-        span = s;
+        span = (span.0, span.0 + 1);
     }
     let tokens = tokenize(suffix);
     let ts = find_ts_in_run(inner, span);
@@ -1541,22 +1554,19 @@ fn apply_append(inner: &mut Vec<Ev>, suffix: &str) {
     }
 }
 
-fn apply_prepend(inner: &mut Vec<Ev>, prefix: &str) {
-    let Some(mut span) = find_run_span(inner) else {
-        return;
-    };
+/// Prepend `prefix` to the run at `span_in` (indices into `inner`).
+fn apply_prepend_to_run(inner: &mut Vec<Ev>, span_in: (usize, usize), prefix: &str) {
+    let mut span = span_in;
     if span.0 == span.1 {
-        // Empty first run: expand it (mirrors apply_append's empty-run
+        // Empty run: expand it (mirrors apply_append_to_run's empty-run
         // handling) so no code below slices an empty inner range. Via
-        // process_paragraph this is currently unreachable (empty first
-        // runs are expanded by transform_first_run_rpr beforehand), but
-        // the guard keeps apply_prepend safe standalone.
+        // process_paragraph the first-run case is currently unreachable
+        // (empty first runs are expanded by transform_first_run_rpr
+        // beforehand), but the guard keeps this safe standalone and
+        // covers empty non-first target runs.
         let attrs = inner[span.0].attrs.clone();
         inner.splice(span.0..=span.1, [gen_start("w:r", &attrs), gen_end("w:r")]);
-        let Some(s) = find_run_span(inner) else {
-            return;
-        };
-        span = s;
+        span = (span.0, span.0 + 1);
     }
     let tokens = tokenize(prefix);
     let ts = find_ts_in_run(inner, span);
@@ -1619,25 +1629,92 @@ fn apply_prepend(inner: &mut Vec<Ev>, prefix: &str) {
     }
 }
 
-#[derive(PartialEq)]
-enum EditMode {
-    FmtOnly,
-    Append(String),
-    Prepend(String),
-    Arbitrary,
+/// All run spans (start, end inclusive) in document order, including
+/// runs inside hyperlink/textbox wrappers; a run nested inside another
+/// run folds into the outer span (mirrors the loader's text folding).
+fn find_all_run_spans(evs: &[Ev]) -> Vec<(usize, usize)> {
+    let mut out: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < evs.len() {
+        if evs[i].name == "w:r" && matches!(evs[i].kind, EvKind::Start | EvKind::Empty) {
+            let end = if evs[i].kind == EvKind::Empty {
+                i
+            } else {
+                span_end(evs, i)
+            };
+            out.push((i, end));
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
-/// Collapse a run's events to modelled rPr + edited text (arbitrary edits).
-fn collapse_run(run_evs: Vec<Ev>, edited: &DocxParagraph) -> Vec<Ev> {
-    let transformed = transform_first_run_rpr(run_evs, edited);
-    if transformed.len() == 1 {
-        // Unreachable (transform expands), kept for safety.
-        return transformed;
+/// Decode a buffered text event's raw bytes (entities resolved, CDATA
+/// unwrapped) to the characters the loader would have derived.
+fn decode_ev_text(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    if let Some(rest) = s.strip_prefix("<![CDATA[") {
+        if let Some(inner) = rest.strip_suffix("]]>") {
+            return inner.to_string();
+        }
     }
-    // transformed: start, [rPr...], rest..., end. Rebuild content from
-    // the transformed rPr (if any) plus the edited text.
-    let items = parse_items(&transformed[1..transformed.len() - 1]);
-    let mut out = vec![transformed[0].clone()];
+    match quick_xml::escape::unescape(&s) {
+        Ok(v) => v.into_owned(),
+        Err(_) => s.into_owned(),
+    }
+}
+
+/// The paragraph text a run contributes, mirroring the loader:
+/// `w:t` text as-is, `w:br`/`w:cr` as `\n`, `w:tab` as `\t`.
+fn run_text(evs: &[Ev], span: (usize, usize)) -> String {
+    let mut out = String::new();
+    let mut in_t = 0usize;
+    for ev in &evs[span.0..=span.1] {
+        match ev.name.as_str() {
+            "w:t" => match ev.kind {
+                EvKind::Start => in_t += 1,
+                EvKind::End => in_t = in_t.saturating_sub(1),
+                _ => {}
+            },
+            "w:br" | "w:cr" if matches!(ev.kind, EvKind::Start | EvKind::Empty) => out.push('\n'),
+            "w:tab" if matches!(ev.kind, EvKind::Start | EvKind::Empty) => out.push('\t'),
+            _ if in_t > 0 && ev.kind == EvKind::Other => out.push_str(&decode_ev_text(&ev.raw)),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Longest common prefix/suffix lengths (chars) with no overlap:
+/// prefix+suffix never exceeds the shorter text.
+fn common_prefix_suffix(old: &[char], new: &[char]) -> (usize, usize) {
+    let min_len = old.len().min(new.len());
+    let mut prefix = 0;
+    while prefix < min_len && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < min_len - prefix && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    (prefix, suffix)
+}
+
+/// Rebuild a run as its element + first `w:rPr` (verbatim) + `text`
+/// segmented into `w:t`/`w:br`/`w:tab`. Other (non-text) children are
+/// dropped — the historical collapse convention for touched runs.
+fn rebuild_run_with_text(run_evs: &[Ev], text: &str) -> Vec<Ev> {
+    if run_evs.len() == 1 {
+        // Empty <w:r/>: expand it.
+        let mut out = vec![gen_start("w:r", &run_evs[0].attrs)];
+        out.extend(text_evs(text));
+        out.push(gen_end("w:r"));
+        return out;
+    }
+    let items = parse_items(&run_evs[1..run_evs.len() - 1]);
+    let mut out = vec![run_evs[0].clone()];
     for item in items {
         if matches!(&item, Item::Elem { name, .. } if name == "w:rPr") {
             if let Item::Elem { evs, .. } = item {
@@ -1646,9 +1723,199 @@ fn collapse_run(run_evs: Vec<Ev>, edited: &DocxParagraph) -> Vec<Ev> {
             break;
         }
     }
-    out.extend(text_evs(&edited.text));
-    out.push(gen_end("w:r"));
+    out.extend(text_evs(text));
+    out.push(run_evs[run_evs.len() - 1].clone());
     out
+}
+
+/// Insert `inserted` at char `offset` inside a run: split the `w:t`
+/// containing the point (re-emitting it as head+inserted+tail), or
+/// splice the segmented insertion between text-bearing elements.
+fn apply_insert_into_run(inner: &mut Vec<Ev>, span: (usize, usize), offset: usize, inserted: &str) {
+    let ts = find_ts_in_run(inner, span);
+    let mut off = 0usize;
+    let mut infos: Vec<(usize, usize, bool, usize, String)> = Vec::new();
+    for &(ts_start, ts_end, ts_empty) in &ts {
+        let content = if ts_empty {
+            String::new()
+        } else {
+            let mut s = String::new();
+            for ev in &inner[ts_start + 1..ts_end] {
+                if ev.kind == EvKind::Other {
+                    s.push_str(&decode_ev_text(&ev.raw));
+                }
+            }
+            s
+        };
+        let len = content.chars().count();
+        infos.push((ts_start, ts_end, ts_empty, off, content));
+        off += len;
+    }
+    for (ts_start, ts_end, ts_empty, start_off, content) in &infos {
+        let len = content.chars().count();
+        if !ts_empty && offset >= *start_off && offset <= start_off + len {
+            let local = offset - start_off;
+            let chars: Vec<char> = content.chars().collect();
+            let mut combined: String = chars[..local].iter().collect();
+            combined.push_str(inserted);
+            combined.extend(&chars[local..]);
+            inner.splice(*ts_start..=*ts_end, text_evs(&combined));
+            return;
+        }
+    }
+    // Insertion point sits between text-bearing elements: splice the
+    // segmented text before the first element starting at/after it.
+    let seg = segment_evs(&tokenize(inserted));
+    let mut off = 0usize;
+    let mut i = span.0 + 1;
+    while i < span.1 {
+        let ev = inner[i].clone();
+        if ev.name == "w:rPr" && ev.kind == EvKind::Start {
+            i = span_end(inner, i) + 1;
+            continue;
+        }
+        if ev.name == "w:t" && matches!(ev.kind, EvKind::Start | EvKind::Empty) {
+            if off >= offset {
+                inner.splice(i..i, seg);
+                return;
+            }
+            if ev.kind == EvKind::Empty {
+                i += 1;
+            } else {
+                let end = span_end(inner, i);
+                let len: usize = inner[i + 1..end]
+                    .iter()
+                    .filter(|e| e.kind == EvKind::Other)
+                    .map(|e| decode_ev_text(&e.raw).chars().count())
+                    .sum();
+                off += len;
+                i = end + 1;
+            }
+            continue;
+        }
+        if matches!(ev.kind, EvKind::Start | EvKind::Empty)
+            && matches!(ev.name.as_str(), "w:br" | "w:cr" | "w:tab")
+        {
+            if off >= offset {
+                inner.splice(i..i, seg);
+                return;
+            }
+            off += 1;
+        }
+        i += 1;
+    }
+    inner.splice(span.1..span.1, seg);
+}
+
+/// Localized edit mapping (see module docs): apply the
+/// prefix/suffix-delimited text change to `inner` (paragraph events
+/// after the pPr transform and the first run's rPr transform),
+/// rebuilding only runs overlapped by the old middle segment.
+fn apply_localized_edit(inner: &mut Vec<Ev>, old_text: &str, new_text: &str) {
+    let old_chars: Vec<char> = old_text.chars().collect();
+    let new_chars: Vec<char> = new_text.chars().collect();
+    let (prefix_len, suffix_len) = common_prefix_suffix(&old_chars, &new_chars);
+    let old_mid_start = prefix_len;
+    let old_mid_end = old_chars.len() - suffix_len;
+    let new_mid: String = new_chars[prefix_len..new_chars.len() - suffix_len]
+        .iter()
+        .collect();
+
+    let spans = find_all_run_spans(inner);
+    if spans.is_empty() {
+        return;
+    }
+    let texts: Vec<String> = spans.iter().map(|&s| run_text(inner, s)).collect();
+    let starts: Vec<usize> = {
+        let mut v = Vec::with_capacity(spans.len());
+        let mut acc = 0usize;
+        for t in &texts {
+            v.push(acc);
+            acc += t.chars().count();
+        }
+        v
+    };
+
+    let collapse_all = |inner: &mut Vec<Ev>| {
+        for (idx, &(s, e)) in spans.iter().enumerate().rev() {
+            let rebuilt =
+                rebuild_run_with_text(&inner[s..=e], if idx == 0 { new_text } else { "" });
+            inner.splice(s..=e, rebuilt);
+        }
+    };
+
+    // Text living outside any run (or decoding drift) cannot be mapped
+    // run-by-run: keep the historical whole-paragraph collapse.
+    if starts[spans.len() - 1] + texts[texts.len() - 1].chars().count() != old_chars.len() {
+        collapse_all(inner);
+        return;
+    }
+
+    if old_mid_start == old_mid_end {
+        // Pure insertion at prefix_len: land in exactly one run.
+        if new_mid.is_empty() {
+            return;
+        }
+        let run_len = |i: usize| texts[i].chars().count();
+        let target = if prefix_len == 0 {
+            0
+        } else if prefix_len == old_chars.len() {
+            spans.len() - 1
+        } else if let Some(i) = (0..spans.len())
+            .find(|&i| starts[i] == prefix_len && starts[i] + run_len(i) > prefix_len)
+        {
+            i // run boundary: the following run
+        } else if let Some(i) = (0..spans.len())
+            .find(|&i| starts[i] < prefix_len && prefix_len < starts[i] + run_len(i))
+        {
+            i // strictly inside a run
+        } else {
+            spans.len() - 1
+        };
+        let span = spans[target];
+        let k = prefix_len - starts[target];
+        if k == 0 {
+            apply_prepend_to_run(inner, span, &new_mid);
+        } else if k >= run_len(target) {
+            apply_append_to_run(inner, span, &new_mid);
+        } else {
+            apply_insert_into_run(inner, span, k, &new_mid);
+        }
+        return;
+    }
+
+    // Replacement/deletion: rebuild overlapped runs (reverse order so
+    // earlier spans stay valid). First keeps its head, last its tail.
+    let overlapped: Vec<usize> = (0..spans.len())
+        .filter(|&i| starts[i] < old_mid_end && starts[i] + run_len_of(&texts, i) > old_mid_start)
+        .collect();
+    if overlapped.is_empty() {
+        collapse_all(inner);
+        return;
+    }
+    let first = overlapped[0];
+    let last = overlapped[overlapped.len() - 1];
+    for &i in overlapped.iter().rev() {
+        let run_chars: Vec<char> = texts[i].chars().collect();
+        let run_end = starts[i] + run_chars.len();
+        let mut text_new = String::new();
+        if i == first && starts[i] < prefix_len {
+            text_new.extend(&run_chars[..prefix_len - starts[i]]);
+        }
+        if i == first {
+            text_new.push_str(&new_mid);
+        }
+        if i == last && run_end > old_mid_end {
+            text_new.extend(&run_chars[old_mid_end - starts[i]..]);
+        }
+        let span = spans[i];
+        let rebuilt = rebuild_run_with_text(&inner[span.0..=span.1], &text_new);
+        inner.splice(span.0..=span.1, rebuilt);
+    }
+}
+
+fn run_len_of(texts: &[String], i: usize) -> usize {
+    texts[i].chars().count()
 }
 
 fn process_paragraph(buf: Vec<Ev>, edited: &DocxParagraph, orig: &DocxParagraph) -> Vec<u8> {
@@ -1678,56 +1945,31 @@ fn process_paragraph(buf: Vec<Ev>, edited: &DocxParagraph, orig: &DocxParagraph)
         return concat(&out);
     }
     let inner: Vec<Ev> = buf[1..buf.len() - 1].to_vec();
-    let mode = if edited.text == orig.text {
-        EditMode::FmtOnly
-    } else if let Some(suffix) = edited.text.strip_prefix(&orig.text) {
-        EditMode::Append(suffix.to_string())
-    } else if let Some(prefix) = edited.text.strip_suffix(&orig.text) {
-        EditMode::Prepend(prefix.to_string())
-    } else {
-        EditMode::Arbitrary
-    };
 
-    let new_inner: Vec<Ev> = match &mode {
-        EditMode::Arbitrary => {
-            let items = transform_ppr_in_items(parse_items(&inner), edited, orig);
-            let ppr_evs: Vec<Ev> = items
-                .iter()
-                .find_map(|it| match it {
-                    Item::Elem { name, evs } if name == "w:pPr" => Some(evs.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-            let flat = flatten_items(items);
-            let run_evs = match find_run_span(&flat) {
-                Some(span) => collapse_run(flat[span.0..=span.1].to_vec(), edited),
-                None => build_run_evs(edited),
-            };
-            let mut v = ppr_evs;
-            v.extend(run_evs);
-            v
-        }
-        EditMode::FmtOnly | EditMode::Append(_) | EditMode::Prepend(_) => {
-            let items = transform_ppr_in_items(parse_items(&inner), edited, orig);
-            let mut inner = flatten_items(items);
-            match find_run_span(&inner) {
-                Some(span) => {
-                    let run_evs = inner[span.0..=span.1].to_vec();
-                    let new_run = transform_first_run_rpr(run_evs, edited);
-                    inner.splice(span.0..=span.1, new_run);
-                    match &mode {
-                        EditMode::Append(suffix) => apply_append(&mut inner, suffix),
-                        EditMode::Prepend(prefix) => apply_prepend(&mut inner, prefix),
-                        _ => {}
-                    }
-                }
-                None => {
-                    // No runs to preserve: synthesized run as before.
-                    inner.extend(build_run_evs(edited));
+    let new_inner: Vec<Ev> = {
+        let items = transform_ppr_in_items(parse_items(&inner), edited, orig);
+        let mut inner = flatten_items(items);
+        match find_run_span(&inner) {
+            Some(span) => {
+                let run_evs = inner[span.0..=span.1].to_vec();
+                let new_run = transform_first_run_rpr(run_evs, edited);
+                inner.splice(span.0..=span.1, new_run);
+                if edited.text == orig.text {
+                    // Format-only: runs verbatim, rPr/pPr already applied.
+                } else if orig.text.is_empty() {
+                    // Empty original: historical append behavior (whole
+                    // edited text is the suffix into the last run).
+                    apply_append(&mut inner, &edited.text);
+                } else {
+                    apply_localized_edit(&mut inner, &orig.text, &edited.text);
                 }
             }
-            inner
+            None => {
+                // No runs to preserve: synthesized run as before.
+                inner.extend(build_run_evs(edited));
+            }
         }
+        inner
     };
 
     let mut out: Vec<u8> = Vec::new();
@@ -2509,6 +2751,164 @@ mod tests {
         let reloaded = load_docx(&path).unwrap();
         assert_eq!(reloaded.paragraphs[0].style_id.as_deref(), Some("Heading2"));
         assert_eq!(reloaded.paragraphs[0].heading_level, Some(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const THREE_RUN_DOC: &str = concat!(
+        "<w:document xmlns:w=\"urn:x\"><w:body>",
+        "<w:p><w:r><w:t>Hello </w:t></w:r>",
+        "<w:r><w:rPr><w:i/></w:rPr><w:t>bold world</w:t></w:r>",
+        "<w:r><w:rPr><w:b/></w:rPr><w:t> tail</w:t></w:r></w:p>",
+        "</w:body></w:document>",
+    );
+
+    #[test]
+    fn save_middle_edit_preserves_untouched_runs() {
+        let dir = temp_dir("middleedit");
+        let path = dir.join("middleedit.docx");
+        write_zip(&path, Some(THREE_RUN_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "Hello bold world tail");
+        doc.paragraphs[0].text = "Hello bold Folder tail".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:t>Hello </w:t></w:r>"),
+            "run1 not preserved verbatim: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t> tail</w:t></w:r>"),
+            "run3 markup not intact: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:i/></w:rPr><w:t>bold Folder</w:t></w:r>"),
+            "run2 italic rPr/text not retained: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "Hello bold Folder tail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_middle_insertion_preserves_untouched_runs() {
+        let dir = temp_dir("middleinsert");
+        let path = dir.join("middleinsert.docx");
+        write_zip(&path, Some(THREE_RUN_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        doc.paragraphs[0].text = "Hello bold big world tail".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:t>Hello </w:t></w:r>"),
+            "run1 not preserved verbatim: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t> tail</w:t></w:r>"),
+            "run3 markup not intact: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:i/></w:rPr><w:t>bold big world</w:t></w:r>"),
+            "run2 did not receive insertion / lost italic: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "Hello bold big world tail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_insertion_at_run_boundary_goes_to_following_run() {
+        let dir = temp_dir("boundaryinsert");
+        let path = dir.join("boundaryinsert.docx");
+        write_zip(&path, Some(THREE_RUN_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        doc.paragraphs[0].text = "Hello Xbold world tail".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:t>Hello </w:t></w:r>"),
+            "run1 not preserved verbatim: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t> tail</w:t></w:r>"),
+            "run3 markup not intact: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:i/></w:rPr><w:t>Xbold world</w:t></w:r>"),
+            "insertion did not land at start of following run: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "Hello Xbold world tail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_middle_deletion_across_run_boundary_preserves_tail() {
+        let dir = temp_dir("middledelete");
+        let path = dir.join("middledelete.docx");
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:r><w:t>Hello </w:t></w:r>",
+                "<w:r><w:rPr><w:i/></w:rPr><w:t>world</w:t></w:r>",
+                "<w:r><w:rPr><w:b/></w:rPr><w:t> tail</w:t></w:r></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "Hello world tail");
+        // Delete "lo wor" across the run1/run2 boundary.
+        doc.paragraphs[0].text = "Held tail".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:t>Hel</w:t></w:r>"),
+            "first overlapped run head not retained: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:i/></w:rPr><w:t>d</w:t></w:r>"),
+            "last overlapped run tail fragment not retained: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t> tail</w:t></w:r>"),
+            "untouched tail run markup not intact: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "Held tail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_middle_edit_newline_segments_in_overlapped_run() {
+        let dir = temp_dir("middlenl");
+        let path = dir.join("middlenl.docx");
+        write_zip(&path, Some(THREE_RUN_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        doc.paragraphs[0].text = "Hello bold big\nFolder tail".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:t>Hello </w:t></w:r>"),
+            "run1 not preserved verbatim: {xml}"
+        );
+        assert!(
+            xml.contains("<w:r><w:rPr><w:b/></w:rPr><w:t> tail</w:t></w:r>"),
+            "run3 markup not intact: {xml}"
+        );
+        let run2_start = pos(&xml, "<w:r><w:rPr><w:i/>");
+        let run2_end = pos(&xml[run2_start..], "</w:r>") + run2_start;
+        let run2 = &xml[run2_start..run2_end];
+        assert!(
+            run2.contains("<w:br/>") && run2.contains("big") && run2.contains("Folder"),
+            "newline not segmented inside overlapped run2: {run2}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "Hello bold big\nFolder tail");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
