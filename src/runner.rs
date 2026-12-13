@@ -27,10 +27,17 @@
 //! being run) and `{exe}` (a temp executable path computed once per
 //! [`start`] call when any step references it); both are substituted
 //! at start time.
+//!
+//! stdin is a line-oriented pipe: every child (compile steps too)
+//! gets `Stdio::piped()` stdin, the UI writes lines via
+//! [`RunHandle::write_stdin`] and signals EOF via
+//! [`RunHandle::close_stdin`]. Programs requiring a TTY (isatty
+//! checks, raw-mode/ncurses UIs, password prompts reading
+//! `/dev/tty`) are unsupported.
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -361,6 +368,7 @@ pub struct RunHandle {
     stop_requested: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     child: Arc<Mutex<Option<Child>>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
 }
 
 impl RunHandle {
@@ -381,6 +389,55 @@ impl RunHandle {
 
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
+    }
+
+    /// Write one line to the running child's stdin.
+    ///
+    /// Always appends exactly one `\n` after `line` — pass raw user
+    /// text without a trailing newline. Writing an empty line sends
+    /// just `\n` (valid input). Returns `Err("program is not
+    /// running")` when there is no stdin slot (not started, already
+    /// closed via [`Self::close_stdin`], or finished/cleaned up);
+    /// pipe IO errors (e.g. broken pipe after the child exited) are
+    /// mapped to `Err` with context, never panic.
+    ///
+    /// Lock ordering: the stdin-slot lock and the child-slot lock are
+    /// never held simultaneously anywhere in this module —
+    /// `write_stdin` locks only the stdin slot, [`Self::stop`] locks
+    /// only the child slot, and the manager thread takes each slot
+    /// only in separate, non-overlapping blocks. The lock is held
+    /// only for the write+flush itself, never across waits.
+    pub fn write_stdin(&self, line: &str) -> Result<(), String> {
+        let mut guard = match self.stdin.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(stdin) = guard.as_mut() else {
+            return Err("program is not running".to_string());
+        };
+        stdin
+            .write_all(line.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
+            .and_then(|()| stdin.flush())
+            .map_err(|e| format!("failed to write to program stdin: {e}"))
+    }
+
+    /// Close the child's stdin (the child sees EOF). Takes the
+    /// [`ChildStdin`] handle out of the shared slot and drops it;
+    /// subsequent [`Self::write_stdin`] calls return
+    /// `Err("program is not running")`. Harmless no-op when no stdin
+    /// slot is present (e.g. after the run already finished). The
+    /// manager thread also clears the slot at the end of each step,
+    /// so this never races a double-take into a panic.
+    pub fn close_stdin(&self) {
+        let taken = {
+            let mut guard = match self.stdin.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        drop(taken);
     }
 }
 
@@ -453,6 +510,22 @@ where
     })
 }
 
+/// Take and drop the stdin handle from the shared slot (if present),
+/// so the child sees EOF and later `write_stdin` calls Err. Called
+/// by the manager thread only, after each step's wait outcome is
+/// known and before any terminal event for that step — hence the
+/// slot is already empty by the time `Finished`/`Failed` is sent.
+fn clear_stdin_slot(stdin_slot: &Arc<Mutex<Option<ChildStdin>>>) {
+    let taken = {
+        let mut guard = match stdin_slot.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.take()
+    };
+    drop(taken);
+}
+
 /// Run the plan's steps in order. Always sends exactly one terminal
 /// event (`Finished` or `Failed`) before returning. Readers are
 /// joined before any terminal event, so no `Line` follows it.
@@ -463,6 +536,7 @@ fn execute_steps(
     tx: &mpsc::Sender<RunEvent>,
     stop_requested: &AtomicBool,
     child_slot: &Arc<Mutex<Option<Child>>>,
+    stdin_slot: &Arc<Mutex<Option<ChildStdin>>>,
 ) {
     let mut last_code: Option<i32> = None;
 
@@ -496,7 +570,7 @@ fn execute_steps(
         let mut cmd = Command::new(&resolved);
         cmd.args(&args)
             .current_dir(&step.cwd)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -509,6 +583,16 @@ fn execute_steps(
         };
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
+        let stdin_handle = child.stdin.take();
+        // Lock ordering: stdin-slot and child-slot locks are never
+        // held simultaneously; store each in its own block.
+        {
+            let mut guard = match stdin_slot.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = stdin_handle;
+        }
         {
             let mut guard = match child_slot.lock() {
                 Ok(g) => g,
@@ -561,6 +645,13 @@ fn execute_steps(
             thread::sleep(std::time::Duration::from_millis(5));
         };
 
+        // Child has exited (or failed waiting): clear the stdin slot
+        // before joining readers / sending any terminal event, so a
+        // post-Finished write_stdin deterministically Errs. stop()
+        // never takes stdin — only kills via the child slot — so
+        // there is no lock-ordering hazard here.
+        clear_stdin_slot(stdin_slot);
+
         if let Some(h) = out_handle {
             let _ = h.join();
         }
@@ -596,6 +687,9 @@ fn execute_steps(
         }
     }
 
+    // Final stdin-slot take: already cleared per-step above, this is
+    // a harmless no-op guard so no handle outlives execute_steps.
+    clear_stdin_slot(stdin_slot);
     if stop_requested.load(Ordering::SeqCst) {
         let _ = tx.send(RunEvent::Finished(None));
     } else {
@@ -632,10 +726,12 @@ pub fn start(plan: &RunPlan, file: &Path) -> Result<RunHandle, String> {
     let stop_requested = Arc::new(AtomicBool::new(false));
     let running = Arc::new(AtomicBool::new(true));
     let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+    let stdin_slot: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(None));
 
     let manager_stop = Arc::clone(&stop_requested);
     let manager_running = Arc::clone(&running);
     let manager_child = Arc::clone(&child_slot);
+    let manager_stdin = Arc::clone(&stdin_slot);
     let builder = thread::Builder::new().name("folder-runner".to_string());
     builder
         .spawn(move || {
@@ -646,6 +742,7 @@ pub fn start(plan: &RunPlan, file: &Path) -> Result<RunHandle, String> {
                 &tx,
                 &manager_stop,
                 &manager_child,
+                &manager_stdin,
             );
             if let Some(exe) = &exe_path {
                 let _ = std::fs::remove_file(exe);
@@ -659,6 +756,7 @@ pub fn start(plan: &RunPlan, file: &Path) -> Result<RunHandle, String> {
         stop_requested,
         running,
         child: child_slot,
+        stdin: stdin_slot,
     })
 }
 
@@ -730,6 +828,106 @@ mod tests {
                 panic!("is_running() stayed true after terminal event");
             }
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn python_available() -> bool {
+        ["python3", "python"]
+            .iter()
+            .any(|c| which(Path::new(c)).is_some())
+    }
+
+    fn collect_events_until_terminal(
+        rx: &mpsc::Receiver<RunEvent>,
+        events: &mut Vec<RunEvent>,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timed out after {:?} waiting for terminal event; collected: {:?}",
+                    timeout, events
+                );
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(ev) => {
+                    let is_terminal = matches!(ev, RunEvent::Finished(_) | RunEvent::Failed(_));
+                    events.push(ev);
+                    if is_terminal {
+                        return;
+                    }
+                }
+                Err(e) => panic!(
+                    "recv failed ({}) waiting for terminal event; collected: {:?}",
+                    e, events
+                ),
+            }
+        }
+    }
+
+    fn wait_for_event<F>(
+        rx: &mpsc::Receiver<RunEvent>,
+        events: &mut Vec<RunEvent>,
+        timeout: Duration,
+        what: &str,
+        mut pred: F,
+    ) where
+        F: FnMut(&RunEvent) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(ev) = events.iter().rev().find(|e| pred(e)) {
+                let _ = ev;
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!(
+                    "timed out after {:?} waiting for {}; collected: {:?}",
+                    timeout, what, events
+                );
+            }
+            match rx.recv_timeout(remaining) {
+                Ok(ev) => {
+                    let terminal = matches!(ev, RunEvent::Finished(_) | RunEvent::Failed(_));
+                    let hit = pred(&ev);
+                    events.push(ev);
+                    if hit {
+                        return;
+                    }
+                    if terminal {
+                        panic!(
+                            "terminal event while waiting for {}; collected: {:?}",
+                            what, events
+                        );
+                    }
+                }
+                Err(e) => panic!(
+                    "recv failed ({}) waiting for {}; collected: {:?}",
+                    e, what, events
+                ),
+            }
+        }
+    }
+
+    /// `StepStarted` is sent just before spawn, so the stdin slot is
+    /// populated a moment later; retry the first write on
+    /// "not running" until it lands (bounded, never hangs).
+    fn write_stdin_ready(handle: &RunHandle, line: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match handle.write_stdin(line) {
+                Ok(()) => return,
+                Err(e) if e.contains("not running") => {
+                    if Instant::now() > deadline {
+                        panic!("write_stdin({:?}) stayed not-running: {}", line, e);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("write_stdin({:?}) failed: {}", line, e),
+            }
         }
     }
 
@@ -1043,6 +1241,162 @@ mod tests {
         assert_eq!(finished_code(&events), Some(None), "events={:?}", events);
         wait_not_running(&handle);
         handle.stop(); // safe after finish
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdin_interactive_echo() {
+        if !python_available() {
+            eprintln!("SKIP stdin_interactive_echo: no python3/python");
+            return;
+        }
+        let dir = temp_dir("stdin-echo");
+        let path = dir.join("echo.py");
+        write_file(
+            &path,
+            "x = input(\"name? \")\nprint(\"hello \" + x.upper(), flush=True)\ny = input(\"again? \")\nprint(\"got:\" + y, flush=True)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start(&plan, &path).expect("start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "StepStarted",
+            |e| matches!(e, RunEvent::StepStarted(_)),
+        );
+        // Pipe buffers input, so writing after StepStarted is safe even
+        // if the prompt line has not been flushed/delivered yet.
+        write_stdin_ready(&handle, "bob");
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "hello BOB line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s.contains("hello BOB")),
+        );
+        write_stdin_ready(&handle, "second");
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "got:second line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s.contains("got:second")),
+        );
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdin_read_all_then_close() {
+        if !python_available() {
+            eprintln!("SKIP stdin_read_all_then_close: no python3/python");
+            return;
+        }
+        let dir = temp_dir("stdin-readall");
+        let path = dir.join("readall.py");
+        write_file(
+            &path,
+            "import sys\nfor line in sys.stdin:\n    print(\"L:\" + line.rstrip(), flush=True)\nprint(\"done\", flush=True)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start(&plan, &path).expect("start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "StepStarted",
+            |e| matches!(e, RunEvent::StepStarted(_)),
+        );
+        write_stdin_ready(&handle, "one");
+        handle.write_stdin("two").expect("write two");
+        handle.write_stdin("three").expect("write three");
+        handle.close_stdin();
+        // After close, further writes must Err (no panic).
+        let after_close = handle.write_stdin("late");
+        assert!(
+            after_close.is_err(),
+            "write after close_stdin must Err, got {:?}",
+            after_close
+        );
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
+        let lines = stdout_lines(&events);
+        for expected in ["L:one", "L:two", "L:three", "done"] {
+            assert!(
+                lines.contains(&expected),
+                "missing {:?} in stdout {:?} events={:?}",
+                expected,
+                lines,
+                events
+            );
+        }
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdin_write_after_finish_err() {
+        if !python_available() {
+            eprintln!("SKIP stdin_write_after_finish_err: no python3/python");
+            return;
+        }
+        let dir = temp_dir("stdin-after-finish");
+        let path = dir.join("fast.py");
+        write_file(&path, "print('quick', flush=True)\n");
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start(&plan, &path).expect("start");
+        let events = collect_until_terminal(&handle.rx, Duration::from_secs(10));
+        assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let err = handle
+            .write_stdin("late")
+            .expect_err("write after finish must Err");
+        assert!(
+            err.contains("not running"),
+            "err should say not running, got {:?}",
+            err
+        );
+        // close_stdin after finish is a harmless no-op.
+        handle.close_stdin();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stdin_stop_with_open_stdin() {
+        if !python_available() {
+            eprintln!("SKIP stdin_stop_with_open_stdin: no python3/python");
+            return;
+        }
+        let dir = temp_dir("stdin-stop");
+        let path = dir.join("sleeper.py");
+        write_file(
+            &path,
+            "import sys, time\nprint('ready', flush=True)\ntime.sleep(60)\nprint('never', flush=True)\n",
+        );
+        let plan = plan_for(&path).expect("plan");
+        assert!(plan.missing.is_empty(), "missing={:?}", plan.missing);
+        let handle = start(&plan, &path).expect("start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "ready line",
+            |e| matches!(e, RunEvent::Line(OutStream::Stdout, s) if s == "ready"),
+        );
+        handle.write_stdin("x").expect("write while sleeping");
+        handle.stop();
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
+        assert_eq!(finished_code(&events), Some(None), "events={:?}", events);
+        wait_not_running(&handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
