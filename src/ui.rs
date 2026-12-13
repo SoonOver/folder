@@ -1171,8 +1171,13 @@ pub struct FileManagerApp {
     /// Last clicked / keyboard-focused entry ("current" item for
     /// single-item ops like F2 rename and Enter-open fallback).
     cursor: Option<PathBuf>,
+    /// Set by keyboard movement (arrows/Home/End/Page/type-ahead)
+    /// when the cursor changes; consumed (taken) at the start of
+    /// the next list/grid render so the cursor row/card scrolls
+    /// into view exactly once. Mouse clicks never set it.
+    cursor_scroll_pending: bool,
     /// Grid column count captured during the last grid render;
-    /// drives Left/Right and PageUp/PageDown steps in grid view.
+    /// drives grid arrow and PageUp/PageDown steps.
     grid_cols: usize,
     /// Rows that fit the viewport at the last list/grid render;
     /// drives PageUp/PageDown steps.
@@ -1418,6 +1423,7 @@ impl Default for FileManagerApp {
             selection: HashSet::new(),
             selection_anchor: None,
             cursor: None,
+            cursor_scroll_pending: false,
             grid_cols: 1,
             page_rows: 1,
             typeahead_prefix: String::new(),
@@ -2871,6 +2877,10 @@ impl FileManagerApp {
                     .collect::<Vec<String>>(),
             )
         });
+        // Pdf has no editing flag: its page-jump field focus is
+        // captured into `reader_has_focus` during render (same
+        // previous-frame pattern), so including Pdf here suppresses
+        // list keys/type-ahead while the jump field is focused.
         let reader_focus = self.reader_has_focus
             && matches!(
                 self.reader(),
@@ -2879,6 +2889,7 @@ impl FileManagerApp {
                     | Some(ReaderState::Docx { editing: true, .. })
                     | Some(ReaderState::Csv { .. })
                     | Some(ReaderState::Xlsx { .. })
+                    | Some(ReaderState::Pdf { .. })
             );
         // Typing in the run panel's stdin row must not trigger the
         // global shortcuts below (same previous-frame guard as the
@@ -2976,6 +2987,25 @@ impl FileManagerApp {
             && !run_input_focus
             && self.pending_op.is_none()
             && !self.global_results_active();
+        // Enter/Space double-trigger guard: egui also activates a
+        // keyboard-focused button (toolbar/dialog) on Enter/Space
+        // during the render pass, after this pre-render handler.
+        // Suppress the LIST Enter/Space actions whenever a widget
+        // currently has focus, EXCEPT when that focused id is the
+        // cursor's listing row/card (`entry-row`/`grid-card`
+        // path-based ids) — rows/cards activate nothing themselves,
+        // and a click-focused row keeps Enter opening the selection
+        // as intended. Arrows/type-ahead are unaffected here (text
+        // fields are already covered by the flags above).
+        let focused_id = ctx.memory(|memory| memory.focused());
+        let focused_is_listing = focused_id.is_some_and(|id| {
+            let Some(cursor) = self.cursor.as_ref() else {
+                return false;
+            };
+            id == egui::Id::new(("entry-row", cursor.clone()))
+                || id == egui::Id::new(("grid-card", cursor.clone()))
+        });
+        let suppress_activation = focused_id.is_some() && !focused_is_listing;
         if list_keys_active {
             if ctrl_shift_n {
                 self.name_prompt_error = None;
@@ -3023,9 +3053,9 @@ impl FileManagerApp {
                         text: entry.name.clone(),
                     });
                 }
-            } else if key_enter {
+            } else if key_enter && !suppress_activation {
                 self.open_selection(ctx);
-            } else if key_space {
+            } else if key_space && !suppress_activation {
                 if let Some(cursor) = self.cursor.clone() {
                     if self.selection.contains(&cursor) {
                         self.selection.remove(&cursor);
@@ -3035,18 +3065,36 @@ impl FileManagerApp {
                     }
                 }
             } else if key_down {
-                self.move_cursor_by(1, shift_held);
+                if let Some(delta) = arrow_delta(
+                    self.view_mode == ViewMode::Grid,
+                    self.grid_cols,
+                    egui::Key::ArrowDown,
+                ) {
+                    self.move_cursor_by(delta, shift_held);
+                }
             } else if key_up {
-                self.move_cursor_by(-1, shift_held);
+                if let Some(delta) = arrow_delta(
+                    self.view_mode == ViewMode::Grid,
+                    self.grid_cols,
+                    egui::Key::ArrowUp,
+                ) {
+                    self.move_cursor_by(delta, shift_held);
+                }
             } else if key_left {
-                if self.view_mode == ViewMode::Grid {
-                    let step = self.grid_cols.max(1) as isize;
-                    self.move_cursor_by(-step, shift_held);
+                if let Some(delta) = arrow_delta(
+                    self.view_mode == ViewMode::Grid,
+                    self.grid_cols,
+                    egui::Key::ArrowLeft,
+                ) {
+                    self.move_cursor_by(delta, shift_held);
                 }
             } else if key_right {
-                if self.view_mode == ViewMode::Grid {
-                    let step = self.grid_cols.max(1) as isize;
-                    self.move_cursor_by(step, shift_held);
+                if let Some(delta) = arrow_delta(
+                    self.view_mode == ViewMode::Grid,
+                    self.grid_cols,
+                    egui::Key::ArrowRight,
+                ) {
+                    self.move_cursor_by(delta, shift_held);
                 }
             } else if key_home {
                 self.move_cursor_to(0, shift_held);
@@ -3121,6 +3169,9 @@ impl FileManagerApp {
         current: Option<usize>,
     ) {
         let target = visible[index].clone();
+        // Keyboard movement (this helper is keyboard-only): ask
+        // the next list/grid render to scroll the cursor into view.
+        self.cursor_scroll_pending = true;
         if extend {
             if self.selection_anchor.is_none() {
                 self.selection_anchor = current
@@ -3246,6 +3297,7 @@ impl FileManagerApp {
         if let Some(idx) = typeahead_match(&names, &prefix.to_lowercase(), after) {
             let path = visible[idx].path.clone();
             self.set_single_selection(&path);
+            self.cursor_scroll_pending = true;
         }
     }
 
@@ -4243,6 +4295,9 @@ impl FileManagerApp {
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui) {
+        // Consume any keyboard scroll request once, even if this
+        // render draws no rows (flag must not leak to a later view).
+        let scroll_pending = std::mem::take(&mut self.cursor_scroll_pending);
         let visible = self.visible_entries();
         if visible.is_empty() {
             self.show_empty_message(ui);
@@ -4322,6 +4377,9 @@ impl FileManagerApp {
                 egui::Id::new(("entry-row", entry.path.clone())),
                 egui::Sense::click(),
             );
+            if scroll_pending && self.cursor.as_ref() == Some(&entry.path) {
+                row_response.scroll_to_me(Some(egui::Align::Center));
+            }
             // Row background first (selection wins over striping),
             // then the non-interactive cells on top.
             let bg = if is_selected {
@@ -4389,6 +4447,7 @@ impl FileManagerApp {
     }
 
     fn show_grid(&mut self, ui: &mut egui::Ui) {
+        let scroll_pending = std::mem::take(&mut self.cursor_scroll_pending);
         let visible = self.visible_entries();
         if visible.is_empty() {
             self.show_empty_message(ui);
@@ -4455,6 +4514,9 @@ impl FileManagerApp {
                         egui::Id::new(("grid-card", entry.path.clone())),
                         egui::Sense::click(),
                     );
+                    if scroll_pending && self.cursor.as_ref() == Some(&entry.path) {
+                        card_response.scroll_to_me(Some(egui::Align::Center));
+                    }
                     card_response
                         .clone()
                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4625,7 +4687,12 @@ impl FileManagerApp {
                 self.reader_request = Some(entry.path.clone());
             }
         }
-        if ui.button("Rename").clicked() {
+        // Rename is single-only (F2 renames the cursor alone);
+        // with a multi-selection the menu item is greyed out.
+        if ui
+            .add_enabled(self.selection.len() <= 1, egui::Button::new("Rename"))
+            .clicked()
+        {
             ui.close();
             self.name_prompt_error = None;
             self.pending_op = Some(PendingOp::NamePrompt {
@@ -4764,20 +4831,22 @@ impl FileManagerApp {
         if let Err(err) = spawned {
             // Thread could not start: resolve immediately so the
             // poll never hangs waiting for a result that cannot come.
-            if let Some(rx) = self.os_paste_rx.take() {
-                let _ = rx;
-            }
+            self.os_paste_rx = None;
             self.os_paste_deadline = None;
-            let _ = err;
+            self.error = Some(format!(
+                "Clipboard tidak berisi file. (gagal memulai proses clipboard: {err})"
+            ));
         }
     }
 
     /// Drains the OS-clipboard fetch without blocking the UI:
     /// `recv_timeout(0)` plus the 700ms deadline. On success the
     /// surviving paths become the internal clipboard and the
-    /// existing paste path runs (overwrite confirms included); an
-    /// empty result raises the Indonesian error dialog, while
-    /// tool-missing/failure/timeout is a silent no-op.
+    /// existing paste path runs (overwrite confirms included).
+    /// Every completed failure of this user-initiated fetch (no
+    /// files, no uri-list type, tool missing/failed, disconnect,
+    /// timeout) raises the same Indonesian error dialog, with the
+    /// core error appended as detail where there is one.
     fn poll_os_paste(&mut self, ctx: &egui::Context) {
         let Some(rx) = self.os_paste_rx.as_ref() else {
             return;
@@ -4801,13 +4870,22 @@ impl FileManagerApp {
                     self.paste();
                 }
             }
-            Ok(Err(_)) => {
+            Ok(Err(err)) => {
                 self.os_paste_rx = None;
                 self.os_paste_deadline = None;
+                if self.clipboard.is_none() {
+                    self.error = Some(format!("Clipboard tidak berisi file. ({err})"));
+                }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 self.os_paste_rx = None;
                 self.os_paste_deadline = None;
+                if self.clipboard.is_none() {
+                    self.error = Some(
+                        "Clipboard tidak berisi file. (proses clipboard berakhir sebelum selesai)"
+                            .to_string(),
+                    );
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if self
@@ -4816,6 +4894,12 @@ impl FileManagerApp {
                 {
                     self.os_paste_rx = None;
                     self.os_paste_deadline = None;
+                    if self.clipboard.is_none() {
+                        self.error = Some(
+                            "Clipboard tidak berisi file. (waktu tunggu clipboard habis)"
+                                .to_string(),
+                        );
+                    }
                 } else {
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
@@ -7988,6 +8072,7 @@ impl FileManagerApp {
                         let jump_response = ui.add(
                             egui::TextEdit::singleline(page_jump_draft).desired_width(52.0),
                         );
+                        reader_editor_focus = jump_response.has_focus();
                         if jump_response.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         {
@@ -12113,6 +12198,20 @@ fn prune_selection_state(
     }
 }
 
+/// Arrow-key step in the linear visible order. List view:
+/// Up/Down ±1, Left/Right no-op (`None`). Grid view (row-major):
+/// Left/Right ±1 within the row, Up/Down ±column count.
+fn arrow_delta(is_grid: bool, grid_cols: usize, key: egui::Key) -> Option<isize> {
+    let cols = grid_cols.max(1) as isize;
+    match key {
+        egui::Key::ArrowDown => Some(if is_grid { cols } else { 1 }),
+        egui::Key::ArrowUp => Some(if is_grid { -cols } else { -1 }),
+        egui::Key::ArrowLeft if is_grid => Some(-1),
+        egui::Key::ArrowRight if is_grid => Some(1),
+        _ => None,
+    }
+}
+
 /// Cursor index after applying `delta` (clamped to the list, no
 /// wrap). From no cursor, a non-negative delta lands on the first
 /// entry and a negative one on the last.
@@ -15742,6 +15841,23 @@ mod tests {
         assert_eq!(selection, HashSet::from([PathBuf::from("/a")]));
         assert_eq!(anchor, None);
         assert_eq!(cursor, Some(PathBuf::from("/a")));
+    }
+
+    #[test]
+    fn arrow_deltas_match_list_and_grid_spec() {
+        // List: Up/Down ±1, Left/Right no-op.
+        assert_eq!(arrow_delta(false, 4, egui::Key::ArrowDown), Some(1));
+        assert_eq!(arrow_delta(false, 4, egui::Key::ArrowUp), Some(-1));
+        assert_eq!(arrow_delta(false, 4, egui::Key::ArrowLeft), None);
+        assert_eq!(arrow_delta(false, 4, egui::Key::ArrowRight), None);
+        // Grid (row-major): Left/Right ±1, Up/Down ±column count.
+        assert_eq!(arrow_delta(true, 4, egui::Key::ArrowRight), Some(1));
+        assert_eq!(arrow_delta(true, 4, egui::Key::ArrowLeft), Some(-1));
+        assert_eq!(arrow_delta(true, 4, egui::Key::ArrowDown), Some(4));
+        assert_eq!(arrow_delta(true, 4, egui::Key::ArrowUp), Some(-4));
+        // Degenerate column count clamps to a single column.
+        assert_eq!(arrow_delta(true, 0, egui::Key::ArrowDown), Some(1));
+        assert_eq!(arrow_delta(true, 3, egui::Key::Enter), None);
     }
 
     #[test]
