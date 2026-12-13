@@ -12,8 +12,15 @@
 //! (creating one if that run has none, or a synthesized run if the
 //! paragraph has no runs at all); a pure prepend (`new` ends with `old`)
 //! keeps all runs and prepends the prefix to the first run's first `w:t`.
-//! `\n`/`\t`/`\r` in an appended/prepended chunk are segmented into
-//! `w:br`/`w:tab` elements at the join boundary. Any other (arbitrary)
+//! Joining (merging into that `w:t`) happens only when the target `w:t`
+//! is at the run's textual boundary — no `w:t`/`w:br`/`w:cr`/`w:tab`
+//! after it (append) or before it besides the `w:rPr` (prepend). Otherwise
+//! (e.g. a run ending `<w:t>a</w:t><w:br/>`, appending "b") the segmented
+//! chunk is inserted as new `w:t`/`w:br`/`w:tab` content at the run end
+//! (append) or immediately after the `w:rPr` (prepend), so text never
+//! lands on the wrong side of an existing break. `\n`/`\t`/`\r` in an
+//! appended/prepended chunk are segmented into `w:br`/`w:tab` elements
+//! at the join boundary. Any other (arbitrary)
 //! edit collapses the paragraph into its first run with synthesized text
 //! (the historical behavior, which may drop hyperlink/textbox wrappers
 //! and other non-run content outside `w:pPr` and the first run).
@@ -1400,6 +1407,68 @@ fn wt_has_content(evs: &[Ev], start: usize, end: usize) -> bool {
         .any(|e| e.kind == EvKind::Other && !e.raw.is_empty())
 }
 
+/// Text-bearing run content for boundary purposes (mirrors the loader,
+/// which derives `\n`/`\t` from `w:br`/`w:cr`/`w:tab` and text from `w:t`).
+fn is_text_bearing(name: &str) -> bool {
+    matches!(name, "w:t" | "w:br" | "w:cr" | "w:tab")
+}
+
+/// Append may JOIN the last `w:t` only when it is the final text-bearing
+/// element before `</w:r>` (non-text content after it is fine). Otherwise
+/// (e.g. the run ends `<w:t>a</w:t><w:br/>`) joining would put appended
+/// text on the wrong side of the break.
+fn append_at_text_boundary(inner: &[Ev], span: (usize, usize), ts_end: usize) -> bool {
+    if ts_end + 1 >= span.1 {
+        return true;
+    }
+    inner[ts_end + 1..span.1]
+        .iter()
+        .all(|ev| !(matches!(ev.kind, EvKind::Start | EvKind::Empty) && is_text_bearing(&ev.name)))
+}
+
+/// Prepend may JOIN the first `w:t` only when it is the first text-bearing
+/// element of the run after an optional `w:rPr` (only non-text content
+/// before it is fine). Otherwise (e.g. the run starts `<w:br/><w:t>abc</w:t>`)
+/// joining would put prepended text on the wrong side of the break.
+fn prepend_at_text_boundary(inner: &[Ev], span: (usize, usize), ts_start: usize) -> bool {
+    let mut i = span.0 + 1;
+    while i < ts_start {
+        let ev = &inner[i];
+        if ev.name == "w:rPr" && matches!(ev.kind, EvKind::Start | EvKind::Empty) {
+            if ev.kind == EvKind::Start {
+                i = span_end(inner, i) + 1;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(ev.kind, EvKind::Start | EvKind::Empty) && is_text_bearing(&ev.name) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Index just after the run's direct `w:rPr` child (or right after the run
+/// start when there is none). Guards the empty-inner case so no slicing
+/// arithmetic can panic on an empty run.
+fn after_rpr_pos(inner: &[Ev], span: (usize, usize)) -> usize {
+    let pos = span.0 + 1;
+    if span.1 <= pos {
+        return pos;
+    }
+    let mut cursor = pos;
+    for item in parse_items(&inner[pos..span.1]) {
+        match &item {
+            Item::Trivia(_) => cursor += 1,
+            Item::Elem { name, evs } if name == "w:rPr" => return cursor + evs.len(),
+            Item::Elem { .. } => return cursor,
+        }
+    }
+    cursor
+}
+
 fn apply_append(inner: &mut Vec<Ev>, suffix: &str) {
     let Some(mut span) = find_last_run_span(inner) else {
         return;
@@ -1415,6 +1484,16 @@ fn apply_append(inner: &mut Vec<Ev>, suffix: &str) {
     }
     let tokens = tokenize(suffix);
     let ts = find_ts_in_run(inner, span);
+    if let Some(&(_, ts_end, _)) = ts.last() {
+        if !append_at_text_boundary(inner, span, ts_end) {
+            // Last w:t is not at the run's textual boundary (e.g. a
+            // trailing w:br/w:tab follows it): insert the whole segmented
+            // suffix as new content at the run end instead of joining.
+            let seg = segment_evs(&tokens);
+            inner.splice(span.1..span.1, seg);
+            return;
+        }
+    }
     if let Some(&(ts_start, ts_end, ts_empty)) = ts.last() {
         // First plain token (if any) joins the existing w:t text.
         let (first_plain, rest): (Option<String>, &[Tok]) = match tokens.first() {
@@ -1463,11 +1542,35 @@ fn apply_append(inner: &mut Vec<Ev>, suffix: &str) {
 }
 
 fn apply_prepend(inner: &mut Vec<Ev>, prefix: &str) {
-    let Some(span) = find_run_span(inner) else {
+    let Some(mut span) = find_run_span(inner) else {
         return;
     };
+    if span.0 == span.1 {
+        // Empty first run: expand it (mirrors apply_append's empty-run
+        // handling) so no code below slices an empty inner range. Via
+        // process_paragraph this is currently unreachable (empty first
+        // runs are expanded by transform_first_run_rpr beforehand), but
+        // the guard keeps apply_prepend safe standalone.
+        let attrs = inner[span.0].attrs.clone();
+        inner.splice(span.0..=span.1, [gen_start("w:r", &attrs), gen_end("w:r")]);
+        let Some(s) = find_run_span(inner) else {
+            return;
+        };
+        span = s;
+    }
     let tokens = tokenize(prefix);
     let ts = find_ts_in_run(inner, span);
+    if let Some(&(ts_start, _, _)) = ts.first() {
+        if !prepend_at_text_boundary(inner, span, ts_start) {
+            // First w:t is not at the run's textual start (e.g. a leading
+            // w:br/w:tab precedes it): insert the whole segmented prefix
+            // as new content immediately after the rPr instead of joining.
+            let seg = segment_evs(&tokens);
+            let at = after_rpr_pos(inner, span);
+            inner.splice(at..at, seg);
+            return;
+        }
+    }
     if let Some(&(ts_start, ts_end, ts_empty)) = ts.first() {
         let (last_plain, before): (Option<String>, &[Tok]) = match tokens.last() {
             Some(Tok::Plain(s)) => (Some(s.clone()), &tokens[..tokens.len() - 1]),
@@ -1510,21 +1613,9 @@ fn apply_prepend(inner: &mut Vec<Ev>, prefix: &str) {
     } else {
         // No w:t in the first run: create segmented text after its rPr
         // (or right after the run start when there is none).
-        let run_inner = &inner[span.0 + 1..span.1];
-        let mut pos = span.0 + 1;
-        for item in parse_items(run_inner) {
-            let len = match &item {
-                Item::Elem { evs, .. } => evs.len(),
-                Item::Trivia(_) => 1,
-            };
-            let is_rpr = matches!(&item, Item::Elem { name, .. } if name == "w:rPr");
-            pos += len;
-            if is_rpr {
-                break;
-            }
-        }
+        let at = after_rpr_pos(inner, span);
         let seg = segment_evs(&tokens);
-        inner.splice(pos..pos, seg);
+        inner.splice(at..at, seg);
     }
 }
 
@@ -2241,12 +2332,97 @@ mod tests {
 
         let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
         assert!(xml.contains("<w:i/>"), "second run markup lost: {xml}");
+        // Locality: the w:br is inside the second (italic) run, after its
+        // "italic" text and before the appended segment.
+        let run2_start = pos(&xml, "<w:r><w:rPr><w:i/>");
+        let run2 = &xml[run2_start..];
         assert!(
-            xml.contains("<w:br"),
-            "newline not segmented as w:br: {xml}"
+            pos(run2, "<w:t>italic</w:t>") < pos(run2, "<w:br"),
+            "w:br not after italic text in second run: {run2}"
+        );
+        assert!(
+            pos(run2, "<w:br") < pos(run2, "next line"),
+            "w:br not before appended segment in second run: {run2}"
+        );
+        assert!(
+            xml.contains("<w:t>italic</w:t><w:br/><w:t>next line</w:t>"),
+            "appended segment not segmented in second run: {xml}"
         );
         let reloaded = load_docx(&path).unwrap();
         assert_eq!(reloaded.paragraphs[0].text, "bold italic\nnext line");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const RUN_ENDING_IN_BR_DOC: &str = concat!(
+        "<w:document xmlns:w=\"urn:x\"><w:body>",
+        "<w:p><w:r><w:t>a</w:t><w:br/></w:r></w:p>",
+        "</w:body></w:document>",
+    );
+
+    #[test]
+    fn save_append_to_run_ending_in_br_keeps_break_before_suffix() {
+        let dir = temp_dir("appendbrend");
+        let path = dir.join("appendbrend.docx");
+        write_zip(&path, Some(RUN_ENDING_IN_BR_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "a\n");
+        doc.paragraphs[0].text = "a\nb".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:t>a</w:t><w:br/><w:t>b</w:t></w:r>"),
+            "suffix not inserted after trailing br as new w:t: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "a\nb");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_append_newline_suffix_to_run_ending_in_br_keeps_order() {
+        let dir = temp_dir("appendbrnl");
+        let path = dir.join("appendbrnl.docx");
+        write_zip(&path, Some(RUN_ENDING_IN_BR_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "a\n");
+        doc.paragraphs[0].text = "a\nx\ny".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:t>a</w:t><w:br/><w:t>x</w:t><w:br/><w:t>y</w:t>"),
+            "newline suffix not segmented after trailing br: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "a\nx\ny");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_prepend_to_run_starting_with_br_keeps_prefix_before_break() {
+        let dir = temp_dir("prependbrstart");
+        let path = dir.join("prependbrstart.docx");
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:r><w:br/><w:t>abc</w:t></w:r></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "\nabc");
+        doc.paragraphs[0].text = "x\nabc".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:r><w:t>x</w:t><w:br/><w:t>abc</w:t></w:r>"),
+            "prefix not inserted before leading br as new w:t: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "x\nabc");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
