@@ -1134,8 +1134,8 @@ impl FileManagerApp {
 
     /// Spawn the shell session if none exists (first open / reopen
     /// after a stop); an existing session is kept as-is. The PTY
-    /// starts at 120×32 and resizes to the measured panel size on
-    /// the first rendered frame (see `show_shell_panel`).
+    /// starts at 120×32 and is resized to the measured panel size
+    /// by the per-frame bucket retry in `show_shell_panel`.
     fn ensure_shell_state(&mut self) {
         if self.shell_state.is_some() {
             return;
@@ -1527,16 +1527,20 @@ impl FileManagerApp {
                         }
                     });
                 // Resize the PTY when the output rect's bucket
-                // changed since the size last sent. Shell handles
-                // are always PTY handles, so Err is unexpected;
-                // ignore it silently either way.
+                // changed since the size last sent. Only record
+                // the new size on success — a failed resize (e.g.
+                // the first frame, before the size landed) leaves
+                // the stored size unchanged so the next frame
+                // retries instead of believing the resize happened.
                 let rect = inner.inner_rect;
                 let desired = pty_size_for_area(rect.width(), rect.height(), char_w, line_h);
                 if desired != shell.pty_size {
-                    shell.pty_size = desired;
-                    if let Some(handle) = shell.run.handle.as_ref() {
-                        let _ = handle.resize_pty(desired.0, desired.1);
-                    }
+                    let resize_ok = shell
+                        .run
+                        .handle
+                        .as_ref()
+                        .is_some_and(|handle| handle.resize_pty(desired.0, desired.1).is_ok());
+                    shell.pty_size = pty_size_after_resize(shell.pty_size, desired, resize_ok);
                 }
                 shell.run.output_changed = false;
                 // Stdin row: identical UX to the run panel.
@@ -2975,6 +2979,18 @@ impl FileManagerApp {
         // closure cannot borrow `self`); written back after the
         // window, before the run-start handling below.
         let mut use_pty_local = self.use_pty;
+        // Same shell-input focus condition as `handle_keyboard`
+        // (previous-frame flag + still-allowed state), OR-ed into
+        // both spreadsheet `render_grid` calls below so an Enter
+        // submitting a shell command cannot start editing the
+        // selected cell. Frame order in `update` is
+        // handle_keyboard -> shell panel -> show_reader, and the
+        // shell panel updates `shell_input_has_focus` as it
+        // renders, so by reader render time this flag is current.
+        let shell_input_suppresses_grid_keys = self.shell_input_has_focus
+            && self.shell_state.as_ref().is_some_and(|shell| {
+                stdin_submit_allowed(shell.run.running, shell.run.stdin_closed)
+            });
         // A clicked compile-error location in the run output,
         // acted on after the window (same-file cursor placement
         // needs the buffer; other files go through the guarded
@@ -3086,10 +3102,10 @@ impl FileManagerApp {
                         }
                         // PTY toggle: app-level (persisted via the
                         // local write-back after the window),
-                        // disabled while a run is active. Shown
-                        // here (next to Run) so it can be flipped
-                        // before the first run creates the output
-                        // panel; the panel header repeats it.
+                        // disabled while a run is active. This
+                        // toolbar checkbox (next to Run) is the
+                        // single toggle — no duplicate in the
+                        // output panel header.
                         ui.add_enabled(
                             !running_now,
                             egui::Checkbox::new(&mut use_pty_local, "Terminal (PTY)"),
@@ -3273,10 +3289,6 @@ impl FileManagerApp {
                                     .color(egui::Color32::GRAY),
                             );
                         }
-                        ui.add_enabled(
-                            !is_running,
-                            egui::Checkbox::new(&mut use_pty_local, "Terminal (PTY)"),
-                        );
                         if let Some(status) = &status_text {
                             let mut rich = egui::RichText::new(status).strong();
                             if status_failed {
@@ -3382,19 +3394,26 @@ impl FileManagerApp {
                         });
                     // PTY resize: when the measured output rect's
                     // bucket differs from the size last sent, push
-                    // the new size (SIGWINCH); Err (step still
-                    // compiling / finished) is ignored — the next
-                    // bucket change retries implicitly.
+                    // the new size (SIGWINCH). The stored size is
+                    // only updated on success: while compile steps
+                    // run piped there is no PTY master yet, so the
+                    // resize Errs and the stored 120x32 start size
+                    // stays put — the next frame retries, and once
+                    // the final PTY step exists its size is
+                    // corrected to the panel bucket (retried every
+                    // frame until it succeeds, not just on bucket
+                    // changes).
                     if run_used_pty && is_running {
                         let rect = run_inner.inner_rect;
                         let desired =
                             pty_size_for_area(rect.width(), rect.height(), mono_cw, mono_lh);
                         if let Some(run) = run_ui.as_mut() {
                             if desired != run.pty_size {
-                                run.pty_size = desired;
-                                if let Some(handle) = run.handle.as_ref() {
-                                    let _ = handle.resize_pty(desired.0, desired.1);
-                                }
+                                let resize_ok = run.handle.as_ref().is_some_and(|handle| {
+                                    handle.resize_pty(desired.0, desired.1).is_ok()
+                                });
+                                run.pty_size =
+                                    pty_size_after_resize(run.pty_size, desired, resize_ok);
                             }
                         }
                     }
@@ -3850,7 +3869,14 @@ impl FileManagerApp {
                     }
                 }
                 let mut adapter = CsvGridAdapter { doc };
-                if render_grid(ui, &mut adapter, grid, dirty, true, false) {
+                if render_grid(
+                    ui,
+                    &mut adapter,
+                    grid,
+                    dirty,
+                    true,
+                    shell_input_suppresses_grid_keys,
+                ) {
                     reader_editor_focus = true;
                 }
             }
@@ -3970,7 +3996,8 @@ impl FileManagerApp {
                         if *renaming_sheet == Some(idx) {
                             let resp = ui
                                 .add(egui::TextEdit::singleline(rename_draft).desired_width(120.0));
-                            if resp.has_focus() {
+                            let rename_focused = resp.has_focus();
+                            if rename_focused {
                                 reader_editor_focus = true;
                             }
                             let (enter, esc) = ui.input(|i| {
@@ -3979,7 +4006,13 @@ impl FileManagerApp {
                                     i.key_pressed(egui::Key::Escape),
                                 )
                             });
-                            if enter {
+                            // Key handling is gated on the rename
+                            // field itself having focus: `key_pressed`
+                            // is frame-wide, so an Enter meant for
+                            // another focused field (e.g. the shell
+                            // panel's stdin row) must not commit or
+                            // cancel a stale rename draft.
+                            if enter && rename_focused {
                                 // Whitespace-only draft = cancel,
                                 // matching `commit_xlsx_drafts`.
                                 if !rename_draft.trim().is_empty()
@@ -3990,7 +4023,7 @@ impl FileManagerApp {
                                 }
                                 *renaming_sheet = None;
                                 rename_draft.clear();
-                            } else if esc {
+                            } else if esc && rename_focused {
                                 *renaming_sheet = None;
                                 rename_draft.clear();
                             }
@@ -4592,7 +4625,8 @@ impl FileManagerApp {
                     false,
                     grid_keys_suppressed_at_frame_start
                         || renaming_sheet.is_some()
-                        || bar_key_consumed,
+                        || bar_key_consumed
+                        || shell_input_suppresses_grid_keys,
                 ) {
                     reader_editor_focus = true;
                 }
@@ -4749,11 +4783,21 @@ impl FileManagerApp {
                 );
             if same_file {
                 if let ReaderState::Text {
-                    buffer, editing, ..
+                    preview,
+                    buffer,
+                    editing,
+                    ..
                 } = &mut state
                 {
                     *editing = true;
-                    place_editor_cursor(ctx, buffer, line_no);
+                    // Truncated previews never render the editor
+                    // (the `!truncated` gate), so storing cursor
+                    // state + a focus request under the fixed
+                    // editor id would only linger and could apply
+                    // to a different file's editor later. Skip it.
+                    if !preview.truncated {
+                        place_editor_cursor(ctx, buffer, line_no);
+                    }
                 }
             } else {
                 self.open_file_path(&target);
@@ -4843,8 +4887,11 @@ impl FileManagerApp {
                                             .unwrap_or_else(|| PathBuf::from("."))
                                     });
                                 // Start size 120x32; the output
-                                // panel's bucket resize corrects
-                                // it to the measured rect next frame.
+                                // panel's bucket resize retries
+                                // every frame until it succeeds,
+                                // then corrects it to the measured
+                                // rect (the PTY step may not exist
+                                // yet during compile steps).
                                 let (cols, rows) = (120u16, 32u16);
                                 let start_result = if self.use_pty {
                                     crate::runner::start_pty(&plan, &absolutized, cols, rows)
@@ -4872,7 +4919,10 @@ impl FileManagerApp {
                                         stop_run_ui(&mut run_ui);
                                         let mut failed =
                                             failed_run_ui(&format_run_start_error(&err));
-                                        failed.run_used_pty = self.use_pty;
+                                        // `run_used_pty` stays false:
+                                        // this run never started, so
+                                        // the panel must not claim
+                                        // PTY-merged streams.
                                         failed.run_cwd = run_cwd;
                                         failed.pty_size = (cols, rows);
                                         run_ui = Some(failed);
@@ -7299,6 +7349,19 @@ fn pty_size_for_area(width: f32, height: f32, char_w: f32, line_h: f32) -> (u16,
     let cols = cols.clamp(10.0, 500.0) as u16;
     let rows = rows.clamp(5.0, 200.0) as u16;
     (cols, rows)
+}
+
+/// The PTY size to store after a resize attempt: `desired` only
+/// when the resize succeeded, otherwise the previously stored
+/// size — so a failed resize (no PTY master yet, e.g. compile
+/// steps still running, or the shell's first frame) is retried
+/// on the next frame instead of being recorded as sent. Pure.
+fn pty_size_after_resize(stored: (u16, u16), desired: (u16, u16), resize_ok: bool) -> (u16, u16) {
+    if resize_ok {
+        desired
+    } else {
+        stored
+    }
 }
 
 /// Measure the current monospace cell: (char width, line height)
@@ -10995,6 +11058,22 @@ mod tests {
         assert_eq!(pty_size_for_area(10.0, 10.0, 8.0, 16.0), (10, 5));
         assert_eq!(pty_size_for_area(80.0, 80.0, 0.0, 0.0), (10, 5));
         assert_eq!(pty_size_for_area(0.0, 0.0, 8.0, 16.0), (10, 5));
+    }
+
+    #[test]
+    fn pty_size_after_resize_retries_on_error() {
+        // Success records the desired size.
+        assert_eq!(pty_size_after_resize((120, 32), (100, 25), true), (100, 25));
+        // Failure (no PTY master yet / first frame) keeps the
+        // stored size so the next frame retries the same bucket.
+        assert_eq!(
+            pty_size_after_resize((120, 32), (100, 25), false),
+            (120, 32)
+        );
+        assert_eq!(
+            pty_size_after_resize((100, 25), (100, 25), false),
+            (100, 25)
+        );
     }
 
     #[test]
