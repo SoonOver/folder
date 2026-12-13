@@ -288,6 +288,287 @@ pub fn delete_permanent(path: &Path) -> Result<(), String> {
     }
 }
 
+/// One entry of the freedesktop trash at the single-user trash root
+/// (`$XDG_DATA_HOME/Trash` or `$HOME/.local/share/Trash`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashEntry {
+    pub info_path: PathBuf,
+    pub payload_path: PathBuf,
+    pub trashed_name: String,
+    pub original_path: PathBuf,
+    pub deletion_date: Option<String>,
+    pub is_dir: bool,
+}
+
+fn trash_root_from(xdg_data_home: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    if let Some(xdg) = xdg_data_home {
+        if xdg.is_absolute() {
+            return xdg.join("Trash");
+        }
+    }
+    if let Some(home) = home {
+        if !home.as_os_str().is_empty() {
+            return home.join(".local/share/Trash");
+        }
+    }
+    std::env::temp_dir().join("folder-trash")
+}
+
+fn trash_root() -> PathBuf {
+    trash_root_from(
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+    )
+}
+
+/// Percent-decode a trashinfo `Path=` value. A `%` followed by two hex
+/// digits decodes to that byte; otherwise the `%` (and following chars)
+/// stay literal. Bytes are reassembled lossily, so a decoded invalid
+/// UTF-8 sequence becomes U+FFFD rather than panicking — such an
+/// original path will simply not restore to its exact bytes.
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+        } else {
+            None
+        };
+        match decoded {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `(original_path, deletion_date)` parsed from a `.trashinfo` file.
+/// Err when unreadable, when there is no `Path=` line, or when the
+/// decoded path is not absolute.
+fn parse_trashinfo(info_path: &Path) -> Result<(PathBuf, Option<String>), String> {
+    let raw = fs::read(info_path)
+        .map_err(|e| format!("{}: cannot read trash info: {e}", info_path.display()))?;
+    let text = String::from_utf8_lossy(&raw);
+    let mut original: Option<PathBuf> = None;
+    let mut deletion_date: Option<String> = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("Path=") {
+            let decoded = percent_decode(value.trim());
+            let candidate = PathBuf::from(&decoded);
+            if !candidate.is_absolute() {
+                return Err(format!(
+                    "{}: trash info Path is not absolute: {decoded}",
+                    info_path.display()
+                ));
+            }
+            original = Some(candidate);
+        } else if let Some(value) = line.strip_prefix("DeletionDate=") {
+            deletion_date = Some(value.trim().to_string());
+        }
+    }
+    match original {
+        Some(path) => Ok((path, deletion_date)),
+        None => Err(format!(
+            "{}: trash info has no Path line",
+            info_path.display()
+        )),
+    }
+}
+
+fn trashed_name_from(info_file_name: &str) -> &str {
+    info_file_name
+        .strip_suffix(".trashinfo")
+        .unwrap_or(info_file_name)
+}
+
+pub fn list_trash() -> Vec<TrashEntry> {
+    list_trash_in(&trash_root())
+}
+
+/// List trash entries under `root`. Reads `root/info/*.trashinfo`;
+/// a missing info dir yields an empty vec. Entries are skipped (not
+/// errors) when the info file is unreadable/malformed (no `Path=`
+/// line or a non-absolute path) or when the payload in `root/files`
+/// does not exist — orphan infos stay invisible.
+///
+/// Sorted by deletion date descending (`None` dates last), then by
+/// trashed name ascending.
+pub fn list_trash_in(root: &Path) -> Vec<TrashEntry> {
+    let info_dir = root.join("info");
+    let files_dir = root.join("files");
+    let Ok(read_dir) = fs::read_dir(&info_dir) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for item in read_dir.flatten() {
+        let info_path = item.path();
+        let file_name = item.file_name().to_string_lossy().into_owned();
+        let Some(trashed_name) = file_name.strip_suffix(".trashinfo") else {
+            continue;
+        };
+        if trashed_name.is_empty() {
+            continue;
+        }
+        let Ok((original_path, deletion_date)) = parse_trashinfo(&info_path) else {
+            continue;
+        };
+        let payload_path = files_dir.join(trashed_name);
+        let Ok(metadata) = fs::symlink_metadata(&payload_path) else {
+            continue;
+        };
+        entries.push(TrashEntry {
+            info_path,
+            payload_path,
+            trashed_name: trashed_name.to_string(),
+            original_path,
+            deletion_date,
+            // symlink_metadata: a symlink (even to a dir) is not a dir.
+            is_dir: metadata.file_type().is_dir(),
+        });
+    }
+    entries.sort_by(|a, b| match (&a.deletion_date, &b.deletion_date) {
+        (Some(x), Some(y)) => y.cmp(x).then_with(|| a.trashed_name.cmp(&b.trashed_name)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.trashed_name.cmp(&b.trashed_name),
+    });
+    entries
+}
+
+/// Restore the payload named by `info_path` to its original path and
+/// return that path. Recreates the original parent chain if it was
+/// deleted. Refuses to overwrite an existing original (payload and
+/// info untouched). Payloads move via [`move_entry`] (rename, with
+/// copy+delete cross-device fallback), so a symlink payload restores
+/// as a symlink.
+///
+/// Info cleanup is best-effort: if removing the info file fails after
+/// the payload moved, this still returns `Ok(restored)` — the stale
+/// info is self-healing because [`list_trash_in`] skips infos whose
+/// payload is gone.
+pub fn restore_trash_entry(info_path: &Path) -> Result<PathBuf, String> {
+    let (original_path, _date) = parse_trashinfo(info_path)
+        .map_err(|e| format!("cannot restore {}: {e}", info_path.display()))?;
+    let info_dir = info_path.parent().ok_or_else(|| {
+        format!(
+            "{}: trash info has no parent directory",
+            info_path.display()
+        )
+    })?;
+    let root = info_dir.parent().ok_or_else(|| {
+        format!(
+            "{}: trash info is not under a Trash root",
+            info_path.display()
+        )
+    })?;
+    let file_name = info_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| format!("{}: trash info has no file name", info_path.display()))?;
+    let payload_path = root.join("files").join(trashed_name_from(&file_name));
+    if fs::symlink_metadata(&payload_path).is_err() {
+        return Err(format!(
+            "{}: trashed file missing ({})",
+            info_path.display(),
+            payload_path.display()
+        ));
+    }
+    ensure_absent(&original_path)?;
+    if let Some(parent) = original_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+    }
+    move_entry(&payload_path, &original_path)
+        .map_err(|e| format!("cannot restore {}: {e}", payload_path.display()))?;
+    let _ = fs::remove_file(info_path);
+    Ok(original_path)
+}
+
+pub fn empty_trash() -> Result<usize, String> {
+    empty_trash_in(&trash_root())
+}
+
+/// Permanently remove every payload in `root/files` and every
+/// `*.trashinfo` in `root/info`. Returns the number of payloads
+/// removed. Missing dirs are fine (`Ok(0)` when both are missing).
+/// All entries are attempted: on the first failure the rest are
+/// still removed and that first error is returned at the end
+/// (partial-empty semantics).
+///
+/// Only direct children of `files/` and `info/` are iterated. Removal
+/// keys off `symlink_metadata`, so a symlink payload (even to a dir)
+/// is unlinked, never followed; a real dir payload is removed with
+/// `remove_dir_all`, which unlinks (not follows) symlinks inside it.
+pub fn empty_trash_in(root: &Path) -> Result<usize, String> {
+    let mut first_error: Option<String> = None;
+    let mut removed = 0usize;
+
+    let files_dir = root.join("files");
+    if let Ok(read_dir) = fs::read_dir(&files_dir) {
+        for item in read_dir {
+            let path = match item {
+                Ok(item) => item.path(),
+                Err(e) => {
+                    first_error.get_or_insert_with(|| format!("{}: {e}", files_dir.display()));
+                    continue;
+                }
+            };
+            match remove_payload(&path) {
+                Ok(()) => removed += 1,
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    let info_dir = root.join("info");
+    if let Ok(read_dir) = fs::read_dir(&info_dir) {
+        for item in read_dir {
+            let path = match item {
+                Ok(item) => item.path(),
+                Err(e) => {
+                    first_error.get_or_insert_with(|| format!("{}: {e}", info_dir.display()));
+                    continue;
+                }
+            };
+            if path
+                .file_name()
+                .map(|n| n.to_string_lossy().ends_with(".trashinfo"))
+                .unwrap_or(false)
+            {
+                if let Err(e) = fs::remove_file(&path) {
+                    first_error.get_or_insert_with(|| format!("{}: {e}", path.display()));
+                }
+            }
+        }
+    }
+
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(removed),
+    }
+}
+
+fn remove_payload(path: &Path) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_type = metadata.file_type();
+    if file_type.is_dir() && !file_type.is_symlink() {
+        fs::remove_dir_all(path).map_err(|e| format!("{}: {e}", path.display()))
+    } else {
+        fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))
+    }
+}
+
 pub fn find_collisions(sources: &[PathBuf], dest_dir: &Path) -> Vec<PathBuf> {
     let mut collisions = Vec::new();
     for source in sources {
@@ -677,5 +958,332 @@ mod tests {
         assert_eq!(fs::read(src.join("top.txt")).unwrap(), b"top");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn trash_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let base = temp_dir(tag);
+        let root = base.join("Trash");
+        let files = root.join("files");
+        let info = root.join("info");
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir_all(&info).unwrap();
+        (base, files, info)
+    }
+
+    fn write_info(info_dir: &Path, trashed_name: &str, path_line: &str, date: Option<&str>) {
+        let mut content = format!("[Trash Info]\nPath={path_line}\n");
+        if let Some(date) = date {
+            content.push_str(&format!("DeletionDate={date}\n"));
+        }
+        fs::write(info_dir.join(format!("{trashed_name}.trashinfo")), content).unwrap();
+    }
+
+    #[test]
+    fn percent_decode_handles_valid_and_invalid_sequences() {
+        assert_eq!(percent_decode("/a%20b/%23tag/%25x"), "/a b/#tag/%x");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert_eq!(percent_decode("trailing%"), "trailing%");
+        assert_eq!(percent_decode("short%2"), "short%2");
+        assert_eq!(percent_decode("%41%42"), "AB");
+        assert_eq!(percent_decode("plain"), "plain");
+        // Invalid UTF-8 byte decodes lossily, never panics.
+        assert_eq!(percent_decode("%FF"), "\u{fffd}");
+    }
+
+    #[test]
+    fn trash_root_from_resolves_xdg_home_and_fallback() {
+        assert_eq!(
+            trash_root_from(Some(PathBuf::from("/xdg")), Some(PathBuf::from("/home/u"))),
+            PathBuf::from("/xdg/Trash")
+        );
+        assert_eq!(
+            trash_root_from(None, Some(PathBuf::from("/home/u"))),
+            PathBuf::from("/home/u/.local/share/Trash")
+        );
+        // Relative or empty XDG is ignored.
+        assert_eq!(
+            trash_root_from(
+                Some(PathBuf::from("rel/data")),
+                Some(PathBuf::from("/home/u"))
+            ),
+            PathBuf::from("/home/u/.local/share/Trash")
+        );
+        assert_eq!(
+            trash_root_from(Some(PathBuf::new()), Some(PathBuf::from("/home/u"))),
+            PathBuf::from("/home/u/.local/share/Trash")
+        );
+        let fallback = trash_root_from(None, None);
+        assert_eq!(fallback, std::env::temp_dir().join("folder-trash"));
+        assert_eq!(
+            trash_root_from(None, Some(PathBuf::new())),
+            std::env::temp_dir().join("folder-trash")
+        );
+    }
+
+    #[test]
+    fn list_trash_parses_skips_orphans_and_malformed_and_sorts() {
+        let (base, files, info) = trash_fixture("trash-list");
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let enc = |p: &Path| p.to_string_lossy().replace(' ', "%20");
+
+        fs::write(files.join("a.txt"), b"a").unwrap();
+        fs::write(files.join("b c.rs"), b"b").unwrap();
+        fs::create_dir(files.join("dir1")).unwrap();
+        fs::write(files.join("bad"), b"bad").unwrap();
+        fs::write(files.join("rel"), b"rel").unwrap();
+
+        write_info(
+            &info,
+            "a.txt",
+            &enc(&home.join("a.txt")),
+            Some("2024-01-02T03:04:05"),
+        );
+        write_info(
+            &info,
+            "b c.rs",
+            &enc(&home.join("b c.rs")),
+            Some("2025-06-07T08:09:10"),
+        );
+        write_info(&info, "dir1", &enc(&home.join("dir1")), None);
+        // Orphan: info without payload -> skipped.
+        write_info(
+            &info,
+            "ghost.txt",
+            &enc(&home.join("ghost.txt")),
+            Some("2026-01-01T00:00:00"),
+        );
+        // Malformed: no Path line -> skipped.
+        fs::write(
+            info.join("bad.trashinfo"),
+            "[Trash Info]\nDeletionDate=2024-01-01T00:00:00\n",
+        )
+        .unwrap();
+        // Malformed: relative Path -> skipped.
+        write_info(&info, "rel", "relative/rel", Some("2024-01-01T00:00:00"));
+
+        let root = base.join("Trash");
+        let entries = list_trash_in(&root);
+        let names: Vec<&str> = entries.iter().map(|e| e.trashed_name.as_str()).collect();
+        // Newest first, undated last.
+        assert_eq!(names, ["b c.rs", "a.txt", "dir1"]);
+
+        let by_name = |n: &str| entries.iter().find(|e| e.trashed_name == n).unwrap();
+        assert_eq!(by_name("b c.rs").original_path, home.join("b c.rs"));
+        assert_eq!(
+            by_name("b c.rs").deletion_date.as_deref(),
+            Some("2025-06-07T08:09:10")
+        );
+        assert_eq!(by_name("a.txt").original_path, home.join("a.txt"));
+        assert!(!by_name("a.txt").is_dir);
+        assert!(by_name("dir1").is_dir);
+        assert_eq!(by_name("dir1").deletion_date, None);
+        assert_eq!(by_name("dir1").payload_path, files.join("dir1"));
+        assert_eq!(by_name("a.txt").info_path, info.join("a.txt.trashinfo"));
+
+        // Missing info dir -> empty, not a panic.
+        assert!(list_trash_in(&base.join("no-such-root")).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_trash_file_recreates_parent_chain_and_clears_info() {
+        let (base, files, info) = trash_fixture("trash-restore-file");
+        let original = base.join("gone/deep/a.txt");
+        fs::write(files.join("a.txt"), b"restored").unwrap();
+        write_info(
+            &info,
+            "a.txt",
+            &original.to_string_lossy(),
+            Some("2024-01-02T03:04:05"),
+        );
+        let info_path = info.join("a.txt.trashinfo");
+
+        let restored = restore_trash_entry(&info_path).unwrap();
+        assert_eq!(restored, original);
+        assert_eq!(fs::read(&original).unwrap(), b"restored");
+        assert!(fs::symlink_metadata(files.join("a.txt")).is_err());
+        assert!(fs::symlink_metadata(&info_path).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_trash_dir_restores_recursively() {
+        let (base, files, info) = trash_fixture("trash-restore-dir");
+        let original = base.join("orig-dir");
+        fs::create_dir_all(files.join("dir1/sub")).unwrap();
+        fs::write(files.join("dir1/top.txt"), b"top").unwrap();
+        fs::write(files.join("dir1/sub/nested.txt"), b"nested").unwrap();
+        write_info(&info, "dir1", &original.to_string_lossy(), None);
+        let info_path = info.join("dir1.trashinfo");
+
+        assert_eq!(restore_trash_entry(&info_path).unwrap(), original);
+        assert_eq!(fs::read(original.join("top.txt")).unwrap(), b"top");
+        assert_eq!(
+            fs::read(original.join("sub/nested.txt")).unwrap(),
+            b"nested"
+        );
+        assert!(fs::symlink_metadata(files.join("dir1")).is_err());
+        assert!(fs::symlink_metadata(&info_path).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_trash_collision_leaves_payload_and_info_untouched() {
+        let (base, files, info) = trash_fixture("trash-restore-collision");
+        let original = base.join("a.txt");
+        fs::write(&original, b"existing").unwrap();
+        fs::write(files.join("a.txt"), b"trashed").unwrap();
+        write_info(&info, "a.txt", &original.to_string_lossy(), None);
+        let info_path = info.join("a.txt.trashinfo");
+
+        let err = restore_trash_entry(&info_path).unwrap_err();
+        assert!(err.contains("a.txt"), "error names path: {err}");
+        assert_eq!(fs::read(&original).unwrap(), b"existing");
+        assert_eq!(fs::read(files.join("a.txt")).unwrap(), b"trashed");
+        assert!(info_path.exists());
+        // Broken symlink at original also counts as a collision (never overwrite).
+        fs::remove_file(&original).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("no-such-target", &original).unwrap();
+        #[cfg(unix)]
+        {
+            assert!(restore_trash_entry(&info_path).is_err());
+            assert_eq!(fs::read(files.join("a.txt")).unwrap(), b"trashed");
+            assert!(info_path.exists());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restore_trash_missing_payload_and_malformed_info_are_err() {
+        let (base, _files, info) = trash_fixture("trash-restore-missing");
+        let original = base.join("a.txt");
+        write_info(&info, "a.txt", &original.to_string_lossy(), None);
+        let err = restore_trash_entry(&info.join("a.txt.trashinfo")).unwrap_err();
+        assert!(err.contains("missing"), "error explains: {err}");
+
+        fs::write(info.join("bad.trashinfo"), "[Trash Info]\n").unwrap();
+        assert!(restore_trash_entry(&info.join("bad.trashinfo")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_trash_symlink_payload_restores_the_link() {
+        let (base, files, info) = trash_fixture("trash-restore-symlink");
+        let target = base.join("real/target.txt");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, b"real").unwrap();
+        let original = base.join("link.txt");
+        std::os::unix::fs::symlink(&target, files.join("link.txt")).unwrap();
+        write_info(&info, "link.txt", &original.to_string_lossy(), None);
+        // Symlink-to-file payload lists as non-dir.
+        let entries = list_trash_in(&base.join("Trash"));
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_dir);
+
+        assert_eq!(
+            restore_trash_entry(&info.join("link.txt.trashinfo")).unwrap(),
+            original
+        );
+        let meta = fs::symlink_metadata(&original).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(fs::read_link(&original).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"real");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_trash_info_removal_failure_still_reports_restored() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (base, files, info) = trash_fixture("trash-restore-infofail");
+        let original = base.join("a.txt");
+        fs::write(files.join("a.txt"), b"data").unwrap();
+        write_info(&info, "a.txt", &original.to_string_lossy(), None);
+        let info_path = info.join("a.txt.trashinfo");
+        // Read-only info dir: payload move succeeds, info removal fails.
+        // Documented choice: still Ok(restored); stale info is skipped by
+        // list_trash_in because its payload is gone.
+        fs::set_permissions(&info, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = restore_trash_entry(&info_path);
+        fs::set_permissions(&info, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(result.unwrap(), original);
+        assert_eq!(fs::read(&original).unwrap(), b"data");
+        assert!(
+            info_path.exists(),
+            "info left behind is the documented choice"
+        );
+        assert!(list_trash_in(&base.join("Trash")).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_trash_removes_mixed_payloads_and_infos() {
+        let (base, files, info) = trash_fixture("trash-empty");
+        fs::write(files.join("a.txt"), b"a").unwrap();
+        fs::create_dir_all(files.join("dir1/sub")).unwrap();
+        fs::write(files.join("dir1/sub/x.txt"), b"x").unwrap();
+        // Symlink to a real dir outside the trash: must unlink the link
+        // only, leaving the target tree intact.
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        std::os::unix::fs::symlink(&outside, files.join("linkdir")).unwrap();
+        for name in ["a.txt", "dir1", "linkdir"] {
+            write_info(&info, name, &base.join(name).to_string_lossy(), None);
+        }
+
+        assert_eq!(empty_trash_in(&base.join("Trash")).unwrap(), 3);
+        assert_eq!(fs::read_dir(&files).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&info).unwrap().count(), 0);
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+
+        // Already empty, and a wholly missing root, both Ok(0).
+        assert_eq!(empty_trash_in(&base.join("Trash")).unwrap(), 0);
+        assert_eq!(empty_trash_in(&base.join("no-such-root")).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_trash_partial_failure_attempts_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (base, files, info) = trash_fixture("trash-empty-partial");
+        let stuck = files.join("stuck");
+        fs::create_dir(&stuck).unwrap();
+        fs::write(stuck.join("inner.txt"), b"inner").unwrap();
+        fs::write(files.join("good.txt"), b"good").unwrap();
+        write_info(&info, "stuck", &base.join("stuck").to_string_lossy(), None);
+        write_info(
+            &info,
+            "good.txt",
+            &base.join("good.txt").to_string_lossy(),
+            None,
+        );
+        // Read-only payload dir: its contents cannot be unlinked.
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+        let result = empty_trash_in(&base.join("Trash"));
+        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(result.is_err(), "first failure is reported: {result:?}");
+        assert!(fs::symlink_metadata(files.join("good.txt")).is_err());
+        assert!(stuck.join("inner.txt").exists());
+        assert_eq!(fs::read_dir(&info).unwrap().count(), 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
