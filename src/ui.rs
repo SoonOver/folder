@@ -541,16 +541,17 @@ pub enum ReaderState {
         /// instead of the virtualized line view. Never set while
         /// editing; toggling it never touches the buffer/dirty state.
         preview_md: bool,
-        /// Memoized markdown preview: hash of the buffer text
-        /// `md_blocks` was built from (`0` = never built) and the
-        /// parsed blocks. Rebuilt once when the shown preview's
-        /// hash differs; typing in edit mode never touches them.
-        md_cache_hash: u64,
+        /// Memoized markdown preview: key (buffer text + parent
+        /// directory) `md_blocks` was built from (`None` = never
+        /// built) and the parsed blocks. Rebuilt once when the shown
+        /// preview's key differs; typing in edit mode never touches them.
+        md_cache_hash: Option<u64>,
         md_blocks: Vec<MdBlock>,
         /// Highlighted code-block jobs for this preview, keyed by a
-        /// hash of (lang, truncated text, font); cleared wholesale
-        /// when it grows past 32 entries.
+        /// hash of (lang, truncated text, font); evict-oldest past
+        /// 64 entries (`md_code_job_order` tracks insertion order).
         md_code_jobs: HashMap<u64, Arc<egui::text::LayoutJob>>,
+        md_code_job_order: VecDeque<u64>,
         /// Find & Replace bar (edit mode only, never for truncated
         /// previews — find/replace are edit operations). Per-tab
         /// state, so each file keeps its own find session across
@@ -3608,6 +3609,7 @@ impl FileManagerApp {
                     md_cache_hash,
                     md_blocks,
                     md_code_jobs,
+                    md_code_job_order,
                     find_bar_open,
                     find_query,
                     replace_text,
@@ -3962,17 +3964,21 @@ impl FileManagerApp {
                         // buffer hash changed; per-frame work is
                         // widget rendering over the cached blocks.
                         let file_dir = path.parent().map(|dir| dir.to_path_buf());
-                        if md_cache_needs_rebuild(*md_cache_hash, buffer) {
-                            *md_blocks = build_markdown_blocks(
-                                buffer,
-                                file_dir.as_deref().unwrap_or_else(|| Path::new("")),
-                            );
-                            *md_cache_hash = md_text_hash(buffer);
+                        let base_dir = file_dir.as_deref().unwrap_or_else(|| Path::new(""));
+                        if md_cache_needs_rebuild(*md_cache_hash, buffer, base_dir) {
+                            *md_blocks = build_markdown_blocks(buffer, base_dir);
+                            *md_cache_hash = Some(md_cache_key(buffer, base_dir));
                         }
                         egui::ScrollArea::vertical()
                             .max_height(editor_max_height)
                             .show(ui, |ui| {
-                                render_markdown_blocks(ui, md_blocks, md_code_jobs, 0);
+                                render_markdown_blocks(
+                                    ui,
+                                    md_blocks,
+                                    md_code_jobs,
+                                    md_code_job_order,
+                                    0,
+                                );
                             });
                     } else if buffer.is_empty() {
                         egui::ScrollArea::both()
@@ -8785,9 +8791,10 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     run_plan,
                     is_markdown,
                     preview_md: false,
-                    md_cache_hash: 0,
+                    md_cache_hash: None,
                     md_blocks: Vec::new(),
                     md_code_jobs: HashMap::new(),
+                    md_code_job_order: VecDeque::new(),
                     find_bar_open: false,
                     find_query: String::new(),
                     replace_text: String::new(),
@@ -9894,27 +9901,30 @@ pub(crate) enum MdBlock {
 }
 
 /// One list item: `indent` is the nesting depth (0 = outermost; the
-/// rendered bullet/number prefix is already the first segment, as in
-/// the old per-frame renderer). `blocks` holds content that followed
-/// the item's inline text (nested lists, code blocks, ...).
+/// rendered bullet/number prefix is already the first segment of the
+/// first body paragraph, as in the old per-frame renderer). `body`
+/// is the item's content in source order (paragraphs, code blocks,
+/// nested lists, quotes, ...), so rendering is ordered by construction.
 #[derive(Clone)]
 pub(crate) struct ListItem {
     indent: usize,
-    segments: Vec<InlineSeg>,
-    blocks: Vec<MdBlock>,
-    dim_block: bool,
+    body: Vec<MdBlock>,
 }
 
-/// Hash of the exact buffer text the markdown preview is built from.
-fn md_text_hash(text: &str) -> u64 {
+/// Memo key for the markdown preview: hash of the buffer text plus
+/// the file's parent directory (link targets resolve against it, so
+/// a rename/move retarget must rebuild even for identical text).
+fn md_cache_key(text: &str, base_dir: &Path) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
+    base_dir.hash(&mut hasher);
     hasher.finish()
 }
 
-/// Whether the cached blocks no longer match `text`.
-fn md_cache_needs_rebuild(cached_hash: u64, text: &str) -> bool {
-    cached_hash != md_text_hash(text)
+/// Whether the cached blocks no longer match `(text, base_dir)`.
+/// `None` means never built.
+fn md_cache_needs_rebuild(cached_key: Option<u64>, text: &str, base_dir: &Path) -> bool {
+    cached_key != Some(md_cache_key(text, base_dir))
 }
 
 /// Resolve a markdown link destination to something `opener::open`
@@ -10106,6 +10116,7 @@ fn show_md_code_block(
     raw: &str,
     lang: Option<&str>,
     cache: &mut HashMap<u64, Arc<egui::text::LayoutJob>>,
+    order: &mut VecDeque<u64>,
 ) {
     const MAX_CODE_LINES: usize = 1_000;
     let token = lang.unwrap_or("");
@@ -10133,11 +10144,19 @@ fn show_md_code_block(
     let job = if let Some(cached) = cache.get(&key) {
         Arc::clone(cached)
     } else {
-        if cache.len() > 32 {
-            cache.clear();
-        }
         let built = Arc::new(build_highlighted_job_for_token(&shown, token, &font_id));
         cache.insert(key, Arc::clone(&built));
+        if !order.contains(&key) {
+            order.push_back(key);
+        }
+        // Evict oldest-inserted past the cap (never clear-all: a
+        // document with >64 code blocks keeps its most recent jobs).
+        while cache.len() > 64 {
+            let Some(victim) = order.pop_front() else {
+                break;
+            };
+            cache.remove(&victim);
+        }
         built
     };
     ui.add(egui::Label::new((*job).clone()));
@@ -10295,39 +10314,35 @@ impl MdBuilder {
             .rev()
             .find_map(|pending| pending.as_mut())
         {
-            item.blocks.push(block);
+            item.body.push(block);
         } else {
             self.root.push(block);
         }
     }
 
-    fn append_to_item(item: &mut ListItem, segs: Vec<InlineSeg>) {
-        if !item.segments.is_empty() {
-            let mut br = InlineSeg::plain(String::new());
-            br.break_after = true;
-            item.segments.push(br);
-        }
-        item.segments.extend(segs);
-    }
-
     /// Move the pending paragraph segments to their block: the open
-    /// list item's segments, a standalone `Image` block, or a
-    /// `Paragraph` block in the current destination.
+    /// list item's body (even inside a blockquote — the finished
+    /// list is what gets wrapped by the quote at render time), a
+    /// standalone `Image` block, or a `Paragraph` block in the
+    /// current destination.
     fn flush_para(&mut self, space_after: bool) {
         if self.walk.para.is_empty() {
             return;
         }
         let segs = std::mem::take(&mut self.walk.para);
-        if self.quote_stack.is_empty() {
-            if let Some(item) = self
-                .item_stack
-                .iter_mut()
-                .rev()
-                .find_map(|pending| pending.as_mut())
-            {
-                Self::append_to_item(item, segs);
-                return;
-            }
+        if let Some(item) = self
+            .item_stack
+            .iter_mut()
+            .rev()
+            .find_map(|pending| pending.as_mut())
+        {
+            let dim_block = self.blockquote_depth > 0;
+            item.body.push(MdBlock::Paragraph {
+                segments: segs,
+                dim_block,
+                space_after: false,
+            });
+            return;
         }
         if segs.len() == 1 && segs[0].dim {
             let text = segs[0].text.clone();
@@ -10425,6 +10440,7 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                     if b.blockquote_depth > 0 {
                         let pre = "\u{2502} ".repeat(b.blockquote_depth);
                         b.walk.push_plain(pre);
+                        b.quote_prefix_on_line = true;
                     }
                     let depth = b.list_stack.len();
                     let prefix = match b.list_stack.last_mut() {
@@ -10442,9 +10458,7 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                     b.walk.push_plain(prefix);
                     b.item_stack.push(Some(ListItem {
                         indent: depth.saturating_sub(1),
-                        segments: Vec::new(),
-                        blocks: Vec::new(),
-                        dim_block: b.blockquote_depth > 0,
+                        body: Vec::new(),
                     }));
                 }
                 Tag::Table(_) => {
@@ -10543,7 +10557,12 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                     match item {
                         Some(mut item) => {
                             if let Some(segs) = tight {
-                                MdBuilder::append_to_item(&mut item, segs);
+                                let dim_block = b.blockquote_depth > 0;
+                                item.body.push(MdBlock::Paragraph {
+                                    segments: segs,
+                                    dim_block,
+                                    space_after: false,
+                                });
                             }
                             if let Some(ctx) = b.list_stack.last_mut() {
                                 ctx.items.push(item);
@@ -10694,6 +10713,7 @@ fn render_markdown_blocks(
     ui: &mut egui::Ui,
     blocks: &[MdBlock],
     code_cache: &mut HashMap<u64, Arc<egui::text::LayoutJob>>,
+    code_order: &mut VecDeque<u64>,
     quote_depth: usize,
 ) {
     const MAX_TABLE_ROWS: usize = 1_000;
@@ -10723,7 +10743,7 @@ fn render_markdown_blocks(
                 if quote_depth > 0 {
                     ui.label(egui::RichText::new("\u{2502} ".repeat(quote_depth)).weak());
                 }
-                show_md_code_block(ui, text, lang.as_deref(), code_cache);
+                show_md_code_block(ui, text, lang.as_deref(), code_cache, code_order);
                 ui.add_space(4.0);
             }
             MdBlock::Mermaid { text, diagram } => {
@@ -10734,9 +10754,18 @@ fn render_markdown_blocks(
                 ui.add_space(4.0);
             }
             MdBlock::List { items } => {
+                // Ordered body: the first paragraph carries the
+                // bullet prefix; every block renders in source order.
                 for item in items {
-                    flush_md_segments(ui, &item.segments, None, false, item.dim_block);
-                    render_markdown_blocks(ui, &item.blocks, code_cache, quote_depth);
+                    for block in &item.body {
+                        render_markdown_blocks(
+                            ui,
+                            std::slice::from_ref(block),
+                            code_cache,
+                            code_order,
+                            quote_depth,
+                        );
+                    }
                 }
             }
             MdBlock::Table {
@@ -10772,7 +10801,7 @@ fn render_markdown_blocks(
                 }
             }
             MdBlock::BlockQuote { blocks } => {
-                render_markdown_blocks(ui, blocks, code_cache, quote_depth + 1);
+                render_markdown_blocks(ui, blocks, code_cache, code_order, quote_depth + 1);
             }
             MdBlock::Hr => {
                 ui.separator();
@@ -11759,8 +11788,18 @@ mod tests {
             MdBlock::List { items } => {
                 assert_eq!(items.len(), 2);
                 assert_eq!(items[0].indent, 0);
-                assert!(joined(&items[0].segments).contains("\u{2022} one"));
-                assert!(joined(&items[1].segments).contains("\u{2022} two"));
+                match &items[0].body[0] {
+                    MdBlock::Paragraph { segments, .. } => {
+                        assert!(joined(segments).contains("\u{2022} one"));
+                    }
+                    _ => panic!("expected item paragraph"),
+                }
+                match &items[1].body[0] {
+                    MdBlock::Paragraph { segments, .. } => {
+                        assert!(joined(segments).contains("\u{2022} two"));
+                    }
+                    _ => panic!("expected item paragraph"),
+                }
             }
             _ => panic!("expected list"),
         }
@@ -11806,16 +11845,96 @@ mod tests {
 
     #[test]
     fn md_cache_hash_stable_and_change_sensitive() {
-        assert_eq!(md_text_hash("same text"), md_text_hash("same text"));
+        let dir = Path::new("/tmp/docs");
+        assert_eq!(
+            md_cache_key("same text", dir),
+            md_cache_key("same text", dir)
+        );
         assert!(!md_cache_needs_rebuild(
-            md_text_hash("same text"),
-            "same text"
+            Some(md_cache_key("same text", dir)),
+            "same text",
+            dir
         ));
         assert!(md_cache_needs_rebuild(
-            md_text_hash("same text"),
-            "changed text"
+            Some(md_cache_key("same text", dir)),
+            "changed text",
+            dir
         ));
-        assert!(md_cache_needs_rebuild(0, "anything"));
+        // Never-built sentinel and a changed base dir (rename/move
+        // retarget) both require a rebuild.
+        assert!(md_cache_needs_rebuild(None, "same text", dir));
+        assert!(md_cache_needs_rebuild(
+            Some(md_cache_key("same text", dir)),
+            "same text",
+            Path::new("/tmp/other")
+        ));
+    }
+
+    #[test]
+    fn md_quoted_lists_keep_bar_bullet_order_and_structure() {
+        let joined = |segs: &[InlineSeg]| segs.iter().map(|s| s.text.as_str()).collect::<String>();
+        for md in ["> - one\n>\n> - two\n", "> - one\n> - two\n"] {
+            let blocks = build_markdown_blocks(md, Path::new("/tmp/docs"));
+            assert_eq!(blocks.len(), 1, "one top-level block for {md:?}");
+            match &blocks[0] {
+                MdBlock::BlockQuote { blocks } => {
+                    assert_eq!(blocks.len(), 1, "no standalone paragraphs in quote");
+                    match &blocks[0] {
+                        MdBlock::List { items } => {
+                            assert_eq!(items.len(), 2);
+                            for (item, want) in items.iter().zip(["one", "two"]) {
+                                match &item.body[0] {
+                                    MdBlock::Paragraph { segments, .. } => {
+                                        assert_eq!(
+                                            joined(segments),
+                                            format!("\u{2502} \u{2022} {want}")
+                                        );
+                                    }
+                                    _ => panic!("expected item paragraph"),
+                                }
+                            }
+                        }
+                        _ => panic!("expected list inside blockquote"),
+                    }
+                }
+                _ => panic!("expected blockquote"),
+            }
+        }
+    }
+
+    #[test]
+    fn md_list_item_body_keeps_source_order() {
+        let md = "- first\n\n  ```\n  code\n  ```\n\n  second\n";
+        let blocks = build_markdown_blocks(md, Path::new("/tmp/docs"));
+        let joined = |segs: &[InlineSeg]| segs.iter().map(|s| s.text.as_str()).collect::<String>();
+        match &blocks[0] {
+            MdBlock::List { items } => {
+                assert_eq!(items.len(), 1);
+                let kinds: Vec<&str> = items[0]
+                    .body
+                    .iter()
+                    .map(|block| match block {
+                        MdBlock::Paragraph { .. } => "paragraph",
+                        MdBlock::Code { .. } => "code",
+                        _ => "other",
+                    })
+                    .collect();
+                assert_eq!(kinds, ["paragraph", "code", "paragraph"]);
+                match &items[0].body[0] {
+                    MdBlock::Paragraph { segments, .. } => {
+                        assert!(joined(segments).contains("first"));
+                    }
+                    _ => panic!("expected first paragraph"),
+                }
+                match &items[0].body[2] {
+                    MdBlock::Paragraph { segments, .. } => {
+                        assert_eq!(joined(segments), "second");
+                    }
+                    _ => panic!("expected second paragraph"),
+                }
+            }
+            _ => panic!("expected list"),
+        }
     }
 
     #[test]
@@ -12140,9 +12259,10 @@ mod tests {
             run_plan: None,
             is_markdown: false,
             preview_md: false,
-            md_cache_hash: 0,
+            md_cache_hash: None,
             md_blocks: Vec::new(),
             md_code_jobs: HashMap::new(),
+            md_code_job_order: VecDeque::new(),
             find_bar_open: false,
             find_query: String::new(),
             replace_text: String::new(),
