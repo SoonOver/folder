@@ -8,8 +8,9 @@ use crate::fs_ops::{
     restore_trash_entry, sort_entries, trash_entry, Entry, SortKey, TrashEntry,
 };
 use crate::git::{
-    commit_staged, detect_repo, diff_for_file, load_ignore_matcher, recent_commits, stage_file,
-    staged_count, status_entries, unstage_file, GitEntry, IgnoreMatcher, RepoInfo,
+    commit_staged, detect_repo, diff_for_file, load_ignore_matcher, push_current, recent_commits,
+    stage_file, staged_count, status_entries, unstage_file, upstream_status, GitEntry,
+    IgnoreMatcher, RepoInfo,
 };
 use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
@@ -476,6 +477,32 @@ fn git_status_color(status: char) -> egui::Color32 {
 /// `git` core re-validates both conditions before running `git commit`.
 fn commit_enabled(staged: usize, message: &str) -> bool {
     staged > 0 && !message.trim().is_empty()
+}
+
+/// Short English label for a known upstream status (`(ahead, behind)`),
+/// matching the panel's English label mix ("Changes"/"Log",
+/// "No changes.", "N staged"); only notices/errors are Indonesian.
+/// `None` (no upstream configured/resolvable) → "no upstream".
+/// Pure, unit-tested; the unknown/`Err` state never reaches here —
+/// the panel renders `? upstream` for it (see `git_upstream`).
+fn upstream_label(status: Option<(usize, usize)>) -> String {
+    match status {
+        None => "no upstream".to_string(),
+        Some((0, 0)) => "up to date".to_string(),
+        Some((ahead, 0)) => format!("ahead {ahead}"),
+        Some((0, behind)) => format!("behind {behind}"),
+        Some((ahead, behind)) => format!("ahead {ahead}, behind {behind}"),
+    }
+}
+
+/// Whether the Push button should be enabled: only when a known
+/// upstream exists and there is at least one commit to send. With
+/// `ahead == 0` a push would be a no-op (up to date) or rejected
+/// non-fast-forward (behind-only), so it stays disabled rather than
+/// surfacing a pointless git error; the core still re-validates the
+/// upstream before running `git push` as defense in depth.
+fn push_enabled(status: Option<(usize, usize)>) -> bool {
+    matches!(status, Some((ahead, _)) if ahead > 0)
 }
 
 /// Toolbar flex widths `(crumbs, path, search)` for a given REMAINING
@@ -1565,6 +1592,14 @@ pub struct FileManagerApp {
     /// every `refresh_git_data`; `None` = unknown (count query
     /// failed), rendered as `? staged` with Commit disabled.
     git_staged_count: Option<usize>,
+    /// Upstream `(ahead, behind)` from the core `upstream_status`,
+    /// refreshed on every `refresh_git_data`; mirrors
+    /// `git_staged_count`'s unknown handling with one more layer:
+    /// outer `None` = unknown (query failed / not yet refreshed),
+    /// rendered as `? upstream` muted with Push disabled; inner
+    /// `None` = known no-upstream; inner `Some((ahead, behind))` =
+    /// known counts via `upstream_label`.
+    git_upstream: Option<Option<(usize, usize)>>,
     /// Previous-frame focus of the commit-message field, so global
     /// shortcuts (Backspace/Delete/Ctrl+L/F/H) stay inert while
     /// typing there. Reset whenever the panel renders without the
@@ -1706,6 +1741,7 @@ impl Default for FileManagerApp {
             git_notice: None,
             git_commit_msg: String::new(),
             git_staged_count: None,
+            git_upstream: None,
             git_commit_has_focus: false,
             git_tab: GitTab::Changes,
             respect_gitignore: false,
@@ -1793,6 +1829,7 @@ impl FileManagerApp {
         // draft intentionally survives (cleared only on commit).
         self.git_notice = None;
         self.git_staged_count = None;
+        self.git_upstream = None;
         self.git_commit_has_focus = false;
         if !same_root {
             self.gitignore_matcher = None;
@@ -2215,6 +2252,13 @@ impl FileManagerApp {
         // status would only spam the panel; real status/log/diff
         // failures still surface via `git_error` below.
         self.git_staged_count = staged_count(&info.root).ok();
+        // Upstream counts for the Push gate/label, same cadence and
+        // same silent-unknown handling as the staged count above:
+        // `Err` (e.g. a non-repo/racing root or a failing `rev-list`
+        // in a repo context) → outer `None` (`? upstream`, Push
+        // disabled) with no error line, so a refresh never spams a
+        // dialog; a real push failure still surfaces via `git_error`.
+        self.git_upstream = upstream_status(&info.root).ok();
         match status_entries(&info.root) {
             Ok(entries) => {
                 self.git_entries = entries;
@@ -2351,6 +2395,51 @@ impl FileManagerApp {
             }
             Err(err) => {
                 self.git_error = Some(format!("Commit gagal, ya.\nDetail: {err}"));
+            }
+        }
+    }
+
+    /// Pushes the current branch to its upstream. Synchronous on the
+    /// UI thread (see `git_stage_toggle`/`git_commit`): a local
+    /// `git push` blocks the panel until git answers, acceptable v1
+    /// with no async worker machinery. The button is gated by
+    /// `push_enabled`, and the core re-validates the upstream before
+    /// pushing (plain `git push`, never force) as defense in depth.
+    /// Success refreshes (counts go to `(0, 0)`) and shows the
+    /// Indonesian notice — appended with the core's summary line when
+    /// it is non-empty (usually empty: git writes its summary to
+    /// stderr). Failure keeps the panel intact and sets `git_error`.
+    fn git_push(&mut self) {
+        if !self.git_panel_open {
+            return;
+        }
+        let Some(info) = self.repo_info.clone() else {
+            return;
+        };
+        let Some(status) = self.git_upstream else {
+            return;
+        };
+        if !push_enabled(status) {
+            return;
+        }
+        self.git_notice = None;
+        self.git_error = None;
+        match push_current(&info.root) {
+            Ok(summary) => {
+                self.refresh_git_data();
+                // A refresh failure wins: never co-display the
+                // success notice beside a fresh `git_error`.
+                if self.git_error.is_none() {
+                    let summary = summary.trim();
+                    self.git_notice = Some(if summary.is_empty() {
+                        "Push berhasil, ya.".to_string()
+                    } else {
+                        format!("Push berhasil, ya. {summary}")
+                    });
+                }
+            }
+            Err(err) => {
+                self.git_error = Some(format!("Push gagal, ya.\nDetail: {err}"));
             }
         }
     }
@@ -4386,6 +4475,35 @@ impl FileManagerApp {
         if close {
             self.git_panel_open = false;
             return;
+        }
+        // Upstream/Push row under the header (both tabs, like the
+        // header itself — pushing is not Changes-specific; the
+        // Commit footer would hide it on the Log tab and squeeze
+        // the commit-message field). Unknown (`Err` on refresh)
+        // shows muted `? upstream` with Push disabled, mirroring
+        // `? staged`; known no-upstream shows muted `no upstream`.
+        let mut push_clicked = false;
+        ui.horizontal(|ui| {
+            let (text, muted, enabled) = match self.git_upstream {
+                Some(status) => (
+                    upstream_label(status),
+                    status.is_none(),
+                    push_enabled(status),
+                ),
+                None => ("? upstream".to_string(), true, false),
+            };
+            let text = if muted {
+                egui::RichText::new(text).color(egui::Color32::GRAY)
+            } else {
+                egui::RichText::new(text)
+            };
+            ui.label(text);
+            if ui.add_enabled(enabled, egui::Button::new("Push")).clicked() {
+                push_clicked = true;
+            }
+        });
+        if push_clicked {
+            self.git_push();
         }
         if let Some(notice) = &self.git_notice {
             ui.label(egui::RichText::new(notice).color(egui::Color32::from_rgb(110, 200, 110)));
@@ -20348,6 +20466,24 @@ mod tests {
         assert!(!commit_enabled(1, "   \t\n "));
         assert!(commit_enabled(1, "a real message"));
         assert!(commit_enabled(3, "  padded message  "));
+    }
+
+    #[test]
+    fn upstream_label_covers_all_shapes() {
+        assert_eq!(upstream_label(None), "no upstream");
+        assert_eq!(upstream_label(Some((0, 0))), "up to date");
+        assert_eq!(upstream_label(Some((2, 0))), "ahead 2");
+        assert_eq!(upstream_label(Some((0, 3))), "behind 3");
+        assert_eq!(upstream_label(Some((2, 1))), "ahead 2, behind 1");
+    }
+
+    #[test]
+    fn push_enabled_requires_known_ahead() {
+        assert!(!push_enabled(None));
+        assert!(!push_enabled(Some((0, 0))));
+        assert!(!push_enabled(Some((0, 5))));
+        assert!(push_enabled(Some((1, 0))));
+        assert!(push_enabled(Some((3, 2))));
     }
 
     #[test]
