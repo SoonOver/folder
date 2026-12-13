@@ -5093,7 +5093,16 @@ impl GridModel for XlsxGridAdapter<'_> {
                 text = text.underline();
             }
             // Fill is painted as the full cell rect by the grid (see
-            // `cell_visual_style`), not as a text background.
+            // `cell_visual_style`), not as a text background; on light
+            // fills force dark text so the glyphs stay readable.
+            if let Some(dark) = cell
+                .fill_color
+                .as_deref()
+                .and_then(parse_hex_color)
+                .and_then(fill_text_color)
+            {
+                text = text.color(dark);
+            }
             if let Some(size) = cell.font_size_pt {
                 if size.is_finite() {
                     // egui font sizes are points-ish pixels; use the
@@ -5499,6 +5508,22 @@ fn parse_hex_color(text: &str) -> Option<egui::Color32> {
     ))
 }
 
+/// Text colour to paint on a cell with fill `fill`: dark text on
+/// light fills (where the theme's light text would be unreadable),
+/// `None` on dark fills (keep the theme default). Threshold:
+/// perceived brightness `(0.299R + 0.587G + 0.114B) / 255 > 0.6`
+/// (grey 153 sits exactly on the boundary and keeps theme text).
+fn fill_text_color(fill: egui::Color32) -> Option<egui::Color32> {
+    let brightness =
+        (0.299 * f32::from(fill.r()) + 0.587 * f32::from(fill.g()) + 0.114 * f32::from(fill.b()))
+            / 255.0;
+    if brightness > 0.6 {
+        Some(egui::Color32::from_rgb(24, 24, 24))
+    } else {
+        None
+    }
+}
+
 /// Format a colour as uppercase `"#RRGGBB"` (alpha dropped), the
 /// shape `XlsxCell::fill_color` carries.
 fn format_hex_color(color: egui::Color32) -> String {
@@ -5543,33 +5568,64 @@ fn format_number_with_code(value: f64, code: &str) -> Option<String> {
     })
 }
 
-/// Whether a number-format code is a date/time code: (ignoring
-/// `"…"` quoted literal segments) it contains `y` or `d`, or it
-/// contains `m` together with `h` or `s` (time-only codes like
-/// `hh:mm:ss` / `mm:ss` have minutes but no year/day letters).
+/// Whether a number-format code is a date/time code this formatter
+/// handles: (ignoring `"…"` quoted literals, `\x` escapes and
+/// `[...]` bracketed prefixes — colour/locale instructions whose
+/// letters never count) it contains `y` or `d`, or `m` together
+/// with `h`/`s`. Elapsed-time codes (`[h]:mm:ss`, `[hh]:mm`) are
+/// explicitly NOT date codes here: their hour is a total, not a
+/// clock hour, so they keep the raw/numeric passthrough.
+/// Allocation-free single char scan (called per formatted cell).
 fn is_date_format_code(code: &str) -> bool {
-    let mut cleaned = String::with_capacity(code.len());
-    let mut chars = code.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                // Copy nothing inside the quoted literal.
-                for inner in chars.by_ref() {
-                    if inner == '"' {
-                        break;
-                    }
+    let (mut has_y, mut has_d, mut has_m, mut has_h, mut has_s) =
+        (false, false, false, false, false);
+    let mut in_quote = false;
+    let mut in_bracket = false;
+    // Bracket content so far: elapsed means exactly `h` or `hh`.
+    let (mut bracket_len, mut bracket_all_h) = (0usize, true);
+    let mut escaped = false;
+    for ch in code.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_bracket {
+            if ch == ']' {
+                if bracket_all_h && (bracket_len == 1 || bracket_len == 2) {
+                    return false;
                 }
+                in_bracket = false;
+            } else {
+                bracket_len += 1;
+                bracket_all_h &= ch.eq_ignore_ascii_case(&'h');
             }
-            '\\' => {
-                let _ = chars.next();
+            continue;
+        }
+        if in_quote {
+            if ch == '"' {
+                in_quote = false;
             }
-            _ => cleaned.push(ch),
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => in_quote = true,
+            '[' => {
+                in_bracket = true;
+                bracket_len = 0;
+                bracket_all_h = true;
+            }
+            _ => match ch.to_ascii_lowercase() {
+                'y' => has_y = true,
+                'd' => has_d = true,
+                'm' => has_m = true,
+                'h' => has_h = true,
+                's' => has_s = true,
+                _ => {}
+            },
         }
     }
-    let lower = cleaned.to_lowercase();
-    lower.contains('y')
-        || lower.contains('d')
-        || (lower.contains('m') && (lower.contains('h') || lower.contains('s')))
+    has_y || has_d || (has_m && (has_h || has_s))
 }
 
 /// Format an Excel date serial under a date/time format code.
@@ -5588,8 +5644,10 @@ fn is_date_format_code(code: &str) -> bool {
 /// `ss`/`s` second — doubled letters zero-pad, single letters don't.
 /// `"…"` quoted segments and `\x` escapes copy literally without
 /// tokenizing inside; everything else copies verbatim. Bracketed
-/// prefixes (`[Red]`, `[$-409]`) and `;` section splits are not
-/// interpreted (out of scope; they pass through the literal path).
+/// prefixes (`[Red]`, `[$-409]`) are dropped from the output (they
+/// are instructions, not display text); elapsed `[h]`/`[hh]` codes
+/// return `None` (not formattable — see `is_date_format_code`).
+/// `;` section splits are not interpreted (out of scope).
 fn format_excel_date(serial: f64, code: &str) -> Option<String> {
     if !serial.is_finite() || serial < 0.0 {
         return None;
@@ -5632,6 +5690,25 @@ fn format_excel_date(serial: f64, code: &str) -> Option<String> {
         if ch == '\\' && i + 1 < chars.len() {
             tokens.push(Tok::Lit(chars[i + 1]));
             i += 2;
+            continue;
+        }
+        if ch == '[' {
+            // Bracketed prefix (colour/locale): dropped from the
+            // display entirely, never tokenised. Elapsed `[h]`/`[hh]`
+            // makes the whole code unformattable here (see
+            // `is_date_format_code`).
+            let start = i + 1;
+            let mut end = start;
+            while end < chars.len() && chars[end] != ']' {
+                end += 1;
+            }
+            let content = &chars[start..end];
+            let is_elapsed = (content.len() == 1 || content.len() == 2)
+                && content.iter().all(|c| c.eq_ignore_ascii_case(&'h'));
+            if is_elapsed {
+                return None;
+            }
+            i = if end < chars.len() { end + 1 } else { end };
             continue;
         }
         let starts_with = |pat: &str| {
@@ -6161,6 +6238,22 @@ fn grid_cell_rect(row: usize, col: usize, offsets: &[f32], widths: &[f32]) -> eg
     )
 }
 
+/// Layout-input cap (chars) for wrapped cells: at most 2 rows are
+/// ever shown, and 2 rows at any sane column width hold far fewer
+/// than this, so laying out a 10k-char cell in full every frame
+/// would be wasted work. Display-only — the editor path reads the
+/// full text via `cell_edit_text`.
+const WRAP_LAYOUT_MAX_CHARS: usize = 1024;
+
+/// The first [`WRAP_LAYOUT_MAX_CHARS`] chars of `display` (whole
+/// string when shorter), never splitting a char.
+fn wrap_layout_text(display: &str) -> &str {
+    match display.char_indices().nth(WRAP_LAYOUT_MAX_CHARS) {
+        Some((idx, _)) => &display[..idx],
+        None => display,
+    }
+}
+
 /// Shared spreadsheet grid, virtualised in both axes: only cells
 /// intersecting the scroll viewport are built, so rendering cost
 /// depends on the window size, not the model size (100k rows x 200
@@ -6378,6 +6471,14 @@ fn render_grid(
                         let visual = model.cell_visual_style(row, col);
                         let align =
                             resolve_cell_align(bold_first_row && row == 0, visual.align, &display);
+                        // Wrapped cells only ever show 2 rows: cap the
+                        // layout input so a huge cell is not re-laid
+                        // out in full every frame (display-only).
+                        let display = if visual.wrap {
+                            wrap_layout_text(&display).to_owned()
+                        } else {
+                            display
+                        };
                         let text = model.cell_rich_text(row, col, display, bold_first_row);
                         let selected = grid.in_selection(row, col);
                         let resp = ui.add_sized(
@@ -10183,6 +10284,14 @@ mod tests {
         assert!(!is_date_format_code("General"));
         // Quoted literal letters do not make a numeric code a date.
         assert!(!is_date_format_code("0.00 \"days\""));
+        // Bracketed prefixes never count toward detection: `[Red]`
+        // contains a `d`, but it is a colour instruction.
+        assert!(!is_date_format_code("[Red]#,##0.00"));
+        assert!(is_date_format_code("[Red]yyyy-mm-dd"));
+        assert!(is_date_format_code("[$-409]mm/yyyy"));
+        // Elapsed-time brackets are not clock-date codes.
+        assert!(!is_date_format_code("[h]:mm:ss"));
+        assert!(!is_date_format_code("[HH]:mm"));
     }
 
     #[test]
@@ -10258,6 +10367,18 @@ mod tests {
             format_excel_date(0.0, "yyyy-mm-dd").as_deref(),
             Some("1899-12-30")
         );
+        // Bracketed prefixes are dropped, never tokenised as fields.
+        assert_eq!(
+            format_excel_date(44927.0, "[Red]yyyy-mm-dd").as_deref(),
+            Some("2023-01-01")
+        );
+        assert_eq!(
+            format_excel_date(45292.0, "[$-409]yyyy-mm-dd").as_deref(),
+            Some("2024-01-01")
+        );
+        // Elapsed `[h]`/`[hh]` codes are not formattable here.
+        assert_eq!(format_excel_date(0.75, "[h]:mm:ss"), None);
+        assert_eq!(format_excel_date(0.75, "[hh]:mm"), None);
         // Negative / non-finite serials have no date rendering.
         assert_eq!(format_excel_date(-1.0, "yyyy-mm-dd"), None);
         assert_eq!(format_excel_date(f64::NAN, "yyyy-mm-dd"), None);
@@ -10295,6 +10416,23 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(format_cell_display(&formula), "2024-01-01 12:00");
+        // Bracketed colour prefix: dropped for dates, and a numeric
+        // code with a prefix falls back to the raw value (exact-match
+        // numeric codes do not include the prefix) — never `[Re…`
+        // corruption from tokenising the `d` in `Red`.
+        assert_eq!(
+            format_cell_display(&cell("44927", Some("[Red]yyyy-mm-dd"))),
+            "2023-01-01"
+        );
+        assert_eq!(
+            format_cell_display(&cell("1234.5", Some("[Red]#,##0.00"))),
+            "1234.5"
+        );
+        // Elapsed-time code passes the raw serial through.
+        assert_eq!(
+            format_cell_display(&cell("0.75", Some("[h]:mm:ss"))),
+            "0.75"
+        );
     }
 
     #[test]
@@ -10363,6 +10501,46 @@ mod tests {
         );
         // Missing cells are plain.
         assert_eq!(adapter.cell_visual_style(9, 9), GridCellVisual::default());
+    }
+
+    #[test]
+    fn fill_text_color_picks_dark_text_on_light_fills() {
+        let dark = egui::Color32::from_rgb(24, 24, 24);
+        // Light fills (the common Excel highlights) need dark text.
+        assert_eq!(
+            fill_text_color(egui::Color32::from_rgb(255, 255, 255)),
+            Some(dark)
+        );
+        assert_eq!(
+            fill_text_color(egui::Color32::from_rgb(255, 255, 0xE0)),
+            Some(dark)
+        );
+        assert_eq!(
+            fill_text_color(egui::Color32::from_rgb(255, 255, 0)),
+            Some(dark)
+        );
+        // Dark fills keep the theme text colour (None).
+        assert_eq!(fill_text_color(egui::Color32::from_rgb(0, 0, 0)), None);
+        assert_eq!(
+            fill_text_color(egui::Color32::from_rgb(0x20, 0x20, 0x80)),
+            None
+        );
+        // Boundary (documented threshold > 0.6 perceived brightness):
+        // grey 153 is exactly 0.6 -> theme text; 154 is just over.
+        assert_eq!(fill_text_color(egui::Color32::from_gray(153)), None);
+        assert_eq!(fill_text_color(egui::Color32::from_gray(154)), Some(dark));
+    }
+
+    #[test]
+    fn wrap_layout_text_caps_at_1024_chars_on_char_boundaries() {
+        let long: String = "a".repeat(5_000);
+        assert_eq!(wrap_layout_text(&long).chars().count(), 1024);
+        assert_eq!(wrap_layout_text("short"), "short");
+        // Multibyte chars are never split.
+        let wide: String = "é".repeat(5_000);
+        let capped = wrap_layout_text(&wide);
+        assert_eq!(capped.chars().count(), 1024);
+        assert_eq!(capped.len(), 2048);
     }
 
     #[test]
