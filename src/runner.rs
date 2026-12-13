@@ -1029,6 +1029,49 @@ pub fn start_pty(plan: &RunPlan, file: &Path, cols: u16, rows: u16) -> Result<Ru
     )
 }
 
+/// Shell program to spawn for the integrated terminal: the given
+/// `$SHELL` value when it is `Some` and non-empty (a full path is
+/// fine — the spawn path resolves it via [`which`], which accepts
+/// paths with separators), otherwise `/bin/bash`.
+pub fn shell_program_from(env_shell: Option<&str>) -> String {
+    match env_shell {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => "/bin/bash".to_string(),
+    }
+}
+
+/// Start an interactive shell in `cwd` under a PTY sized
+/// `cols`×`rows`, returning a handle with the same semantics as
+/// [`start_pty`]'s (line-oriented `write_stdin`, `close_stdin`
+/// sends the VEOF byte, `resize_pty`, process-group `stop()`).
+///
+/// The shell is a synthetic single-step plan (program from
+/// [`shell_program_from`] on `$SHELL`, no args) run through the
+/// same PTY execution path as [`start_pty`]'s final step. No
+/// `-l`/`-i` flag is passed: an interactive shell on a PTY
+/// (stdin/stdout are TTYs) enters interactive mode by itself, and
+/// a login shell's profile side effects are unwanted here.
+///
+/// `Err` only for the same setup failures as [`start_pty`]; a
+/// missing shell program arrives as a `Failed` event.
+pub fn start_shell_pty(cwd: &Path, cols: u16, rows: u16) -> Result<RunHandle, String> {
+    let program = shell_program_from(std::env::var("SHELL").ok().as_deref());
+    let plan = RunPlan {
+        language: "Shell".to_string(),
+        steps: vec![RunStep {
+            label: program.clone(),
+            program,
+            args: Vec::new(),
+            cwd: cwd.to_path_buf(),
+        }],
+        missing: Vec::new(),
+    };
+    // The plan has no `{file}`/`{exe}` placeholders, so the file
+    // argument (only used for substitution/temp-exe naming) is not
+    // consulted; pass the cwd.
+    start_pty(&plan, cwd, cols, rows)
+}
+
 fn start_internal(
     plan: &RunPlan,
     file: &Path,
@@ -2001,6 +2044,52 @@ mod tests {
             );
         }
         assert_eq!(finished_code(&events), Some(Some(0)), "events={:?}", events);
+        wait_not_running(&handle);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_program_from_cases() {
+        assert_eq!(shell_program_from(Some("/usr/bin/fish")), "/usr/bin/fish");
+        assert_eq!(shell_program_from(Some("zsh")), "zsh");
+        assert_eq!(shell_program_from(Some("")), "/bin/bash");
+        assert_eq!(shell_program_from(None), "/bin/bash");
+    }
+
+    #[test]
+    fn shell_pty_echo_and_exit() {
+        // Guard: skip (not fail) when the shell `$SHELL` names is
+        // not installed on this machine.
+        let program = shell_program_from(std::env::var("SHELL").ok().as_deref());
+        if which(Path::new(&program)).is_none() {
+            eprintln!("SKIP shell_pty_echo_and_exit: shell {program} not found");
+            return;
+        }
+        let dir = temp_dir("shell-pty");
+        let handle = start_shell_pty(&dir, 80, 24).expect("shell pty start");
+        let mut events: Vec<RunEvent> = Vec::new();
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "StepStarted",
+            |e| matches!(e, RunEvent::StepStarted(_)),
+        );
+        write_stdin_ready(&handle, "echo hello-shell");
+        wait_for_event(
+            &handle.rx,
+            &mut events,
+            Duration::from_secs(10),
+            "hello-shell output",
+            |e| matches!(e, RunEvent::Line(_, s) if s.contains("hello-shell")),
+        );
+        write_stdin_ready(&handle, "exit");
+        collect_events_until_terminal(&handle.rx, &mut events, Duration::from_secs(10));
+        assert!(
+            finished_code(&events).is_some(),
+            "no Finished in {:?}",
+            events
+        );
         wait_not_running(&handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
