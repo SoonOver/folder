@@ -189,7 +189,12 @@ fn validate_sheet_name(path: &Path, name: &str) -> Result<(), String> {
 /// Note a delete + add at the same position is indistinguishable from a
 /// rename by this rule; that is acceptable — indeed preferable — because
 /// the sheet's contents and unmodelled aspects then move with it instead
-/// of being dropped. Existing sheets are never reordered. An empty `doc`, an invalid or
+/// of being dropped. Existing sheets are never reordered. Renaming
+/// retitles the worksheet object in place, preserving its styles, charts
+/// and position as far as the library carries them, but workbook-level
+/// defined names and formula references to the old sheet name are not
+/// rewritten by the library's retitle — a renamed sheet referenced by
+/// other sheets' formulas can break those references. An empty `doc`, an invalid or
 /// case-insensitively duplicate sheet name (see `validate_sheet_name`), or
 /// a missing/corrupt `path` file is an `Err` before anything is written —
 /// validation happens before any file access.
@@ -278,14 +283,6 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
             renamed_old.insert(old);
         }
     }
-    // Baseline model for the cell diffs, with renamed sheets carrying
-    // their new names so diffs match by the new name and the style/value
-    // comparisons align with the renamed worksheet objects.
-    let mut effective_baseline = baseline.clone();
-    for (i, new) in &renames {
-        effective_baseline.sheets[*i].name.clone_from(new);
-    }
-
     // Sheets on disk but missing from the document (and not renamed away
     // positionally) are removed.
     let to_remove: Vec<String> = baseline
@@ -294,6 +291,16 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
         .filter(|s| !doc_names.contains(s.name.as_str()) && !renamed_old.contains(s.name.as_str()))
         .map(|s| s.name.clone())
         .collect();
+
+    // Baseline model for the cell diffs, with renamed sheets carrying
+    // their new names so diffs match by the new name and the style/value
+    // comparisons align with the renamed worksheet objects. The baseline
+    // is moved (not cloned) and retitled in place; with no renames this
+    // loop is empty and the baseline is used as-is.
+    let mut effective_baseline = baseline;
+    for (i, new) in &renames {
+        effective_baseline.sheets[*i].name.clone_from(new);
+    }
 
     // Mutation phase: removes, sheet creations and cell diffs. Wrapped so
     // a library panic becomes a contextual Err; nothing has been written
@@ -1122,6 +1129,123 @@ mod tests {
         assert_eq!(names, vec!["Sheet1", "Third", "NewSheet"]);
         assert_eq!(reloaded.sheets[2].rows[0][0].value, "new");
         assert_eq!(reloaded.sheets[1].rows[0][0].value, "three");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multiple_simultaneous_positional_renames() {
+        // B = [Sheet1, Second] -> E = [X, Y]: both positions pair as
+        // renames; cell edits on each renamed sheet land correctly.
+        let dir = temp_dir("multirename");
+        let path = dir.join("styled.xlsx");
+        build_styled_sample(&path);
+
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        doc.sheets[0].name = "X".to_string();
+        doc.sheets[0].rows[0][1].value = "edited-x".to_string();
+        doc.sheets[1].name = "Y".to_string();
+        doc.sheets[1].rows[0][0].value = "edited-y".to_string();
+        save_xlsx(&path, &doc).expect("save_xlsx");
+
+        let reloaded = load_xlsx(&path).expect("reload");
+        let names: Vec<&str> = reloaded.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["X", "Y"]);
+        // Renamed first sheet keeps its position and styles.
+        let a1 = &reloaded.sheets[0].rows[0][0];
+        assert!(a1.bold);
+        assert_eq!(a1.fill_color.as_deref(), Some("#FFFF00"));
+        assert_eq!(reloaded.sheets[0].rows[0][1].value, "edited-x");
+        // Renamed second sheet: edit present, bold style preserved.
+        assert_eq!(reloaded.sheets[1].rows[0][0].value, "edited-y");
+        assert!(reloaded.sheets[1].rows[0][0].bold);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_plus_genuine_add_appends_new_sheet() {
+        // B = [A] -> E = [X, BrandNew]: X is an in-place rename of A
+        // (styled cell preserved, position kept); BrandNew is a genuine
+        // addition appended at the end.
+        let dir = temp_dir("renameadd");
+        let path = dir.join("one.xlsx");
+        {
+            let mut book = umya_spreadsheet::new_file();
+            let sheet = book.sheet_by_name_mut("Sheet1").unwrap();
+            sheet.cell_mut("A1").set_value("orig");
+            let style = sheet.style_mut("A1");
+            style.font_mut().set_bold(true);
+            style.set_background_color("#FFFF00");
+            umya_spreadsheet::writer::xlsx::write(&book, &path).expect("write one-sheet xlsx");
+        }
+
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        assert_eq!(doc.sheets.len(), 1);
+        doc.sheets[0].name = "Data".to_string();
+        doc.sheets.push(XlsxSheet {
+            name: "BrandNew".to_string(),
+            rows: vec![vec![XlsxCell {
+                value: "brand".to_string(),
+                ..Default::default()
+            }]],
+        });
+        save_xlsx(&path, &doc).expect("save_xlsx");
+
+        let reloaded = load_xlsx(&path).expect("reload");
+        let names: Vec<&str> = reloaded.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Data", "BrandNew"]);
+        let a1 = &reloaded.sheets[0].rows[0][0];
+        assert_eq!(a1.value, "orig");
+        assert!(a1.bold);
+        assert_eq!(a1.fill_color.as_deref(), Some("#FFFF00"));
+        assert_eq!(reloaded.sheets[1].rows[0][0].value, "brand");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn name_swap_is_noop_and_edits_match_by_name() {
+        // B = [Sheet1, Second] -> E = [Second, Sheet1]: a pure reorder.
+        // Both names exist on both sides, so nothing is removed, added or
+        // renamed; existing sheets are never reordered on disk.
+        let dir = temp_dir("swap");
+        let path = dir.join("sample.xlsx");
+        build_sample(&path);
+        let before = fs::read(&path).expect("read sample bytes");
+
+        // No-edit swap save is a no-op: original bytes untouched.
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        doc.sheets.reverse();
+        save_xlsx(&path, &doc).expect("save_xlsx");
+        assert_eq!(
+            fs::read(&path).expect("re-read sample bytes"),
+            before,
+            "pure reorder with no cell edits must be a no-op save"
+        );
+        let reloaded = load_xlsx(&path).expect("reload");
+        let names: Vec<&str> = reloaded.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Sheet1", "Second"]);
+        assert_eq!(reloaded.sheets[0].rows[0][1].value, "hello");
+        assert_eq!(reloaded.sheets[1].rows[0][0].value, "other sheet");
+
+        // After swapping the model order again, a cell edit addressed by
+        // sheet name still lands on the correct sheet.
+        let mut doc = load_xlsx(&path).expect("load_xlsx 2");
+        doc.sheets.reverse();
+        let sheet1 = doc
+            .sheets
+            .iter_mut()
+            .find(|s| s.name == "Sheet1")
+            .expect("Sheet1 present");
+        sheet1.rows[0][1].value = "swapped-edit".to_string();
+        save_xlsx(&path, &doc).expect("save_xlsx 2");
+
+        let reloaded = load_xlsx(&path).expect("reload 2");
+        let names: Vec<&str> = reloaded.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Sheet1", "Second"]);
+        assert_eq!(reloaded.sheets[0].rows[0][1].value, "swapped-edit");
+        assert_eq!(reloaded.sheets[1].rows[0][0].value, "other sheet");
 
         let _ = fs::remove_dir_all(&dir);
     }
