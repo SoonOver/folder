@@ -960,20 +960,12 @@ mod tests {
 
         // build_index is fire-and-forget: no Hits, just Done.
         let rx = build_index(&cache_path, &dir, Arc::new(AtomicBool::new(false)));
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(!remaining.is_zero(), "build_index timed out");
-            match rx.recv_timeout(remaining) {
-                Ok(SearchBatch::Hits(hits)) => {
-                    panic!("build_index must not send Hits: {hits:?}")
-                }
-                Ok(SearchBatch::Done { truncated }) => {
-                    assert!(!truncated);
-                    break;
-                }
-                Err(e) => panic!("build_index channel closed without Done: {e}"),
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(SearchBatch::Hits(hits)) => {
+                panic!("build_index must not send Hits: {hits:?}")
             }
+            Ok(SearchBatch::Done { truncated }) => assert!(!truncated),
+            Err(e) => panic!("build_index channel closed without Done: {e}"),
         }
 
         assert!(cache_path.exists(), "cache file not created");
@@ -1000,19 +992,14 @@ mod tests {
         fs::write(dir.join("alpha.txt"), b"x").unwrap();
 
         let rx = build_index(&cache_path, &dir, Arc::new(AtomicBool::new(true)));
-        // Prompt Done (completion within the deadline is the assertion),
+        // Prompt Done (completion within the timeout is the assertion),
         // and no cache file: a cancelled build must never write one.
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            assert!(!remaining.is_zero(), "cancelled build_index timed out");
-            match rx.recv_timeout(remaining) {
-                Ok(SearchBatch::Done { .. }) => break,
-                Ok(SearchBatch::Hits(hits)) => {
-                    panic!("build_index must not send Hits: {hits:?}")
-                }
-                Err(e) => panic!("build_index channel closed without Done: {e}"),
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(SearchBatch::Done { .. }) => {}
+            Ok(SearchBatch::Hits(hits)) => {
+                panic!("build_index must not send Hits: {hits:?}")
             }
+            Err(e) => panic!("build_index channel closed without Done: {e}"),
         }
         assert!(!cache_path.exists(), "cancelled build must not write cache");
 
