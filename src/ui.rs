@@ -407,20 +407,55 @@ pub enum ReaderState {
         /// instead of the virtualized line view. Never set while
         /// editing; toggling it never touches the buffer/dirty state.
         preview_md: bool,
+        /// Find & Replace bar (edit mode only, never for truncated
+        /// previews — find/replace are edit operations). Per-tab
+        /// state, so each file keeps its own find session across
+        /// tab switches. Matches are NOT stored: they are recomputed
+        /// every frame while the bar is open (memmem over ≤2 MiB),
+        /// and `find_current` is clamped into range after edits.
+        find_bar_open: bool,
+        find_query: String,
+        replace_text: String,
+        find_case: bool,
+        /// Index into the current `find_all_matches` result.
+        find_current: Option<usize>,
+        /// Set when the bar is opened (toolbar button or
+        /// Ctrl+Shift+F); consumed (and cleared) when the find
+        /// field is next drawn, which then requests focus.
+        find_focus_pending: bool,
     },
     Mermaid {
         path: PathBuf,
         /// Raw `.mmd`/`.mermaid` source (also the parse input), shown
         /// verbatim in Source view and under unsupported diagrams.
+        /// Last-saved contents: updated only on a successful save.
         source: String,
         /// Parsed diagram; `Unsupported { kind: "large-file" }` when
         /// the 2 MiB load cap truncated the source (see `truncated`).
+        /// Rule: normally parsed from `source`, EXCEPT that toggling
+        /// to Diagram view while editing re-parses from `draft` into
+        /// this field as a non-persisted preview (so unsaved edits
+        /// render before saving). Toggling never touches `source`;
+        /// only Save does. Dirty is `editing && draft != source`
+        /// regardless of which view is showing.
         diagram: crate::mermaid::Diagram,
         /// `true` = Source view, `false` = drawn Diagram view.
         show_source: bool,
         /// The load hit the 2 MiB cap, so `source` is incomplete:
-        /// shown as a notice + the large-file fallback box.
+        /// shown as a notice + the large-file fallback box. Editing
+        /// is disabled while truncated (saving the partial `draft`
+        /// would clobber the full file on disk).
         truncated: bool,
+        /// Edit mode: Source view becomes an editable TextEdit over
+        /// `draft`. Never set while truncated.
+        editing: bool,
+        /// Editable copy of `source`; preserved across
+        /// Diagram/Source toggles (like the Text toggle buffer).
+        draft: String,
+        save_error: Option<String>,
+        /// Set when a close was attempted with unsaved changes;
+        /// shows the shared Save & Close / Discard / Batal dialog.
+        confirm_close: bool,
     },
     Image {
         path: PathBuf,
@@ -680,6 +715,13 @@ pub struct FileManagerApp {
     /// Same previous-frame pattern as `run_input_has_focus`, for
     /// the shell panel's stdin row.
     shell_input_has_focus: bool,
+    /// Same previous-frame pattern for the Reader Text find/replace
+    /// fields, OR-ed into the run-input suppression flag in
+    /// `handle_keyboard` so main-window shortcuts (incl. plain
+    /// Ctrl+F file search) stay inert while typing there. Ctrl+S
+    /// keeps its documented exception (the Text save handler is
+    /// not gated on these flags).
+    find_has_focus: bool,
     /// Whether the missing-toolchain dialog is open (its plan is read
     /// from the current Text reader's cached `run_plan`).
     show_missing_tools: bool,
@@ -749,6 +791,7 @@ impl Default for FileManagerApp {
             shell_panel_open: false,
             shell_state: None,
             shell_input_has_focus: false,
+            find_has_focus: false,
             show_missing_tools: false,
             git_panel_open: false,
             repo_info: None,
@@ -1192,7 +1235,10 @@ impl FileManagerApp {
         let (ctrl_l, ctrl_f, ctrl_h, backspace, delete) = ctx.input(|input| {
             (
                 input.modifiers.ctrl && input.key_pressed(egui::Key::L),
-                input.modifiers.ctrl && input.key_pressed(egui::Key::F),
+                // Plain Ctrl+F only: Ctrl+Shift+F is the Reader Text
+                // find bar's toggle (handled in the Text arm), and
+                // must not also trigger the main-window file search.
+                input.modifiers.ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::F),
                 input.modifiers.ctrl && input.key_pressed(egui::Key::H),
                 input.key_pressed(egui::Key::Backspace),
                 input.key_pressed(egui::Key::Delete),
@@ -1202,6 +1248,7 @@ impl FileManagerApp {
             && matches!(
                 self.reader(),
                 Some(ReaderState::Text { editing: true, .. })
+                    | Some(ReaderState::Mermaid { editing: true, .. })
                     | Some(ReaderState::Docx { editing: true, .. })
                     | Some(ReaderState::Csv { .. })
                     | Some(ReaderState::Xlsx { .. })
@@ -1224,6 +1271,18 @@ impl FileManagerApp {
                 && self.shell_state.as_ref().is_some_and(|shell| {
                     stdin_submit_allowed(shell.run.running, shell.run.stdin_closed)
                 }));
+        // The Text find/replace fields share the same suppression
+        // (previous-frame flag + the bar actually open in edit mode).
+        let run_input_focus = run_input_focus
+            || (self.find_has_focus
+                && matches!(
+                    self.reader(),
+                    Some(ReaderState::Text {
+                        editing: true,
+                        find_bar_open: true,
+                        ..
+                    })
+                ));
         if ctrl_l && !reader_focus && !run_input_focus {
             self.path_focus = true;
         }
@@ -2885,6 +2944,7 @@ impl FileManagerApp {
         let mut clicked_tab: Option<usize> = None;
         let mut tab_close_clicked = false;
         let mut reader_editor_focus = false;
+        let mut find_input_focus = false;
         let mut run_input_focus = false;
         let mut window = egui::Window::new(title)
             .open(&mut open)
@@ -2932,6 +2992,12 @@ impl FileManagerApp {
                     run_plan,
                     is_markdown,
                     preview_md,
+                    find_bar_open,
+                    find_query,
+                    replace_text,
+                    find_case,
+                    find_current,
+                    find_focus_pending,
                 } => {
                     let truncated = preview.truncated;
                     let dirty = text_dirty(buffer, original);
@@ -2956,6 +3022,14 @@ impl FileManagerApp {
                                     // View rows slice `buffer`; refresh
                                     // ranges after any edits made above.
                                     *line_ranges = compute_line_ranges(buffer);
+                                }
+                                // Find & Replace: edit mode only
+                                // (truncated previews never edit).
+                                if ui.button("Find").clicked() {
+                                    *find_bar_open = !*find_bar_open;
+                                    if *find_bar_open {
+                                        *find_focus_pending = true;
+                                    }
                                 }
                                 if save_clicked {
                                     match save_text_file(path, buffer) {
@@ -3021,6 +3095,146 @@ impl FileManagerApp {
                     }
                     if *editing && buffer.len() > HIGHLIGHT_MAX_BYTES {
                         ui.label("Highlight off (large file)");
+                    }
+                    // Ctrl+Shift+F toggles the find bar (plain Ctrl+F
+                    // stays the main-window file search; see
+                    // `handle_keyboard`). Edit mode only: truncated
+                    // previews cannot edit, so they cannot find/replace.
+                    if *editing && !truncated && no_dialog_open {
+                        let toggle_find = ui.input(|i| {
+                            i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F)
+                        });
+                        if toggle_find {
+                            *find_bar_open = !*find_bar_open;
+                            if *find_bar_open {
+                                *find_focus_pending = true;
+                            }
+                        }
+                    }
+                    if *editing && !truncated && *find_bar_open {
+                        // Recomputed every frame while open (cheap
+                        // memmem over ≤2 MiB); the current index is
+                        // clamped back into range after any edit.
+                        let matches = find_all_matches(buffer, find_query, *find_case);
+                        *find_current = clamp_find_current(*find_current, matches.len());
+                        let has_matches = !matches.is_empty();
+                        let query_len = find_query.len();
+                        let mut prev_clicked = false;
+                        let mut next_clicked = false;
+                        let mut replace_clicked = false;
+                        let mut replace_all_clicked = false;
+                        let mut close_clicked_bar = false;
+                        ui.horizontal_wrapped(|ui| {
+                            let find_resp = ui.add(
+                                egui::TextEdit::singleline(find_query)
+                                    .hint_text("Find")
+                                    .desired_width(160.0),
+                            );
+                            if *find_focus_pending {
+                                find_resp.request_focus();
+                                *find_focus_pending = false;
+                            }
+                            find_input_focus = find_input_focus || find_resp.has_focus();
+                            if find_resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                next_clicked = true;
+                            }
+                            ui.checkbox(find_case, "Match case");
+                            prev_clicked = ui
+                                .add_enabled(has_matches, egui::Button::new("Prev"))
+                                .clicked();
+                            next_clicked = next_clicked
+                                || ui
+                                    .add_enabled(has_matches, egui::Button::new("Next"))
+                                    .clicked();
+                            if !find_query.is_empty() {
+                                if matches.is_empty() {
+                                    ui.label("No matches");
+                                } else {
+                                    match *find_current {
+                                        Some(idx) => {
+                                            ui.label(format!(
+                                                "{} of {} matches",
+                                                idx + 1,
+                                                matches.len()
+                                            ));
+                                        }
+                                        None => {
+                                            ui.label(format!("{} matches", matches.len()));
+                                        }
+                                    }
+                                }
+                            }
+                            let replace_resp = ui.add(
+                                egui::TextEdit::singleline(replace_text)
+                                    .hint_text("Replace")
+                                    .desired_width(160.0),
+                            );
+                            find_input_focus = find_input_focus || replace_resp.has_focus();
+                            replace_clicked = ui
+                                .add_enabled(has_matches, egui::Button::new("Replace"))
+                                .clicked();
+                            replace_all_clicked = ui
+                                .add_enabled(has_matches, egui::Button::new("Replace All"))
+                                .clicked();
+                            close_clicked_bar = ui.button("\u{00d7}").clicked();
+                        });
+                        if close_clicked_bar {
+                            *find_bar_open = false;
+                        } else if prev_clicked {
+                            if let Some(idx) = find_prev_index(*find_current, matches.len()) {
+                                *find_current = Some(idx);
+                                let start = matches[idx];
+                                set_editor_cursor(ui.ctx(), buffer, start, start + query_len);
+                            }
+                        } else if next_clicked {
+                            if let Some(idx) = find_next_index(*find_current, matches.len()) {
+                                *find_current = Some(idx);
+                                let start = matches[idx];
+                                set_editor_cursor(ui.ctx(), buffer, start, start + query_len);
+                            }
+                        } else if replace_clicked {
+                            let current_start =
+                                (*find_current).and_then(|idx| matches.get(idx).copied());
+                            if let Some(start) = current_start {
+                                buffer
+                                    .replace_range(start..start + query_len, replace_text.as_str());
+                                // Advance to the next match after the
+                                // inserted text (no wrap: if none, the
+                                // current index clears and Next wraps
+                                // to the first match).
+                                let new_matches = find_all_matches(buffer, find_query, *find_case);
+                                let after = start + replace_text.len();
+                                match find_index_at_or_after(&new_matches, after) {
+                                    Some(next_idx) => {
+                                        *find_current = Some(next_idx);
+                                        let next_start = new_matches[next_idx];
+                                        set_editor_cursor(
+                                            ui.ctx(),
+                                            buffer,
+                                            next_start,
+                                            next_start + query_len,
+                                        );
+                                    }
+                                    None => {
+                                        *find_current = None;
+                                    }
+                                }
+                            }
+                        } else if replace_all_clicked && has_matches {
+                            let first = matches[0];
+                            *buffer =
+                                replace_all_matches(buffer, &matches, query_len, replace_text);
+                            let new_matches = find_all_matches(buffer, find_query, *find_case);
+                            *find_current = if new_matches.is_empty() {
+                                None
+                            } else {
+                                Some(0)
+                            };
+                            let end = first + replace_text.len();
+                            set_editor_cursor(ui.ctx(), buffer, first, end);
+                        }
                     }
                     // Ctrl+S saves only from edit mode on a non-truncated
                     // text file; opening/viewing/toggling never writes.
@@ -4570,20 +4784,33 @@ impl FileManagerApp {
                     }
                 }
                 ReaderState::Mermaid {
+                    path,
                     source,
                     diagram,
                     show_source,
                     truncated,
-                    ..
+                    editing,
+                    draft,
+                    save_error,
+                    confirm_close,
                 } => {
-                    // Read-only (dirty guards never fire): Diagram draws
-                    // the parsed geometry, Source shows the raw text.
+                    let mmd_dirty = *editing && !*truncated && draft != source;
+                    // Diagram draws the parsed geometry, Source shows
+                    // the raw text (read-only label unless editing).
+                    // Toggle rule: `diagram` normally reflects the
+                    // last-saved `source`; while editing, toggling to
+                    // Diagram re-parses from `draft` as a non-persisted
+                    // preview. `draft` is preserved across toggles and
+                    // only Save writes it to `source`/disk.
                     ui.horizontal(|ui| {
                         if ui
                             .add(egui::Button::new("Diagram").selected(!*show_source))
                             .clicked()
                         {
                             *show_source = false;
+                            if *editing {
+                                *diagram = crate::mermaid::parse_mermaid(draft);
+                            }
                         }
                         if ui
                             .add(egui::Button::new("Source").selected(*show_source))
@@ -4591,28 +4818,113 @@ impl FileManagerApp {
                         {
                             *show_source = true;
                         }
+                        // Edit is unavailable for truncated sources:
+                        // saving the partial draft would clobber the
+                        // full file on disk.
+                        if !*truncated && !*editing && ui.button("Edit").clicked() {
+                            *editing = true;
+                            *show_source = true;
+                        }
+                        if *editing {
+                            let save_clicked = ui
+                                .add_enabled(mmd_dirty, egui::Button::new("Save"))
+                                .clicked();
+                            if mmd_dirty {
+                                ui.label("\u{2022} modified");
+                            }
+                            if save_clicked {
+                                match save_text_file(path, draft) {
+                                    Ok(()) => {
+                                        *source = draft.clone();
+                                        *diagram = crate::mermaid::parse_mermaid(source);
+                                        *save_error = None;
+                                    }
+                                    Err(err) => {
+                                        *save_error = Some(format!(
+                                            "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        if ui.button("Close").clicked() {
+                            if mmd_dirty {
+                                *confirm_close = true;
+                                dirty_close_attempted = true;
+                            } else {
+                                close_clicked = true;
+                            }
+                        }
                     });
+                    if let Some(err) = save_error.clone() {
+                        ui.label(egui::RichText::new(err).color(egui::Color32::RED));
+                    }
                     if *truncated {
                         ui.label(
                             "File-nya kepanjangan, jadi yang ditampilkan baru 2 MB pertama, ya.",
                         );
                         ui.separator();
                     }
+                    // Ctrl+S saves only from edit mode on a
+                    // non-truncated Mermaid file (Text-scoped handler
+                    // lives in the Text arm; the two never cross-fire).
+                    if *editing && !*truncated && mmd_dirty && no_dialog_open {
+                        let ctrl_s = ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S));
+                        if ctrl_s {
+                            match save_text_file(path, draft) {
+                                Ok(()) => {
+                                    *source = draft.clone();
+                                    *diagram = crate::mermaid::parse_mermaid(source);
+                                    *save_error = None;
+                                }
+                                Err(err) => {
+                                    *save_error = Some(format!(
+                                        "File-nya gagal disimpan, ya.\nDetail: {err}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     if *show_source {
-                        egui::ScrollArea::both().show(ui, |ui| {
-                            let shown = if source.is_empty() {
-                                " "
-                            } else {
-                                source.as_str()
-                            };
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(shown).monospace())
-                                    .wrap_mode(egui::TextWrapMode::Extend),
-                            );
-                        });
+                        if *editing && !*truncated {
+                            egui::ScrollArea::both().show(ui, |ui| {
+                                let editor_font = ui
+                                    .style()
+                                    .text_styles
+                                    .get(&egui::TextStyle::Monospace)
+                                    .cloned()
+                                    .unwrap_or_else(|| egui::FontId::monospace(14.0));
+                                let editor_response = ui.add(
+                                    egui::TextEdit::multiline(draft)
+                                        .id(egui::Id::new("reader-mermaid-source-editor"))
+                                        .font(editor_font)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                reader_editor_focus = editor_response.has_focus();
+                            });
+                        } else {
+                            egui::ScrollArea::both().show(ui, |ui| {
+                                let shown = if source.is_empty() {
+                                    " "
+                                } else {
+                                    source.as_str()
+                                };
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(shown).monospace())
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            });
+                        }
                     } else {
+                        // Fallback text follows the same
+                        // source-vs-draft-preview rule as `diagram`.
+                        let fallback = if *editing {
+                            draft.as_str()
+                        } else {
+                            source.as_str()
+                        };
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            show_mermaid_diagram(ui, diagram, source);
+                            show_mermaid_diagram(ui, diagram, fallback);
                         });
                     }
                 }
@@ -4702,6 +5014,7 @@ impl FileManagerApp {
             }
         });
         self.reader_has_focus = reader_editor_focus;
+        self.find_has_focus = find_input_focus;
         self.run_input_has_focus = run_input_focus;
         self.use_pty = use_pty_local;
         if let Some((target, line_no)) = location_click {
@@ -7240,21 +7553,189 @@ fn line_char_offset(text: &str, line: usize) -> usize {
     text[..byte].chars().count()
 }
 
-/// Place the Text reader editor's cursor at the start of 1-based
-/// `line` of `buffer` and focus the editor. The editor is drawn
-/// with the stable [`READER_EDITOR_ID`], so storing the state now
-/// (after this frame's editor was drawn) takes effect next frame.
-fn place_editor_cursor(ctx: &egui::Context, buffer: &str, line: usize) {
+/// Place the Text reader editor's cursor at byte range
+/// `[start_byte, end_byte)` of `buffer` (clamped to char
+/// boundaries) and focus the editor. The editor is drawn with the
+/// stable [`READER_EDITOR_ID`], so storing the state now (after
+/// this frame's editor was drawn) takes effect next frame; storing
+/// before the editor is drawn takes effect the same frame. Shared
+/// by clickable compile-error placement ([`place_editor_cursor`])
+/// and Find & Replace navigation. Focusing matters: egui only
+/// paints the selection and scrolls the enclosing ScrollArea to
+/// the cursor while the editor has focus.
+fn set_editor_cursor(ctx: &egui::Context, buffer: &str, start_byte: usize, end_byte: usize) {
     use egui::text::{CCursor, CCursorRange};
+    fn byte_to_char(text: &str, byte: usize) -> usize {
+        let byte = byte.min(text.len());
+        let byte = if text.is_char_boundary(byte) {
+            byte
+        } else {
+            (0..=byte)
+                .rev()
+                .find(|&b| text.is_char_boundary(b))
+                .unwrap_or(0)
+        };
+        text[..byte].chars().count()
+    }
     let id = egui::Id::new(READER_EDITOR_ID);
-    let idx = line_char_offset(buffer, line);
+    let start = byte_to_char(buffer, start_byte);
+    let end = byte_to_char(buffer, end_byte.max(start_byte));
     let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
     state.cursor.set_char_range(Some(CCursorRange::two(
-        CCursor::new(idx),
-        CCursor::new(idx),
+        CCursor::new(start),
+        CCursor::new(end),
     )));
     egui::TextEdit::store_state(ctx, id, state);
     ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Place the Text reader editor's cursor at the start of 1-based
+/// `line` of `buffer` and focus the editor (clickable
+/// compile-error placement; see [`set_editor_cursor`]).
+fn place_editor_cursor(ctx: &egui::Context, buffer: &str, line: usize) {
+    let byte = line_byte_offset(buffer, line);
+    set_editor_cursor(ctx, buffer, byte, byte);
+}
+
+/// Byte offsets of all non-overlapping matches of `query` in
+/// `text`, left to right (after a match, the search advances past
+/// it). Empty query yields no matches.
+///
+/// Case-insensitive matching is ASCII-only: both sides are folded
+/// byte-wise with `to_ascii_lowercase`, which preserves byte
+/// offsets 1:1, while non-ASCII bytes pass through unchanged and
+/// compare equal only when identical. Unicode case folding is
+/// intentionally not attempted (its length-changing mappings, e.g.
+/// 'İ', would break the byte-offset guarantee). Offsets are
+/// guaranteed char boundaries in `text`: a match's first byte is
+/// either ASCII or a UTF-8 lead byte of `query`, neither of which
+/// can occur inside a multibyte sequence of `text` (continuation
+/// bytes are ≥ 0x80 and never equal an ASCII byte or a lead byte);
+/// the case-sensitive path is plain `str` search. A boundary
+/// check is kept as a safety net regardless.
+fn find_all_matches(text: &str, query: &str, case_sensitive: bool) -> Vec<usize> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    if case_sensitive {
+        let mut from = 0usize;
+        while from < text.len() {
+            match text[from..].find(query) {
+                Some(rel) => {
+                    let start = from + rel;
+                    matches.push(start);
+                    from = start + query.len();
+                }
+                None => break,
+            }
+        }
+    } else {
+        let haystack: Vec<u8> = text.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let needle: Vec<u8> = query.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let mut from = 0usize;
+        while from + needle.len() <= haystack.len() {
+            match find_subslice(&haystack[from..], &needle) {
+                Some(rel) => {
+                    let start = from + rel;
+                    if text.is_char_boundary(start) {
+                        matches.push(start);
+                        from = start + needle.len();
+                    } else {
+                        from = start + 1;
+                    }
+                }
+                None => break,
+            }
+        }
+    }
+    matches
+}
+
+/// First raw byte offset of `needle` in `haystack` (memmem-style
+/// scan; the inputs here are ≤2 MiB and only queried while the
+/// find bar is open).
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Single-pass replacement of every match (byte offsets into the
+/// original `text`, from [`find_all_matches`]) with `replacement`.
+/// The replacement is never rescanned, so replacement text
+/// containing the query does not re-trigger. Matches that are out
+/// of bounds, overlapping, or off a char boundary (only possible
+/// for hand-built match lists) are skipped.
+fn replace_all_matches(
+    text: &str,
+    matches: &[usize],
+    query_len: usize,
+    replacement: &str,
+) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0usize;
+    for &start in matches {
+        let Some(end) = start.checked_add(query_len) else {
+            continue;
+        };
+        if start < last
+            || end > text.len()
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            continue;
+        }
+        out.push_str(&text[last..start]);
+        out.push_str(replacement);
+        last = end;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
+/// Next match index with wrap-around; `None` when there are no
+/// matches. `None` current starts at the first match.
+fn find_next_index(current: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        Some(idx) => (idx + 1) % len,
+        None => 0,
+    })
+}
+
+/// Previous match index with wrap-around; `None` when there are
+/// no matches. `None` current starts at the last match.
+fn find_prev_index(current: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        Some(idx) => (idx + len - 1) % len,
+        None => len - 1,
+    })
+}
+
+/// Clamp a current-match index into `0..len` after the buffer or
+/// query changed (`None` when there are no matches).
+fn clamp_find_current(current: Option<usize>, len: usize) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        Some(current.unwrap_or(0).min(len - 1))
+    }
+}
+
+/// Index of the first match at or after byte offset `pos`
+/// (used to advance past a just-replaced range). No wrap-around:
+/// `None` when every match starts before `pos`.
+fn find_index_at_or_after(matches: &[usize], pos: usize) -> Option<usize> {
+    matches.iter().position(|&start| start >= pos)
 }
 
 /// PTY size for a panel of `width`×`height` px with monospace
@@ -7517,6 +7998,12 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     run_plan,
                     is_markdown,
                     preview_md: false,
+                    find_bar_open: false,
+                    find_query: String::new(),
+                    replace_text: String::new(),
+                    find_case: false,
+                    find_current: None,
+                    find_focus_pending: false,
                 }
             }
             Err(err) => ReaderState::Error {
@@ -7658,10 +8145,14 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                 };
                 ReaderState::Mermaid {
                     path,
+                    draft: source.clone(),
                     source,
                     diagram,
                     show_source: false,
                     truncated,
+                    editing: false,
+                    save_error: None,
+                    confirm_close: false,
                 }
             }
             Err(err) => ReaderState::Error {
@@ -7802,6 +8293,7 @@ fn reader_blocks_app_close(sessions: &[ReaderState]) -> bool {
 /// compare: manually reverting an edit to its original text does
 /// not auto-clear the flag (save writes the current model anyway;
 /// XLSX core diffs against the on-disk baseline regardless).
+/// Mermaid is dirty while editing with `draft != source`.
 fn reader_is_dirty(state: &ReaderState) -> bool {
     match state {
         ReaderState::Text {
@@ -7817,10 +8309,17 @@ fn reader_is_dirty(state: &ReaderState) -> bool {
         } => docx_dirty(paragraphs, original),
         ReaderState::Csv { dirty, .. } => *dirty,
         ReaderState::Xlsx { dirty, .. } => *dirty,
-        ReaderState::Image { .. }
-        | ReaderState::Pdf { .. }
-        | ReaderState::Mermaid { .. }
-        | ReaderState::Error { .. } => false,
+        // Mermaid: dirty while editing with an unsaved draft
+        // (truncated sources can never enter edit mode, and the
+        // guard keeps a hand-built truncated state clean too).
+        ReaderState::Mermaid {
+            editing,
+            draft,
+            source,
+            truncated,
+            ..
+        } => *editing && !*truncated && draft != source,
+        ReaderState::Image { .. } | ReaderState::Pdf { .. } | ReaderState::Error { .. } => false,
     }
 }
 
@@ -7864,6 +8363,9 @@ fn reader_confirm_showing(reader: Option<&ReaderState>) -> bool {
         }) | Some(ReaderState::Xlsx {
             confirm_close: true,
             ..
+        }) | Some(ReaderState::Mermaid {
+            confirm_close: true,
+            ..
         })
     )
 }
@@ -7873,6 +8375,7 @@ fn reader_set_confirm_close(state: &mut ReaderState, value: bool) {
         ReaderState::Text { confirm_close, .. }
         | ReaderState::Docx { confirm_close, .. }
         | ReaderState::Csv { confirm_close, .. }
+        | ReaderState::Mermaid { confirm_close, .. }
         | ReaderState::Xlsx { confirm_close, .. } => *confirm_close = value,
         _ => {}
     }
@@ -7883,6 +8386,7 @@ fn reader_save_error(state: &ReaderState) -> Option<String> {
         ReaderState::Text { save_error, .. }
         | ReaderState::Docx { save_error, .. }
         | ReaderState::Csv { save_error, .. }
+        | ReaderState::Mermaid { save_error, .. }
         | ReaderState::Xlsx { save_error, .. } => save_error.clone(),
         _ => None,
     }
@@ -7893,6 +8397,7 @@ fn reader_set_save_error(state: &mut ReaderState, error: String) {
         ReaderState::Text { save_error, .. }
         | ReaderState::Docx { save_error, .. }
         | ReaderState::Csv { save_error, .. }
+        | ReaderState::Mermaid { save_error, .. }
         | ReaderState::Xlsx { save_error, .. } => *save_error = Some(error),
         _ => {}
     }
@@ -7950,6 +8455,20 @@ fn save_reader_state(state: &mut ReaderState) -> Result<(), String> {
         } => {
             save_xlsx(path, doc)?;
             *dirty = false;
+            *save_error = None;
+            Ok(())
+        }
+        ReaderState::Mermaid {
+            path,
+            source,
+            draft,
+            diagram,
+            save_error,
+            ..
+        } => {
+            save_text_file(path, draft)?;
+            *source = draft.clone();
+            *diagram = crate::mermaid::parse_mermaid(source);
             *save_error = None;
             Ok(())
         }
@@ -10005,6 +10524,144 @@ mod tests {
     }
 
     #[test]
+    fn find_all_matches_basic_and_empty_cases() {
+        assert_eq!(
+            find_all_matches("foo bar foo baz foo", "foo", true),
+            vec![0, 8, 16]
+        );
+        assert_eq!(find_all_matches("foo bar", "foo", true), vec![0]);
+        assert!(find_all_matches("foo bar", "qux", true).is_empty());
+        assert!(find_all_matches("abc", "", true).is_empty());
+        assert!(find_all_matches("abc", "", false).is_empty());
+        assert!(find_all_matches("", "x", true).is_empty());
+        // Non-overlapping: overlapping candidates are skipped.
+        assert_eq!(find_all_matches("aaaa", "aa", true), vec![0, 2]);
+        assert_eq!(find_all_matches("aaa", "aa", true), vec![0]);
+        assert_eq!(find_all_matches("aaaa", "aa", false), vec![0, 2]);
+    }
+
+    #[test]
+    fn find_all_matches_case_sensitivity_is_ascii() {
+        let text = "Hello hello HELLO";
+        assert_eq!(find_all_matches(text, "hello", true), vec![6]);
+        assert_eq!(find_all_matches(text, "hello", false), vec![0, 6, 12]);
+        assert_eq!(find_all_matches(text, "HELLO", false), vec![0, 6, 12]);
+        // Non-ASCII bytes compare only when identical: 'É' != 'é'
+        // even case-insensitively (no Unicode folding attempted).
+        let uni = "É é";
+        assert_eq!(find_all_matches(uni, "é", false), vec![3]);
+        assert_eq!(find_all_matches(uni, "É", false), vec![0]);
+        assert_eq!(find_all_matches(uni, "é", true), vec![3]);
+    }
+
+    #[test]
+    fn find_all_matches_unicode_offsets_are_boundaries() {
+        let text = "héllo wörld hello";
+        for case in [true, false] {
+            let matches = find_all_matches(text, "hello", case);
+            assert_eq!(matches, vec![14], "case={case}");
+            for &start in &matches {
+                assert!(text.is_char_boundary(start));
+                assert_eq!(&text[start..start + "hello".len()], "hello");
+            }
+        }
+        // ASCII query inside/after multibyte text, case-insensitive.
+        let text2 = "café CAFÉ";
+        let matches = find_all_matches(text2, "caf", false);
+        assert_eq!(matches, vec![0, 6]);
+        for &start in &matches {
+            assert!(text2.is_char_boundary(start));
+            assert!(text2.is_char_boundary(start + 3));
+        }
+    }
+
+    #[test]
+    fn replace_all_matches_single_pass_semantics() {
+        let text = "foo bar foo";
+        let matches = find_all_matches(text, "foo", true);
+        assert_eq!(
+            replace_all_matches(text, &matches, "foo".len(), "baz"),
+            "baz bar baz"
+        );
+        // Replacement containing the query does not re-trigger.
+        let text = "aaaa";
+        let matches = find_all_matches(text, "aa", true);
+        assert_eq!(matches, vec![0, 2]);
+        assert_eq!(replace_all_matches(text, &matches, 2, "aaa"), "aaaaaa");
+        // Empty replacement deletes the matches.
+        assert_eq!(replace_all_matches("foo bar foo", &[0, 8], 3, ""), " bar ");
+        // No matches: identity.
+        assert_eq!(replace_all_matches("abc", &[], 1, "x"), "abc");
+    }
+
+    #[test]
+    fn find_navigation_wraps_and_clamps() {
+        assert_eq!(find_next_index(None, 3), Some(0));
+        assert_eq!(find_next_index(Some(0), 3), Some(1));
+        assert_eq!(find_next_index(Some(2), 3), Some(0));
+        assert_eq!(find_next_index(Some(0), 0), None);
+        assert_eq!(find_prev_index(None, 3), Some(2));
+        assert_eq!(find_prev_index(Some(0), 3), Some(2));
+        assert_eq!(find_prev_index(Some(2), 3), Some(1));
+        assert_eq!(find_prev_index(Some(0), 0), None);
+        assert_eq!(clamp_find_current(Some(5), 3), Some(2));
+        assert_eq!(clamp_find_current(Some(1), 3), Some(1));
+        assert_eq!(clamp_find_current(None, 3), Some(0));
+        assert_eq!(clamp_find_current(Some(1), 0), None);
+        assert_eq!(find_index_at_or_after(&[2, 5, 9], 5), Some(1));
+        assert_eq!(find_index_at_or_after(&[2, 5, 9], 6), Some(2));
+        assert_eq!(find_index_at_or_after(&[2, 5, 9], 10), None);
+        assert_eq!(find_index_at_or_after(&[], 0), None);
+    }
+
+    #[test]
+    fn mermaid_dirty_and_save_dispatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-mermaid-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("diagram.mmd");
+        let mermaid_state =
+            |source: &str, draft: &str, editing: bool, truncated: bool| ReaderState::Mermaid {
+                path: path.clone(),
+                draft: draft.to_string(),
+                source: source.to_string(),
+                diagram: crate::mermaid::parse_mermaid(source),
+                show_source: editing,
+                truncated,
+                editing,
+                save_error: None,
+                confirm_close: false,
+            };
+        // Dirty iff editing && draft != source (any view/truncation off).
+        assert!(reader_is_dirty(&mermaid_state("a", "b", true, false)));
+        assert!(!reader_is_dirty(&mermaid_state("a", "a", true, false)));
+        assert!(!reader_is_dirty(&mermaid_state("a", "b", false, false)));
+        assert!(!reader_is_dirty(&mermaid_state("a", "b", true, true)));
+        // Save dispatch writes the draft and re-parses from source.
+        std::fs::write(&path, "graph TD; A-->B").unwrap();
+        let mut state = mermaid_state("graph TD; A-->B", "graph TD; A-->C", true, false);
+        save_reader_state(&mut state).expect("mermaid save should succeed");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "graph TD; A-->C");
+        assert!(!reader_is_dirty(&state));
+        match &state {
+            ReaderState::Mermaid {
+                source, diagram, ..
+            } => {
+                assert_eq!(source, "graph TD; A-->C");
+                assert!(matches!(diagram, crate::mermaid::Diagram::Flowchart(_)));
+            }
+            _ => unreachable!("mermaid state"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn save_text_file_writes_exact_contents_and_overwrites() {
         let dir = std::env::temp_dir().join(format!(
             "folder-ui-save-test-{}-{}",
@@ -10132,6 +10789,12 @@ mod tests {
             run_plan: None,
             is_markdown: false,
             preview_md: false,
+            find_bar_open: false,
+            find_query: String::new(),
+            replace_text: String::new(),
+            find_case: false,
+            find_current: None,
+            find_focus_pending: false,
         };
         // Only a dirty, non-truncated text session blocks app close.
         assert!(reader_blocks_app_close(std::slice::from_ref(&text_state(
