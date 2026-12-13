@@ -116,9 +116,12 @@ pub fn detect_repo(dir: &Path) -> Option<RepoInfo> {
 ///
 /// Mapping: `??` → `'?'` unstaged; otherwise `staged` iff X is neither
 /// `' '` nor `'?'`, and the status char is X if X != `' '` else Y, with
-/// unmerged `U` and typechange `T` shown as `'M'` and copy `C` shown as
-/// `'A'`. Ignored files are not requested, hence never returned.
-/// Output order is git's, unchanged (documented, not sorted).
+/// every unmerged combination (see [`effective_status`]) and typechange
+/// `T` shown as `'M'` and copy `C` shown as `'A'`. Ignored files are not
+/// requested, hence never returned. Untracked directories collapse to a
+/// single `?? newdir/` entry (`--untracked-files=normal`, trailing slash
+/// kept in the path). Output order is git's, unchanged (documented, not
+/// sorted).
 pub fn status_entries(root: &Path) -> Result<Vec<GitEntry>, String> {
     let raw = run_git_raw(
         root,
@@ -130,6 +133,37 @@ pub fn status_entries(root: &Path) -> Result<Vec<GitEntry>, String> {
         ],
     )?;
     Ok(parse_porcelain_z(&raw))
+}
+
+/// Maps a porcelain XY pair to the display status char.
+///
+/// Unmerged entries (merge in progress) occupy seven XY combinations per
+/// `git status` docs — `DD` (both deleted), `AU` (added by us), `UD`
+/// (deleted by them), `UA` (added by them), `DU` (deleted by us), `AA`
+/// (both added) and `UU` (both updated) — and all display as `'M'`, so a
+/// conflicted file never masquerades as a clean staged add/delete.
+/// Otherwise the effective char is X if X != `' '` else Y, with copy `C`
+/// shown as `'A'`, typechange `T` (and anything unrecognized) as `'M'`,
+/// and `??`/`!!` passed through as `'?'`/`'!'`.
+fn effective_status(x: u8, y: u8) -> char {
+    if x == b'U' || y == b'U' || (x, y) == (b'A', b'A') || (x, y) == (b'D', b'D') {
+        return 'M';
+    }
+    if x == b'?' && y == b'?' {
+        return '?';
+    }
+    if x == b'!' && y == b'!' {
+        return '!';
+    }
+    let effective = if x != b' ' { x } else { y };
+    match effective {
+        b'A' | b'C' => 'A',
+        b'R' => 'R',
+        b'D' => 'D',
+        b'!' => '!',
+        // 'M', typechange 'T', anything else.
+        _ => 'M',
+    }
 }
 
 fn parse_porcelain_z(raw: &[u8]) -> Vec<GitEntry> {
@@ -151,23 +185,11 @@ fn parse_porcelain_z(raw: &[u8]) -> Vec<GitEntry> {
                 }
             }
         }
-        let (status, staged) = if x == b'?' && y == b'?' {
-            ('?', false)
-        } else if x == b'!' && y == b'!' {
-            ('!', false)
-        } else {
-            let staged = x != b' ' && x != b'?';
-            let effective = if x != b' ' { x } else { y };
-            let status = match effective {
-                b'A' | b'C' => 'A',
-                b'R' => 'R',
-                b'D' => 'D',
-                b'!' => '!',
-                // 'M', unmerged 'U', typechange 'T', anything else.
-                _ => 'M',
-            };
-            (status, staged)
-        };
+        let status = effective_status(x, y);
+        // Staged formula: X (index) is anything but ' ' or '?'. `??`/`!!`
+        // yield status '?'/'!' and stay unstaged; unmerged combos keep
+        // the formula's result (e.g. AA/DD/AU → staged=true).
+        let staged = status != '?' && status != '!' && x != b' ' && x != b'?';
         entries.push(GitEntry {
             path,
             status,
@@ -181,8 +203,11 @@ fn parse_porcelain_z(raw: &[u8]) -> Vec<GitEntry> {
 /// `git diff HEAD -- <rel_path>`: staged + unstaged changes versus HEAD,
 /// as one string capped at 200_000 bytes (truncated at a char boundary,
 /// with a `… (diff truncated)` marker appended). Untracked files have no
-/// HEAD diff, so this returns `""` for them — no fallback; the UI can
-/// show "(untracked)" from [`status_entries`]. The path is passed as a
+/// HEAD diff, so in a repo that has a HEAD this returns `""` for them —
+/// no fallback; the UI can show "(untracked)" from [`status_entries`].
+/// In a HEAD-less repo (fresh `git init`, no commits yet) `git diff HEAD`
+/// exits 128, so this returns `Err` for every file instead; that error
+/// surfaces via the `run_git` helper unchanged. The path is passed as a
 /// single argv element after `--` (no shell), so it is injection-safe.
 pub fn diff_for_file(root: &Path, rel_path: &Path) -> Result<String, String> {
     let mut diff = run_git_os(
@@ -394,6 +419,83 @@ mod tests {
         let d = entry(&entries, "todelete.txt");
         assert_eq!(d.status, 'D');
         assert!(!d.staged);
+    }
+
+    #[test]
+    fn effective_status_maps_unmerged_and_common_combos() {
+        // Every unmerged XY combination displays as 'M'.
+        for (x, y) in [
+            (b'D', b'D'),
+            (b'A', b'U'),
+            (b'U', b'D'),
+            (b'U', b'A'),
+            (b'D', b'U'),
+            (b'A', b'A'),
+            (b'U', b'U'),
+        ] {
+            assert_eq!(
+                effective_status(x, y),
+                'M',
+                "unmerged {}{} must map to 'M'",
+                x as char, y as char
+            );
+        }
+        // Common non-conflict combinations.
+        let common: [(u8, u8, char); 9] = [
+            (b'M', b' ', 'M'),
+            (b' ', b'M', 'M'),
+            (b'M', b'M', 'M'),
+            (b'A', b' ', 'A'),
+            (b'D', b' ', 'D'),
+            (b' ', b'D', 'D'),
+            (b'R', b' ', 'R'),
+            (b'?', b'?', '?'),
+            (b' ', b'A', 'A'),
+        ];
+        for (x, y, want) in common {
+            assert_eq!(
+                effective_status(x, y),
+                want,
+                "{}{}",
+                x as char, y as char
+            );
+        }
+    }
+
+    #[test]
+    fn status_maps_add_add_conflict_to_m() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("conflict");
+        git_ok(&dir, &["init", "-q", "-b", "main"]);
+        git_ok(&dir, &["config", "user.email", "test@example.com"]);
+        git_ok(&dir, &["config", "user.name", "Tester"]);
+        git_ok(&dir, &["config", "commit.gpgsign", "false"]);
+        write(&dir, "base.txt", "base\n");
+        commit_all(&dir, "baseline");
+
+        git_ok(&dir, &["checkout", "-q", "-b", "feature"]);
+        write(&dir, "clash.txt", "feature version\n");
+        commit_all(&dir, "feature adds clash.txt");
+
+        git_ok(&dir, &["checkout", "-q", "main"]);
+        write(&dir, "clash.txt", "main version\n");
+        commit_all(&dir, "main adds clash.txt");
+
+        // Merge must conflict (add/add on clash.txt → porcelain `AA`).
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["merge", "feature"])
+            .output()
+            .expect("run git merge");
+        assert!(!merge.status.success(), "merge should conflict");
+
+        let entries = status_entries(&dir).expect("status");
+        let clash = entry(&entries, "clash.txt");
+        assert_eq!(clash.status, 'M', "AA conflict must map to 'M': {clash:?}");
+        assert!(clash.staged, "AA keeps staged=true per staged formula: {clash:?}");
     }
 
     #[test]
