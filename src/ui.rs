@@ -6,8 +6,8 @@ use crate::fs_ops::{
     format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
 };
 use crate::git::{
-    detect_repo, diff_for_file, load_ignore_matcher, recent_commits, status_entries, GitEntry,
-    IgnoreMatcher, RepoInfo,
+    commit_staged, detect_repo, diff_for_file, load_ignore_matcher, recent_commits, stage_file,
+    staged_count, status_entries, unstage_file, GitEntry, IgnoreMatcher, RepoInfo,
 };
 use crate::reader::{
     classify, load_image_rgba, load_text, pdf_page_count, render_pdf_page_png, ReaderKind,
@@ -299,6 +299,13 @@ fn git_status_color(status: char) -> egui::Color32 {
         'R' => egui::Color32::from_rgb(130, 160, 255),
         _ => egui::Color32::from_rgb(160, 160, 160),
     }
+}
+
+/// Whether the Commit button should be enabled: at least one staged
+/// path and a non-whitespace message. Pure gate for the button; the
+/// `git` core re-validates both conditions before running `git commit`.
+fn commit_enabled(staged: usize, message: &str) -> bool {
+    staged > 0 && !message.trim().is_empty()
 }
 
 /// Diff line color by first char: `+` green-ish, `-` red-ish, else dim.
@@ -1050,6 +1057,22 @@ pub struct FileManagerApp {
     git_diff_text: String,
     git_log_lines: Vec<String>,
     git_error: Option<String>,
+    /// Tonal success line (e.g. a commit summary) shown under the
+    /// panel header; cleared at the start of every refresh/action.
+    git_notice: Option<String>,
+    /// Commit-message draft for the Changes-tab footer. Persists
+    /// across panel close/reopen (and repo changes) within the
+    /// session; cleared ONLY on a successful commit.
+    git_commit_msg: String,
+    /// Staged-path count from the core `staged_count`, refreshed on
+    /// every `refresh_git_data`; `None` = unknown (count query
+    /// failed), rendered as `? staged` with Commit disabled.
+    git_staged_count: Option<usize>,
+    /// Previous-frame focus of the commit-message field, so global
+    /// shortcuts (Backspace/Delete/Ctrl+L/F/H) stay inert while
+    /// typing there. Reset whenever the panel renders without the
+    /// field (Log tab / closed).
+    git_commit_has_focus: bool,
     git_tab: GitTab,
     /// Toolbar `Respect .gitignore` checkbox (default unchecked).
     respect_gitignore: bool,
@@ -1142,6 +1165,10 @@ impl Default for FileManagerApp {
             git_diff_text: String::new(),
             git_log_lines: Vec::new(),
             git_error: None,
+            git_notice: None,
+            git_commit_msg: String::new(),
+            git_staged_count: None,
+            git_commit_has_focus: false,
             git_tab: GitTab::Changes,
             respect_gitignore: false,
             gitignore_matcher: None,
@@ -1200,6 +1227,11 @@ impl FileManagerApp {
         self.git_diff_text.clear();
         self.git_log_lines.clear();
         self.git_error = None;
+        // Per-repo transient state resets with the repo; the commit
+        // draft intentionally survives (cleared only on commit).
+        self.git_notice = None;
+        self.git_staged_count = None;
+        self.git_commit_has_focus = false;
         if !same_root {
             self.gitignore_matcher = None;
         }
@@ -1612,6 +1644,15 @@ impl FileManagerApp {
             return;
         };
         self.git_error = None;
+        // A notice never survives a refresh; success paths set it
+        // AFTER refreshing.
+        self.git_notice = None;
+        // Staged count for the Commit gate/label. On Err the count is
+        // unknown (`None` → `? staged`, Commit disabled) and no error
+        // line is shown: a failing count query alongside a healthy
+        // status would only spam the panel; real status/log/diff
+        // failures still surface via `git_error` below.
+        self.git_staged_count = staged_count(&info.root).ok();
         match status_entries(&info.root) {
             Ok(entries) => {
                 self.git_entries = entries;
@@ -1673,6 +1714,72 @@ impl FileManagerApp {
             Err(err) => {
                 self.git_diff_text.clear();
                 self.git_error = Some(format!("diff-nya nggak bisa dimuat: {err}"));
+            }
+        }
+    }
+
+    /// Stages (`entry.staged == false`, incl. untracked `?`) or
+    /// unstages (`staged == true`) one status entry synchronously on
+    /// the UI thread (local `git add`/`reset` is fast; acceptable v1,
+    /// no async machinery). The repo root is captured from
+    /// `repo_info` at click time, never from `navigator.current`.
+    /// Success funnels through `refresh_git_data` (selection/diff
+    /// preserved while the entry still exists); failure keeps the
+    /// panel intact and only sets `git_error`.
+    fn git_stage_toggle(&mut self, entry: &GitEntry) {
+        if !self.git_panel_open {
+            return;
+        }
+        let Some(info) = self.repo_info.clone() else {
+            return;
+        };
+        self.git_notice = None;
+        self.git_error = None;
+        let result = if entry.staged {
+            unstage_file(&info.root, &entry.path)
+        } else {
+            stage_file(&info.root, &entry.path)
+        };
+        match result {
+            Ok(()) => self.refresh_git_data(),
+            Err(err) => {
+                self.git_error = Some(format!("Gagal mengubah stage, ya.\nDetail: {err}"));
+            }
+        }
+    }
+
+    /// Commits the staged changes with the footer draft message.
+    /// Synchronous on the UI thread (see `git_stage_toggle`). The
+    /// button is gated by `commit_enabled`, and the core re-validates
+    /// (empty message / nothing staged) as defense in depth. Success
+    /// clears the draft, refreshes (clean status, updated log) and
+    /// shows the core's summary line as `git_notice` (set after the
+    /// refresh, which clears notices). Failure keeps the draft and
+    /// sets `git_error`, panel otherwise intact.
+    fn git_commit(&mut self) {
+        if !self.git_panel_open {
+            return;
+        }
+        let Some(info) = self.repo_info.clone() else {
+            return;
+        };
+        if !commit_enabled(self.git_staged_count.unwrap_or(0), &self.git_commit_msg) {
+            return;
+        }
+        self.git_notice = None;
+        self.git_error = None;
+        match commit_staged(&info.root, &self.git_commit_msg) {
+            Ok(summary) => {
+                self.git_commit_msg.clear();
+                self.refresh_git_data();
+                self.git_notice = Some(if summary.is_empty() {
+                    "Commit berhasil, ya.".to_string()
+                } else {
+                    summary
+                });
+            }
+            Err(err) => {
+                self.git_error = Some(format!("Commit gagal, ya.\nDetail: {err}"));
             }
         }
     }
@@ -2144,6 +2251,11 @@ impl FileManagerApp {
                         ..
                     })
                 ));
+        // The Git panel's commit-message field shares the same
+        // suppression (previous-frame flag; the panel render resets
+        // it whenever the field is not drawn).
+        let run_input_focus = run_input_focus
+            || (self.git_commit_has_focus && self.git_panel_open && self.repo_info.is_some());
         if ctrl_l && !reader_focus && !run_input_focus {
             self.path_focus = true;
         }
@@ -2238,6 +2350,8 @@ impl FileManagerApp {
                     if self.git_panel_open {
                         self.sync_repo();
                         self.refresh_git_data();
+                    } else {
+                        self.git_commit_has_focus = false;
                     }
                 }
             }
@@ -2593,10 +2707,17 @@ impl FileManagerApp {
         });
     }
 
-    /// Read-only Git panel: header (branch/root name, Refresh, close),
-    /// Changes tab (status list + diff) and Log tab. Rendered in a
-    /// resizable bottom panel above the status bar when open.
+    /// Git panel: header (branch/root name, Refresh, close), Changes
+    /// tab (status list with per-entry Stage/Unstage buttons + diff,
+    /// plus the commit footer — Changes-only; the Log tab hides it)
+    /// and Log tab. Rendered in a resizable bottom panel above the
+    /// status bar when open. Write actions run synchronously via
+    /// `git_stage_toggle` / `git_commit`; no push/pull/fetch here.
     fn show_git_panel(&mut self, ui: &mut egui::Ui) {
+        // The commit field (Changes tab only) re-sets this below when
+        // drawn; resetting here keeps the keyboard suppression from
+        // going stale on the Log tab or after close.
+        self.git_commit_has_focus = false;
         let Some(info) = self.repo_info.clone() else {
             return;
         };
@@ -2631,6 +2752,9 @@ impl FileManagerApp {
             self.git_panel_open = false;
             return;
         }
+        if let Some(notice) = &self.git_notice {
+            ui.label(egui::RichText::new(notice).color(egui::Color32::from_rgb(110, 200, 110)));
+        }
         if let Some(err) = &self.git_error {
             ui.label(egui::RichText::new(err).color(egui::Color32::from_rgb(230, 100, 100)));
         }
@@ -2658,11 +2782,15 @@ impl FileManagerApp {
             }
             GitTab::Changes => {
                 let avail = ui.available_size();
+                // Reserve the commit footer (separator + one row)
+                // below the list/diff columns.
+                let body_h = (avail.y - 44.0).max(0.0);
                 let left_width = (avail.x * 0.35).clamp(avail.x.min(120.0), avail.x.max(0.0));
                 let mut clicked: Option<GitEntry> = None;
+                let mut stage_clicked: Option<GitEntry> = None;
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(left_width, avail.y),
+                        egui::vec2(left_width, body_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             if self.git_entries.is_empty() {
@@ -2695,6 +2823,18 @@ impl FileManagerApp {
                                             if ui.selectable_label(is_selected, path_text).clicked() {
                                                 clicked = Some(entry.clone());
                                             }
+                                            // Right-edge Stage/Unstage toggle
+                                            // (renames: entry.path is the dest).
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let label =
+                                                        if entry.staged { "Unstage" } else { "Stage" };
+                                                    if ui.small_button(label).clicked() {
+                                                        stage_clicked = Some(entry.clone());
+                                                    }
+                                                },
+                                            );
                                         });
                                     }
                                     if total > 1_000 {
@@ -2708,7 +2848,7 @@ impl FileManagerApp {
                     ui.separator();
                     let right_width = (avail.x - left_width - 16.0).max(40.0);
                     ui.allocate_ui_with_layout(
-                        egui::vec2(right_width, avail.y),
+                        egui::vec2(right_width, body_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             if self.git_selected.is_none() {
@@ -2739,10 +2879,41 @@ impl FileManagerApp {
                         },
                     );
                 });
+                // Commit footer (Changes tab only): staged count,
+                // single-line message draft, Commit button.
+                ui.separator();
+                let mut commit_clicked = false;
+                let staged_label = match self.git_staged_count {
+                    Some(count) => format!("{count} staged"),
+                    None => "? staged".to_string(),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(staged_label);
+                    let msg_response = ui.add(
+                        egui::TextEdit::singleline(&mut self.git_commit_msg)
+                            .hint_text("Commit message")
+                            .desired_width((avail.x * 0.45).clamp(80.0, 480.0)),
+                    );
+                    self.git_commit_has_focus = msg_response.has_focus();
+                    let enabled =
+                        commit_enabled(self.git_staged_count.unwrap_or(0), &self.git_commit_msg);
+                    if ui
+                        .add_enabled(enabled, egui::Button::new("Commit"))
+                        .clicked()
+                    {
+                        commit_clicked = true;
+                    }
+                });
                 if let Some(entry) = clicked {
                     self.git_selected = Some(entry.path.clone());
                     self.git_error = None;
                     self.load_git_diff(&entry);
+                }
+                if let Some(entry) = stage_clicked {
+                    self.git_stage_toggle(&entry);
+                }
+                if commit_clicked {
+                    self.git_commit();
                 }
             }
         }
@@ -14640,6 +14811,15 @@ mod tests {
         assert_eq!(git_diff_line_color("--- a/file.txt"), dim);
         assert_eq!(git_diff_line_color(" context"), dim);
         assert_eq!(git_diff_line_color(""), dim);
+    }
+
+    #[test]
+    fn commit_enabled_requires_staged_and_real_message() {
+        assert!(!commit_enabled(0, "a real message"));
+        assert!(!commit_enabled(1, ""));
+        assert!(!commit_enabled(1, "   \t\n "));
+        assert!(commit_enabled(1, "a real message"));
+        assert!(commit_enabled(3, "  padded message  "));
     }
 
     #[test]
