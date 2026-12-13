@@ -191,6 +191,11 @@ permission-denied folders or unreadable files.
     extracted. Image thumbnails appear in grid view, the current folder
     auto-refreshes on disk changes, and the editor gains find/replace
     and multiple open files in tabs.
+16. **Archive classification precedence (controller ruling, 2026-12-13):**
+    known extensions win in per-frame classification (no magic sniffing
+    per grid cell); a zip-magic file with a claimed extension (e.g. a
+    misnamed `.txt`) still opens as an archive via an open-time sniff in
+    the double-click dispatch.
 
 ## Left to the builder
 
