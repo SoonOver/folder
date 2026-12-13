@@ -421,6 +421,16 @@ pub enum ReaderState {
         /// instead of the virtualized line view. Never set while
         /// editing; toggling it never touches the buffer/dirty state.
         preview_md: bool,
+        /// Memoized markdown preview: hash of the buffer text
+        /// `md_blocks` was built from (`0` = never built) and the
+        /// parsed blocks. Rebuilt once when the shown preview's
+        /// hash differs; typing in edit mode never touches them.
+        md_cache_hash: u64,
+        md_blocks: Vec<MdBlock>,
+        /// Highlighted code-block jobs for this preview, keyed by a
+        /// hash of (lang, truncated text, font); cleared wholesale
+        /// when it grows past 32 entries.
+        md_code_jobs: HashMap<u64, Arc<egui::text::LayoutJob>>,
         /// Find & Replace bar (edit mode only, never for truncated
         /// previews — find/replace are edit operations). Per-tab
         /// state, so each file keeps its own find session across
@@ -3194,6 +3204,9 @@ impl FileManagerApp {
                     run_plan,
                     is_markdown,
                     preview_md,
+                    md_cache_hash,
+                    md_blocks,
+                    md_code_jobs,
                     find_bar_open,
                     find_query,
                     replace_text,
@@ -3543,11 +3556,22 @@ impl FileManagerApp {
                         // Rendered markdown over the current view buffer
                         // (the same buffer the line view slices):
                         // read-only, so dirty state cannot change here.
+                        // Memoized: pulldown parsing (and mermaid
+                        // parsing inside it) re-runs only when the
+                        // buffer hash changed; per-frame work is
+                        // widget rendering over the cached blocks.
                         let file_dir = path.parent().map(|dir| dir.to_path_buf());
+                        if md_cache_needs_rebuild(*md_cache_hash, buffer) {
+                            *md_blocks = build_markdown_blocks(
+                                buffer,
+                                file_dir.as_deref().unwrap_or_else(|| Path::new("")),
+                            );
+                            *md_cache_hash = md_text_hash(buffer);
+                        }
                         egui::ScrollArea::vertical()
                             .max_height(editor_max_height)
                             .show(ui, |ui| {
-                                show_markdown(ui, buffer, file_dir.as_deref());
+                                render_markdown_blocks(ui, md_blocks, md_code_jobs, 0);
                             });
                     } else if buffer.is_empty() {
                         egui::ScrollArea::both()
@@ -8323,6 +8347,9 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     run_plan,
                     is_markdown,
                     preview_md: false,
+                    md_cache_hash: 0,
+                    md_blocks: Vec::new(),
+                    md_code_jobs: HashMap::new(),
                     find_bar_open: false,
                     find_query: String::new(),
                     replace_text: String::new(),
@@ -9366,14 +9393,14 @@ use pulldown_cmark::{
 
 /// One styled inline run inside a paragraph/heading/table cell.
 #[derive(Clone)]
-struct MdSegment {
+pub(crate) struct MdSegment {
     text: String,
     strong: bool,
     italics: bool,
     strike: bool,
     code: bool,
-    /// Raw link destination while inside a `Link` (resolved against
-    /// the markdown file's directory at render time).
+    /// Link destination, resolved at block-build time against the
+    /// markdown file's directory (`None` outside a `Link`).
     link: Option<String>,
     /// `[image: alt]` placeholder: rendered dim (no image fetching).
     dim: bool,
@@ -9395,6 +9422,79 @@ impl MdSegment {
             break_after: false,
         }
     }
+}
+
+/// Spec-facing name for one styled inline run in a cached block.
+pub(crate) type InlineSeg = MdSegment;
+
+/// One memoized markdown block: data only, no widgets. Built once per
+/// distinct buffer contents (see `md_cache_needs_rebuild`); rendering
+/// walks these blocks every frame without re-parsing pulldown-cmark
+/// or re-parsing mermaid diagrams. Link destinations are resolved at
+/// build time against the markdown file's directory (unresolvable
+/// destinations such as `#anchor`s are kept raw so they still render
+/// as links and simply do nothing when clicked).
+#[derive(Clone)]
+pub(crate) enum MdBlock {
+    Heading {
+        level: HeadingLevel,
+        segments: Vec<InlineSeg>,
+    },
+    Paragraph {
+        segments: Vec<InlineSeg>,
+        /// Inside a blockquote at build time: renders weak.
+        dim_block: bool,
+        /// Blank-line spacing after the paragraph (not for list items).
+        space_after: bool,
+    },
+    Code {
+        text: String,
+        lang: Option<String>,
+    },
+    Mermaid {
+        text: String,
+        diagram: crate::mermaid::Diagram,
+    },
+    List {
+        items: Vec<ListItem>,
+    },
+    Table {
+        rows: Vec<Vec<Vec<InlineSeg>>>,
+        header_rows: usize,
+        /// More than 1,000 rows existed; the notice is rendered.
+        overflow: bool,
+    },
+    BlockQuote {
+        blocks: Vec<MdBlock>,
+    },
+    Hr,
+    Image {
+        alt: String,
+    },
+}
+
+/// One list item: `indent` is the nesting depth (0 = outermost; the
+/// rendered bullet/number prefix is already the first segment, as in
+/// the old per-frame renderer). `blocks` holds content that followed
+/// the item's inline text (nested lists, code blocks, ...).
+#[derive(Clone)]
+pub(crate) struct ListItem {
+    indent: usize,
+    segments: Vec<InlineSeg>,
+    blocks: Vec<MdBlock>,
+    dim_block: bool,
+}
+
+/// Hash of the exact buffer text the markdown preview is built from.
+fn md_text_hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether the cached blocks no longer match `text`.
+fn md_cache_needs_rebuild(cached_hash: u64, text: &str) -> bool {
+    cached_hash != md_text_hash(text)
 }
 
 /// Resolve a markdown link destination to something `opener::open`
@@ -9464,7 +9564,6 @@ fn md_rich_text(
 fn show_md_segment(
     ui: &mut egui::Ui,
     seg: &MdSegment,
-    file_dir: Option<&Path>,
     size: Option<f32>,
     force_strong: bool,
     dim_block: bool,
@@ -9476,7 +9575,9 @@ fn show_md_segment(
     if let Some(dest) = &seg.link {
         let resp = ui.add(egui::Label::new(rt).sense(egui::Sense::click()));
         if resp.clicked() {
-            if let Some(target) = resolve_md_link(dest, file_dir) {
+            // Already resolved at build time; re-resolving is a no-op
+            // for absolute/http targets and only drops raw anchors.
+            if let Some(target) = resolve_md_link(dest, None) {
                 let _ = opener::open(target);
             }
         }
@@ -9490,7 +9591,6 @@ fn show_md_segment(
 fn flush_md_segments(
     ui: &mut egui::Ui,
     segments: &[MdSegment],
-    file_dir: Option<&Path>,
     size: Option<f32>,
     force_strong: bool,
     dim_block: bool,
@@ -9511,7 +9611,7 @@ fn flush_md_segments(
         }
         ui.horizontal_wrapped(|ui| {
             for seg in row {
-                show_md_segment(ui, seg, file_dir, size, force_strong, dim_block);
+                show_md_segment(ui, seg, size, force_strong, dim_block);
             }
         });
     }
@@ -9578,10 +9678,17 @@ fn build_highlighted_job_for_token(
 
 /// Render one non-mermaid code block: line-capped highlighted text
 /// (pre-truncated to 1,000 lines to bound highlighting cost) plus a
-/// dim note when the block was longer.
-fn show_md_code_block(ui: &mut egui::Ui, raw: &str, info: &str) {
+/// dim note when the block was longer. The highlighted `LayoutJob`
+/// is memoized in `cache` keyed by a hash of (lang token, truncated
+/// text, font), so idle frames reuse it instead of re-running syntect.
+fn show_md_code_block(
+    ui: &mut egui::Ui,
+    raw: &str,
+    lang: Option<&str>,
+    cache: &mut HashMap<u64, Arc<egui::text::LayoutJob>>,
+) {
     const MAX_CODE_LINES: usize = 1_000;
-    let token = info.split_whitespace().next().unwrap_or("");
+    let token = lang.unwrap_or("");
     let total_lines = raw.lines().count();
     let shown: String = raw
         .lines()
@@ -9598,8 +9705,22 @@ fn show_md_code_block(ui: &mut egui::Ui, raw: &str, info: &str) {
         .get(&egui::TextStyle::Monospace)
         .cloned()
         .unwrap_or_else(|| egui::FontId::monospace(14.0));
-    let job = build_highlighted_job_for_token(&shown, token, &font_id);
-    ui.add(egui::Label::new(job));
+    let mut hasher = DefaultHasher::new();
+    token.hash(&mut hasher);
+    shown.hash(&mut hasher);
+    format!("{font_id:?}").hash(&mut hasher);
+    let key = hasher.finish();
+    let job = if let Some(cached) = cache.get(&key) {
+        Arc::clone(cached)
+    } else {
+        if cache.len() > 32 {
+            cache.clear();
+        }
+        let built = Arc::new(build_highlighted_job_for_token(&shown, token, &font_id));
+        cache.insert(key, Arc::clone(&built));
+        built
+    };
+    ui.add(egui::Label::new((*job).clone()));
     if total_lines > MAX_CODE_LINES {
         ui.label(
             egui::RichText::new(format!(
@@ -9616,6 +9737,7 @@ fn show_md_code_block(ui: &mut egui::Ui, raw: &str, info: &str) {
 /// plus the segment sinks (paragraph / heading / table cell). Code
 /// blocks and image alt text are handled by the caller loop.
 struct MdWalk {
+    base_dir: PathBuf,
     strong: i32,
     italics: i32,
     strike: i32,
@@ -9627,8 +9749,9 @@ struct MdWalk {
 }
 
 impl MdWalk {
-    fn new() -> Self {
+    fn new(base_dir: &Path) -> Self {
         Self {
+            base_dir: base_dir.to_path_buf(),
             strong: 0,
             italics: 0,
             strike: 0,
@@ -9651,7 +9774,15 @@ impl MdWalk {
     }
 
     fn push_styled(&mut self, text: String, code: bool) {
-        let link = self.link_stack.last().cloned().flatten();
+        // Resolve now (build time) against the file's directory;
+        // unresolvable destinations stay raw (rendered as links,
+        // clicking them is a no-op — same as the old render-time path).
+        let link = self
+            .link_stack
+            .last()
+            .cloned()
+            .flatten()
+            .and_then(|dest| resolve_md_link(&dest, Some(&self.base_dir)).or(Some(dest)));
         let (strong, italics, strike) = (self.strong > 0, self.italics > 0, self.strike > 0);
         self.sink().push(MdSegment {
             text,
@@ -9680,335 +9811,433 @@ fn md_heading_size(level: HeadingLevel) -> f32 {
     }
 }
 
-/// Render markdown `text` (link targets resolve against `file_dir`,
-/// the markdown file's parent directory) into `ui`: headings,
-/// paragraphs, lists (incl. task markers), blockquotes, tables
-/// (rows as ` · `-joined wrapped lines, capped at 1,000 rows),
-/// rules, highlighted code blocks, and ```mermaid blocks drawn via
-/// [`show_mermaid_diagram`]. Images render as dim `[image: alt]`
-/// placeholders (no fetching); raw HTML blocks/tags are skipped
-/// (inline HTML tags vanish, their text content still arrives as
-/// Text events); footnote definitions render in place.
-fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
+/// Builder state for the markdown event walk: the old per-frame
+/// renderer state, plus block/container accumulators. Output is a
+/// flat block list per container; blockquotes nest via `quote_stack`
+/// and list items collect inline text plus following blocks.
+struct MdListCtx {
+    ordered: bool,
+    next: u64,
+    items: Vec<ListItem>,
+}
+
+struct MdBuilder {
+    walk: MdWalk,
+    in_paragraph: bool,
+    blockquote_depth: usize,
+    quote_prefix_on_line: bool,
+    html_block_depth: i32,
+    code_block: Option<(String, String)>,
+    image_alt: Option<String>,
+    image_depth: i32,
+    list_stack: Vec<MdListCtx>,
+    item_stack: Vec<Option<ListItem>>,
+    quote_stack: Vec<Vec<MdBlock>>,
+    root: Vec<MdBlock>,
+    row_cells: Vec<Vec<InlineSeg>>,
+    table_rows: Vec<Vec<Vec<InlineSeg>>>,
+    table_header_rows: usize,
+    table_overflow: bool,
+    table_rows_seen: usize,
+}
+
+impl MdBuilder {
+    fn new(base_dir: &Path) -> Self {
+        Self {
+            walk: MdWalk::new(base_dir),
+            in_paragraph: false,
+            blockquote_depth: 0,
+            quote_prefix_on_line: false,
+            html_block_depth: 0,
+            code_block: None,
+            image_alt: None,
+            image_depth: 0,
+            list_stack: Vec::new(),
+            item_stack: Vec::new(),
+            quote_stack: Vec::new(),
+            root: Vec::new(),
+            row_cells: Vec::new(),
+            table_rows: Vec::new(),
+            table_header_rows: 0,
+            table_overflow: false,
+            table_rows_seen: 0,
+        }
+    }
+
+    /// Push a finished block into the current destination: innermost
+    /// blockquote, else the deepest open list item, else the root.
+    fn dest_push(&mut self, block: MdBlock) {
+        if let Some(quote) = self.quote_stack.last_mut() {
+            quote.push(block);
+        } else if let Some(item) = self
+            .item_stack
+            .iter_mut()
+            .rev()
+            .find_map(|pending| pending.as_mut())
+        {
+            item.blocks.push(block);
+        } else {
+            self.root.push(block);
+        }
+    }
+
+    fn append_to_item(item: &mut ListItem, segs: Vec<InlineSeg>) {
+        if !item.segments.is_empty() {
+            let mut br = InlineSeg::plain(String::new());
+            br.break_after = true;
+            item.segments.push(br);
+        }
+        item.segments.extend(segs);
+    }
+
+    /// Move the pending paragraph segments to their block: the open
+    /// list item's segments, a standalone `Image` block, or a
+    /// `Paragraph` block in the current destination.
+    fn flush_para(&mut self, space_after: bool) {
+        if self.walk.para.is_empty() {
+            return;
+        }
+        let segs = std::mem::take(&mut self.walk.para);
+        if self.quote_stack.is_empty() {
+            if let Some(item) = self
+                .item_stack
+                .iter_mut()
+                .rev()
+                .find_map(|pending| pending.as_mut())
+            {
+                Self::append_to_item(item, segs);
+                return;
+            }
+        }
+        if segs.len() == 1 && segs[0].dim {
+            let text = segs[0].text.clone();
+            let alt = text
+                .strip_prefix("[image: ")
+                .and_then(|a| a.strip_suffix(']'))
+                .unwrap_or("")
+                .to_string();
+            self.dest_push(MdBlock::Image { alt });
+            return;
+        }
+        let dim_block = self.blockquote_depth > 0;
+        self.dest_push(MdBlock::Paragraph {
+            segments: segs,
+            dim_block,
+            space_after,
+        });
+    }
+}
+
+/// Parse markdown `text` into cached blocks (link targets resolve
+/// against `base_dir`, the markdown file's parent directory):
+/// headings, paragraphs, lists (incl. task markers), blockquotes,
+/// tables (capped at 1,000 rows), rules, code blocks, and ```mermaid
+/// blocks parsed once into `MdBlock::Mermaid`. Images become dim
+/// `[image: alt]` inline segments (or a standalone `Image` block);
+/// raw HTML blocks/tags are skipped; footnote definitions render in
+/// place. This is the old `show_markdown` walk with every egui call
+/// replaced by a block push, so rendering stays identical.
+fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
     const MAX_TABLE_ROWS: usize = 1_000;
     let options =
         MdOptions::ENABLE_TABLES | MdOptions::ENABLE_STRIKETHROUGH | MdOptions::ENABLE_TASKLISTS;
     let parser = Parser::new_ext(text, options);
-
-    let mut walk = MdWalk::new();
-    let mut in_paragraph = false;
-    let mut blockquote_depth = 0usize;
-    // Whether the current line (item/heading/code block/paragraph)
-    // already carries its blockquote `│ ` prefix. The prefix is
-    // emitted at Item/Heading/CodeBlock starts (and at Paragraph
-    // starts that follow none of those), so a paragraph inside a
-    // quoted list item gets exactly one prefix set — `│ • text`,
-    // never `• │ text` or a doubled bar.
-    let mut quote_prefix_on_line = false;
-    let mut html_block_depth = 0i32;
-    // (info string, collected raw text) while inside a code block.
-    let mut code_block: Option<(String, String)> = None;
-    // Alt text accumulator while inside an Image (nesting flattened:
-    // inner images contribute their alt text to the outer buffer).
-    let mut image_alt: Option<String> = None;
-    let mut image_depth = 0i32;
-    // (ordered, next number) per open list; depth = stack length.
-    let mut list_stack: Vec<(bool, u64)> = Vec::new();
-    // Table assembly: finished cells of the current row. Header-ness
-    // comes from the TableHead end tag, not separate state.
-    let mut row_cells: Vec<Vec<MdSegment>> = Vec::new();
-    let mut table_rows_rendered = 0usize;
-    let mut table_overflow_noted = false;
+    let mut b = MdBuilder::new(base_dir);
 
     for event in parser {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Paragraph => {
-                    in_paragraph = true;
-                    // Direct quoted paragraph: emit here. A paragraph
-                    // inside a quoted Item already got its prefix at
-                    // the Item start (`quote_prefix_on_line`).
-                    if blockquote_depth > 0 && !quote_prefix_on_line {
-                        walk.push_plain("\u{2502} ".repeat(blockquote_depth));
-                        quote_prefix_on_line = true;
+                    b.in_paragraph = true;
+                    if b.blockquote_depth > 0 && !b.quote_prefix_on_line {
+                        let pre = "\u{2502} ".repeat(b.blockquote_depth);
+                        b.walk.push_plain(pre);
+                        b.quote_prefix_on_line = true;
                     }
                 }
                 Tag::Heading { level, .. } => {
-                    quote_prefix_on_line = false;
-                    walk.heading = Some((level, Vec::new()));
-                    if blockquote_depth > 0 {
-                        walk.push_plain("\u{2502} ".repeat(blockquote_depth));
-                        quote_prefix_on_line = true;
+                    b.quote_prefix_on_line = false;
+                    b.walk.heading = Some((level, Vec::new()));
+                    if b.blockquote_depth > 0 {
+                        let pre = "\u{2502} ".repeat(b.blockquote_depth);
+                        b.walk.push_plain(pre);
+                        b.quote_prefix_on_line = true;
                     }
                 }
                 Tag::BlockQuote(_) => {
-                    blockquote_depth += 1;
+                    b.blockquote_depth += 1;
+                    b.quote_stack.push(Vec::new());
                 }
                 Tag::CodeBlock(kind) => {
-                    quote_prefix_on_line = false;
-                    // A tight item's text pending in `para` (already
-                    // carrying its prefix) flushes as its own line
-                    // before the block; the block itself gets its bar
-                    // line at render time (End CodeBlock below).
-                    if !in_paragraph
-                        && walk.heading.is_none()
-                        && !walk.in_cell
-                        && !walk.para.is_empty()
+                    b.quote_prefix_on_line = false;
+                    if !b.in_paragraph
+                        && b.walk.heading.is_none()
+                        && !b.walk.in_cell
+                        && !b.walk.para.is_empty()
                     {
-                        let segs = std::mem::take(&mut walk.para);
-                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                        b.flush_para(false);
                     }
                     let info = match kind {
                         CodeBlockKind::Fenced(info) => info.to_string(),
                         CodeBlockKind::Indented => String::new(),
                     };
-                    code_block = Some((info, String::new()));
+                    b.code_block = Some((info, String::new()));
                 }
                 Tag::HtmlBlock => {
-                    html_block_depth += 1;
+                    b.html_block_depth += 1;
                 }
                 Tag::List(start) => {
-                    // Tight-list outer text pending in `para` becomes
-                    // its own line before the nested list starts.
-                    if !in_paragraph
-                        && walk.heading.is_none()
-                        && !walk.in_cell
-                        && !walk.para.is_empty()
+                    if !b.in_paragraph
+                        && b.walk.heading.is_none()
+                        && !b.walk.in_cell
+                        && !b.walk.para.is_empty()
                     {
-                        let segs = std::mem::take(&mut walk.para);
-                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                        b.flush_para(false);
                     }
-                    list_stack.push((start.is_some(), start.unwrap_or(1)));
+                    b.list_stack.push(MdListCtx {
+                        ordered: start.is_some(),
+                        next: start.unwrap_or(1),
+                        items: Vec::new(),
+                    });
                 }
                 Tag::Item => {
-                    // Bar before bullet: `│ • text` (the bullet
-                    // segment follows below; a following Paragraph
-                    // start sees the flag and does not re-emit).
-                    quote_prefix_on_line = false;
-                    if blockquote_depth > 0 {
-                        walk.push_plain("\u{2502} ".repeat(blockquote_depth));
-                        quote_prefix_on_line = true;
+                    b.quote_prefix_on_line = false;
+                    if b.blockquote_depth > 0 {
+                        let pre = "\u{2502} ".repeat(b.blockquote_depth);
+                        b.walk.push_plain(pre);
                     }
-                    let depth = list_stack.len();
-                    let prefix = match list_stack.last_mut() {
-                        Some((true, next)) => {
+                    let depth = b.list_stack.len();
+                    let prefix = match b.list_stack.last_mut() {
+                        Some(ctx) if ctx.ordered => {
                             let text =
-                                format!("{} {}. ", "  ".repeat(depth.saturating_sub(1)), next);
-                            *next += 1;
+                                format!("{} {}. ", "  ".repeat(depth.saturating_sub(1)), ctx.next);
+                            ctx.next += 1;
                             text
                         }
-                        Some((false, _)) => {
+                        Some(_) => {
                             format!("{}\u{2022} ", "  ".repeat(depth.saturating_sub(1)))
                         }
                         None => "\u{2022} ".to_string(),
                     };
-                    walk.push_plain(prefix);
+                    b.walk.push_plain(prefix);
+                    b.item_stack.push(Some(ListItem {
+                        indent: depth.saturating_sub(1),
+                        segments: Vec::new(),
+                        blocks: Vec::new(),
+                        dim_block: b.blockquote_depth > 0,
+                    }));
                 }
                 Tag::Table(_) => {
-                    table_rows_rendered = 0;
-                    table_overflow_noted = false;
+                    b.table_rows_seen = 0;
+                    b.table_header_rows = 0;
+                    b.table_overflow = false;
+                    b.table_rows.clear();
                 }
                 Tag::TableHead => {
-                    row_cells.clear();
+                    b.row_cells.clear();
                 }
                 Tag::TableRow => {
-                    row_cells.clear();
+                    b.row_cells.clear();
                 }
                 Tag::TableCell => {
-                    walk.cell.clear();
-                    walk.in_cell = true;
+                    b.walk.cell.clear();
+                    b.walk.in_cell = true;
                 }
-                Tag::Emphasis => walk.italics += 1,
-                Tag::Strong => walk.strong += 1,
-                Tag::Strikethrough => walk.strike += 1,
+                Tag::Emphasis => b.walk.italics += 1,
+                Tag::Strong => b.walk.strong += 1,
+                Tag::Strikethrough => b.walk.strike += 1,
                 Tag::Link { dest_url, .. } => {
-                    walk.link_stack.push(Some(dest_url.to_string()));
+                    b.walk.link_stack.push(Some(dest_url.to_string()));
                 }
                 Tag::Image { .. } => {
-                    if image_depth == 0 {
-                        image_alt = Some(String::new());
+                    if b.image_depth == 0 {
+                        b.image_alt = Some(String::new());
                     }
-                    image_depth += 1;
+                    b.image_depth += 1;
                 }
-                // Superscript/subscript/metadata/footnote-definition/
-                // definition-list wrappers: content flows through.
                 _ => {}
             },
             Event::End(end) => match end {
                 TagEnd::Paragraph => {
-                    in_paragraph = false;
-                    quote_prefix_on_line = false;
-                    if !walk.para.is_empty() {
-                        let segs = std::mem::take(&mut walk.para);
-                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
-                        if list_stack.is_empty() {
-                            ui.add_space(4.0);
-                        }
+                    b.in_paragraph = false;
+                    b.quote_prefix_on_line = false;
+                    if !b.walk.para.is_empty() {
+                        let space_after = b.list_stack.is_empty();
+                        b.flush_para(space_after);
                     }
                 }
                 TagEnd::Heading(_) => {
-                    if let Some((level, segs)) = walk.heading.take() {
-                        flush_md_segments(
-                            ui,
-                            &segs,
-                            file_dir,
-                            Some(md_heading_size(level)),
-                            true,
-                            blockquote_depth > 0,
-                        );
-                        ui.add_space(6.0);
+                    if let Some((level, segs)) = b.walk.heading.take() {
+                        b.dest_push(MdBlock::Heading {
+                            level,
+                            segments: segs,
+                        });
                     }
-                    quote_prefix_on_line = false;
+                    b.quote_prefix_on_line = false;
                 }
                 TagEnd::BlockQuote(_) => {
-                    blockquote_depth = blockquote_depth.saturating_sub(1);
+                    b.blockquote_depth = b.blockquote_depth.saturating_sub(1);
+                    if let Some(blocks) = b.quote_stack.pop() {
+                        b.dest_push(MdBlock::BlockQuote { blocks });
+                    }
                 }
                 TagEnd::CodeBlock => {
-                    if let Some((info, raw)) = code_block.take() {
-                        if blockquote_depth > 0 {
-                            ui.label(
-                                egui::RichText::new("\u{2502} ".repeat(blockquote_depth)).weak(),
-                            );
-                        }
-                        quote_prefix_on_line = false;
+                    if let Some((info, raw)) = b.code_block.take() {
+                        b.quote_prefix_on_line = false;
                         let token = info.split_whitespace().next().unwrap_or("");
                         if token.eq_ignore_ascii_case("mermaid") {
                             let diagram = crate::mermaid::parse_mermaid(&raw);
-                            show_mermaid_diagram(ui, &diagram, &raw);
+                            b.dest_push(MdBlock::Mermaid { text: raw, diagram });
                         } else {
-                            show_md_code_block(ui, &raw, &info);
+                            b.dest_push(MdBlock::Code {
+                                lang: if token.is_empty() {
+                                    None
+                                } else {
+                                    Some(token.to_string())
+                                },
+                                text: raw,
+                            });
                         }
-                        ui.add_space(4.0);
                     }
                 }
                 TagEnd::HtmlBlock => {
-                    html_block_depth = html_block_depth.saturating_sub(1);
+                    b.html_block_depth = b.html_block_depth.saturating_sub(1);
                 }
                 TagEnd::List(_) => {
-                    list_stack.pop();
+                    if let Some(ctx) = b.list_stack.pop() {
+                        b.dest_push(MdBlock::List { items: ctx.items });
+                    }
                 }
                 TagEnd::Item => {
-                    quote_prefix_on_line = false;
-                    // Tight items have no Paragraph wrapper: their
-                    // segments are still sitting in `para`.
-                    if !in_paragraph
-                        && walk.heading.is_none()
-                        && !walk.in_cell
-                        && !walk.para.is_empty()
+                    b.quote_prefix_on_line = false;
+                    let tight = if !b.in_paragraph
+                        && b.walk.heading.is_none()
+                        && !b.walk.in_cell
+                        && !b.walk.para.is_empty()
                     {
-                        let segs = std::mem::take(&mut walk.para);
-                        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                        Some(std::mem::take(&mut b.walk.para))
+                    } else {
+                        None
+                    };
+                    let item = b.item_stack.pop().flatten();
+                    match item {
+                        Some(mut item) => {
+                            if let Some(segs) = tight {
+                                MdBuilder::append_to_item(&mut item, segs);
+                            }
+                            if let Some(ctx) = b.list_stack.last_mut() {
+                                ctx.items.push(item);
+                            }
+                        }
+                        None => {
+                            if let Some(segs) = tight {
+                                b.walk.para = segs;
+                                b.flush_para(false);
+                            }
+                        }
                     }
                 }
                 TagEnd::TableHead | TagEnd::TableRow => {
                     let is_header = matches!(end, TagEnd::TableHead);
-                    if table_rows_rendered >= MAX_TABLE_ROWS {
-                        if !table_overflow_noted {
-                            table_overflow_noted = true;
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "\u{2026} (table preview capped at {MAX_TABLE_ROWS} rows)"
-                                ))
-                                .small()
-                                .weak(),
-                            );
-                        }
+                    if b.table_rows_seen >= MAX_TABLE_ROWS {
+                        b.table_overflow = true;
                     } else {
-                        table_rows_rendered += 1;
-                        let cells = std::mem::take(&mut row_cells);
-                        ui.horizontal_wrapped(|ui| {
-                            for (idx, cell_segs) in cells.iter().enumerate() {
-                                if idx > 0 {
-                                    ui.label(egui::RichText::new(" \u{00b7} ").weak());
-                                }
-                                if cell_segs.is_empty() {
-                                    ui.label(" ");
-                                } else {
-                                    for seg in cell_segs {
-                                        show_md_segment(ui, seg, file_dir, None, is_header, false);
-                                    }
-                                }
-                            }
-                        });
+                        b.table_rows_seen += 1;
+                        let cells = std::mem::take(&mut b.row_cells);
+                        if is_header {
+                            b.table_header_rows += 1;
+                        }
+                        b.table_rows.push(cells);
                     }
-                    row_cells.clear();
+                    b.row_cells.clear();
                 }
                 TagEnd::TableCell => {
-                    walk.in_cell = false;
-                    row_cells.push(std::mem::take(&mut walk.cell));
+                    b.walk.in_cell = false;
+                    let cell = std::mem::take(&mut b.walk.cell);
+                    b.row_cells.push(cell);
                 }
-                TagEnd::Emphasis => walk.italics = (walk.italics - 1).max(0),
-                TagEnd::Strong => walk.strong = (walk.strong - 1).max(0),
-                TagEnd::Strikethrough => walk.strike = (walk.strike - 1).max(0),
+                TagEnd::Table => {
+                    let rows = std::mem::take(&mut b.table_rows);
+                    let header_rows = b.table_header_rows;
+                    let overflow = b.table_overflow;
+                    b.table_header_rows = 0;
+                    b.table_overflow = false;
+                    b.dest_push(MdBlock::Table {
+                        rows,
+                        header_rows,
+                        overflow,
+                    });
+                }
+                TagEnd::Emphasis => b.walk.italics = (b.walk.italics - 1).max(0),
+                TagEnd::Strong => b.walk.strong = (b.walk.strong - 1).max(0),
+                TagEnd::Strikethrough => b.walk.strike = (b.walk.strike - 1).max(0),
                 TagEnd::Link => {
-                    walk.link_stack.pop();
+                    b.walk.link_stack.pop();
                 }
                 TagEnd::Image => {
-                    image_depth = (image_depth - 1).max(0);
-                    if image_depth == 0 {
-                        if let Some(alt) = image_alt.take() {
+                    b.image_depth = (b.image_depth - 1).max(0);
+                    if b.image_depth == 0 {
+                        if let Some(alt) = b.image_alt.take() {
                             let alt = alt.trim();
                             let placeholder = if alt.is_empty() {
                                 "[image]".to_string()
                             } else {
                                 format!("[image: {alt}]")
                             };
-                            let mut seg = MdSegment::plain(placeholder);
+                            let mut seg = InlineSeg::plain(placeholder);
                             seg.dim = true;
-                            walk.sink().push(seg);
+                            b.walk.sink().push(seg);
                         }
                     }
                 }
                 _ => {}
             },
             Event::Text(t) => {
-                if let Some((_, raw)) = &mut code_block {
+                if let Some((_, raw)) = &mut b.code_block {
                     raw.push_str(&t);
-                } else if html_block_depth > 0 {
+                } else if b.html_block_depth > 0 {
                     // Raw HTML block content: skipped.
-                } else if let Some(alt) = &mut image_alt {
+                } else if let Some(alt) = &mut b.image_alt {
                     alt.push_str(&t);
                 } else {
-                    walk.push_styled(t.to_string(), false);
+                    b.walk.push_styled(t.to_string(), false);
                 }
             }
             Event::Code(t) => {
-                if let Some((_, raw)) = &mut code_block {
+                if let Some((_, raw)) = &mut b.code_block {
                     raw.push_str(&t);
-                } else if let Some(alt) = &mut image_alt {
+                } else if let Some(alt) = &mut b.image_alt {
                     alt.push_str(&t);
                 } else {
-                    walk.push_styled(t.to_string(), true);
+                    b.walk.push_styled(t.to_string(), true);
                 }
             }
             Event::InlineMath(t) | Event::DisplayMath(t) => {
-                if code_block.is_none() && html_block_depth == 0 && image_alt.is_none() {
-                    walk.push_styled(t.to_string(), false);
+                if b.code_block.is_none() && b.html_block_depth == 0 && b.image_alt.is_none() {
+                    b.walk.push_styled(t.to_string(), false);
                 }
             }
             Event::SoftBreak => {
-                if code_block.is_none() && image_alt.is_none() {
-                    walk.push_plain(" ".to_string());
+                if b.code_block.is_none() && b.image_alt.is_none() {
+                    b.walk.push_plain(" ".to_string());
                 }
             }
             Event::HardBreak => {
-                if code_block.is_none() && image_alt.is_none() {
-                    let mut seg = MdSegment::plain(String::new());
+                if b.code_block.is_none() && b.image_alt.is_none() {
+                    let mut seg = InlineSeg::plain(String::new());
                     seg.break_after = true;
-                    walk.sink().push(seg);
+                    b.walk.sink().push(seg);
                 }
             }
             Event::Rule => {
-                if !in_paragraph && walk.heading.is_none() && !walk.para.is_empty() {
-                    let segs = std::mem::take(&mut walk.para);
-                    flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+                if !b.in_paragraph && b.walk.heading.is_none() && !b.walk.para.is_empty() {
+                    b.flush_para(false);
                 }
-                ui.separator();
-                ui.add_space(2.0);
+                b.dest_push(MdBlock::Hr);
             }
             Event::TaskListMarker(checked) => {
-                if code_block.is_none() {
-                    walk.push_plain(if checked {
+                if b.code_block.is_none() {
+                    b.walk.push_plain(if checked {
                         "[x] ".to_string()
                     } else {
                         "[ ] ".to_string()
@@ -10016,29 +10245,131 @@ fn show_markdown(ui: &mut egui::Ui, text: &str, file_dir: Option<&Path>) {
                 }
             }
             Event::FootnoteReference(name) => {
-                if code_block.is_none() {
-                    walk.push_plain(format!("[{name}]"));
+                if b.code_block.is_none() {
+                    b.walk.push_plain(format!("[{name}]"));
                 }
             }
-            // Raw HTML (blocks and inline tags): skipped silently.
             Event::Html(_) | Event::InlineHtml(_) => {}
         }
     }
     // Leftovers (unbalanced input cannot occur from pulldown, but a
     // trailing tight item / heading flush is cheap insurance).
-    if let Some((level, segs)) = walk.heading.take() {
-        flush_md_segments(
-            ui,
-            &segs,
-            file_dir,
-            Some(md_heading_size(level)),
-            true,
-            blockquote_depth > 0,
-        );
+    if let Some((level, segs)) = b.walk.heading.take() {
+        b.dest_push(MdBlock::Heading {
+            level,
+            segments: segs,
+        });
     }
-    if !walk.para.is_empty() {
-        let segs = std::mem::take(&mut walk.para);
-        flush_md_segments(ui, &segs, file_dir, None, false, blockquote_depth > 0);
+    if !b.walk.para.is_empty() {
+        b.flush_para(false);
+    }
+    b.root
+}
+
+/// Render cached markdown blocks into `ui` (the memoized counterpart
+/// of the old per-frame `show_markdown` walk: same widgets, styles,
+/// spacing and caps). `quote_depth` (>0 inside a blockquote) drives
+/// the weak styling and the `│ ` code-bar label.
+fn render_markdown_blocks(
+    ui: &mut egui::Ui,
+    blocks: &[MdBlock],
+    code_cache: &mut HashMap<u64, Arc<egui::text::LayoutJob>>,
+    quote_depth: usize,
+) {
+    const MAX_TABLE_ROWS: usize = 1_000;
+    for block in blocks {
+        match block {
+            MdBlock::Heading { level, segments } => {
+                flush_md_segments(
+                    ui,
+                    segments,
+                    Some(md_heading_size(*level)),
+                    true,
+                    quote_depth > 0,
+                );
+                ui.add_space(6.0);
+            }
+            MdBlock::Paragraph {
+                segments,
+                dim_block,
+                space_after,
+            } => {
+                flush_md_segments(ui, segments, None, false, *dim_block);
+                if *space_after {
+                    ui.add_space(4.0);
+                }
+            }
+            MdBlock::Code { text, lang } => {
+                if quote_depth > 0 {
+                    ui.label(egui::RichText::new("\u{2502} ".repeat(quote_depth)).weak());
+                }
+                show_md_code_block(ui, text, lang.as_deref(), code_cache);
+                ui.add_space(4.0);
+            }
+            MdBlock::Mermaid { text, diagram } => {
+                if quote_depth > 0 {
+                    ui.label(egui::RichText::new("\u{2502} ".repeat(quote_depth)).weak());
+                }
+                show_mermaid_diagram(ui, diagram, text);
+                ui.add_space(4.0);
+            }
+            MdBlock::List { items } => {
+                for item in items {
+                    flush_md_segments(ui, &item.segments, None, false, item.dim_block);
+                    render_markdown_blocks(ui, &item.blocks, code_cache, quote_depth);
+                }
+            }
+            MdBlock::Table {
+                rows,
+                header_rows,
+                overflow,
+            } => {
+                for (idx, cells) in rows.iter().enumerate() {
+                    let is_header = idx < *header_rows;
+                    ui.horizontal_wrapped(|ui| {
+                        for (cell_idx, cell_segs) in cells.iter().enumerate() {
+                            if cell_idx > 0 {
+                                ui.label(egui::RichText::new(" \u{00b7} ").weak());
+                            }
+                            if cell_segs.is_empty() {
+                                ui.label(" ");
+                            } else {
+                                for seg in cell_segs {
+                                    show_md_segment(ui, seg, None, is_header, false);
+                                }
+                            }
+                        }
+                    });
+                }
+                if *overflow {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "\u{2026} (table preview capped at {MAX_TABLE_ROWS} rows)"
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                }
+            }
+            MdBlock::BlockQuote { blocks } => {
+                render_markdown_blocks(ui, blocks, code_cache, quote_depth + 1);
+            }
+            MdBlock::Hr => {
+                ui.separator();
+                ui.add_space(2.0);
+            }
+            MdBlock::Image { alt } => {
+                let placeholder = if alt.is_empty() {
+                    "[image]".to_string()
+                } else {
+                    format!("[image: {alt}]")
+                };
+                let mut seg = InlineSeg::plain(placeholder);
+                seg.dim = true;
+                flush_md_segments(ui, std::slice::from_ref(&seg), None, false, quote_depth > 0);
+                ui.add_space(4.0);
+            }
+        }
     }
 }
 
@@ -10928,6 +11259,122 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
+    fn md_blocks_builder_sample_document() {
+        let md = "# Title\n\n\
+            Para with **bold**, *em*, ~~gone~~, `code` and [link](other.md).\n\n\
+            ```rust\nfn main() {}\n```\n\n\
+            ```mermaid\ngraph TD; A-->B;\n```\n\n\
+            | A | B |\n|---|---|\n| 1 | 2 |\n\n\
+            - one\n- two\n\n\
+            > quoted text\n";
+        let blocks = build_markdown_blocks(md, Path::new("/tmp/docs"));
+        let joined = |segs: &[InlineSeg]| segs.iter().map(|s| s.text.as_str()).collect::<String>();
+        assert_eq!(blocks.len(), 7);
+        match &blocks[0] {
+            MdBlock::Heading { level, segments } => {
+                assert!(matches!(level, HeadingLevel::H1));
+                assert_eq!(joined(segments), "Title");
+            }
+            _ => panic!("expected heading"),
+        }
+        match &blocks[1] {
+            MdBlock::Paragraph { segments, .. } => {
+                let bold = segments
+                    .iter()
+                    .find(|s| s.text == "bold")
+                    .expect("bold seg");
+                assert!(bold.strong);
+                let em = segments.iter().find(|s| s.text == "em").expect("em seg");
+                assert!(em.italics);
+                let gone = segments
+                    .iter()
+                    .find(|s| s.text == "gone")
+                    .expect("strike seg");
+                assert!(gone.strike);
+                let code = segments
+                    .iter()
+                    .find(|s| s.text == "code")
+                    .expect("code seg");
+                assert!(code.code);
+                let link_seg = segments
+                    .iter()
+                    .find(|s| s.text == "link")
+                    .expect("link seg");
+                assert_eq!(link_seg.link.as_deref(), Some("/tmp/docs/other.md"));
+            }
+            _ => panic!("expected paragraph"),
+        }
+        match &blocks[2] {
+            MdBlock::Code { text, lang } => {
+                assert_eq!(lang.as_deref(), Some("rust"));
+                assert!(text.contains("fn main() {}"), "code text: {text}");
+            }
+            _ => panic!("expected code block"),
+        }
+        match &blocks[3] {
+            MdBlock::Mermaid { text, diagram } => {
+                assert!(text.contains("graph TD"), "mermaid text: {text}");
+                assert!(
+                    matches!(diagram, crate::mermaid::Diagram::Flowchart(_)),
+                    "mermaid diagram parsed once at build time"
+                );
+            }
+            _ => panic!("expected mermaid block"),
+        }
+        match &blocks[4] {
+            MdBlock::Table {
+                rows,
+                header_rows,
+                overflow,
+            } => {
+                assert_eq!(*header_rows, 1);
+                assert!(!overflow);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0][1][0].text, "B");
+                assert_eq!(rows[1][0][0].text, "1");
+            }
+            _ => panic!("expected table"),
+        }
+        match &blocks[5] {
+            MdBlock::List { items } => {
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[0].indent, 0);
+                assert!(joined(&items[0].segments).contains("\u{2022} one"));
+                assert!(joined(&items[1].segments).contains("\u{2022} two"));
+            }
+            _ => panic!("expected list"),
+        }
+        match &blocks[6] {
+            MdBlock::BlockQuote { blocks } => {
+                assert_eq!(blocks.len(), 1);
+                match &blocks[0] {
+                    MdBlock::Paragraph { segments, .. } => {
+                        let text = joined(segments);
+                        assert!(text.contains("\u{2502}"), "bar prefix: {text}");
+                        assert!(text.contains("quoted text"), "quote text: {text}");
+                    }
+                    _ => panic!("expected quoted paragraph"),
+                }
+            }
+            _ => panic!("expected blockquote"),
+        }
+    }
+
+    #[test]
+    fn md_cache_hash_stable_and_change_sensitive() {
+        assert_eq!(md_text_hash("same text"), md_text_hash("same text"));
+        assert!(!md_cache_needs_rebuild(
+            md_text_hash("same text"),
+            "same text"
+        ));
+        assert!(md_cache_needs_rebuild(
+            md_text_hash("same text"),
+            "changed text"
+        ));
+        assert!(md_cache_needs_rebuild(0, "anything"));
+    }
+
+    #[test]
     fn valid_name_rejects_empty_slash_and_dots() {
         assert!(is_valid_name("folder baru"));
         assert!(is_valid_name("  a.txt  "));
@@ -11249,6 +11696,9 @@ mod tests {
             run_plan: None,
             is_markdown: false,
             preview_md: false,
+            md_cache_hash: 0,
+            md_blocks: Vec::new(),
+            md_code_jobs: HashMap::new(),
             find_bar_open: false,
             find_query: String::new(),
             replace_text: String::new(),
