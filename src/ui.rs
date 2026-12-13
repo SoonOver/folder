@@ -4970,7 +4970,13 @@ impl FileManagerApp {
             // rendered only on the active chip (documented
             // limitation) and closes the active tab like the
             // Reader window's own X.
-            egui::ScrollArea::horizontal().show(ui, |ui| {
+            // id_salt: without it this always-present bar shares its
+            // persistent ScrollArea id with the (mutually exclusive)
+            // content scroll area below, whose vertical offset the
+            // horizontal bar then resets every frame.
+            egui::ScrollArea::horizontal()
+                .id_salt("reader-tab-bar")
+                .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     for (idx, (label, dirty)) in tab_infos.iter().enumerate() {
                         let text = if *dirty {
@@ -5274,11 +5280,16 @@ impl FileManagerApp {
                     }
                     // When the output panel is showing it gets the
                     // bottom strip; the editor/view area takes the rest.
-                    let editor_max_height = if run_ui.is_some() {
-                        (ui.available_height() - RUN_OUTPUT_PANEL_HEIGHT).max(60.0)
+                    // Always finite: an unbounded ScrollArea inside the
+                    // Reader Window grows to its content height (window
+                    // capped by screen), leaving zero scroll range.
+                    let run_reserve = if run_ui.is_some() {
+                        RUN_OUTPUT_PANEL_HEIGHT
                     } else {
-                        f32::INFINITY
+                        0.0
                     };
+                    let editor_max_height =
+                        (ui.available_height() - run_reserve).max(60.0);
                     if *editing && !truncated {
                         // Highlighted editable editor. The layouter caches
                         // the syntect job per buffer hash (in the state's
@@ -5997,7 +6008,9 @@ impl FileManagerApp {
                         egui::ScrollArea::vertical()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                ).show(ui, |ui| {
+                                )
+                                .max_height(ui.available_height().max(60.0))
+                                .show(ui, |ui| {
                             if paragraphs.is_empty() {
                                 ui.label("(dokumen kosong)");
                             }
@@ -6031,7 +6044,9 @@ impl FileManagerApp {
                         egui::ScrollArea::vertical()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                ).show(ui, |ui| {
+                                )
+                                .max_height(ui.available_height().max(60.0))
+                                .show(ui, |ui| {
                             if paragraphs.is_empty() {
                                 ui.label("(dokumen kosong)");
                             } else {
@@ -7071,7 +7086,9 @@ impl FileManagerApp {
                             egui::ScrollArea::both()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                ).show(ui, |ui| {
+                                )
+                                .max_height(ui.available_height().max(60.0))
+                                .show(ui, |ui| {
                                 let editor_font = ui
                                     .style()
                                     .text_styles
@@ -7090,7 +7107,9 @@ impl FileManagerApp {
                             egui::ScrollArea::both()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                ).show(ui, |ui| {
+                                )
+                                .max_height(ui.available_height().max(60.0))
+                                .show(ui, |ui| {
                                 let shown = if source.is_empty() {
                                     " "
                                 } else {
@@ -7113,7 +7132,9 @@ impl FileManagerApp {
                         egui::ScrollArea::vertical()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                ).show(ui, |ui| {
+                                )
+                                .max_height(ui.available_height().max(60.0))
+                                .show(ui, |ui| {
                             show_mermaid_diagram(ui, diagram, fallback);
                         });
                     }
@@ -7139,7 +7160,9 @@ impl FileManagerApp {
                     egui::ScrollArea::both()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                                ).show(ui, |ui| match texture {
+                                )
+                                .max_height(ui.available_height().max(60.0))
+                                .show(ui, |ui| match texture {
                         Some(texture) => {
                             let fitted = fit_size(*size, ui.available_size());
                             ui.image((texture.id(), fitted * *zoom));
@@ -7228,6 +7251,7 @@ impl FileManagerApp {
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                                 )
+                                .max_height(outer_height.max(60.0))
                                 .id_salt("pdf-page")
                                 .show(ui, |ui| {
                                     let fitted = pdf_page_fit_size(
@@ -7290,6 +7314,7 @@ impl FileManagerApp {
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                                 )
+                                .max_height(ui.available_height().max(60.0))
                         .id_salt("archive-entries")
                         .show_rows(ui, row_height, entries.len(), |ui, row_range| {
                             for row in row_range {
@@ -9586,8 +9611,14 @@ fn render_grid(
     let total_w = GRID_GUTTER_W + cols_total_w;
     let total_h = (row_count + 1) as f32 * CELL_H;
 
+    // Finite bound (see Reader scroll fix): without it the viewport
+    // grows to the full grid height and wheel scrolling/virtualisation
+    // break. The small reserve leaves room for the XLSX status label
+    // rendered after this grid at its call site.
+    let grid_max_height = (ui.available_height() - 20.0).max(60.0);
     let output = egui::ScrollArea::both()
         .scroll_bar_visibility(egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible)
+        .max_height(grid_max_height)
         .show_viewport(ui, |ui, viewport| {
             ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
             if row_count == 0 || col_count == 0 {
