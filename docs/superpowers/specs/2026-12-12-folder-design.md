@@ -176,6 +176,21 @@ permission-denied folders or unreadable files.
     font, fill, alignment, number formats), and a status bar. Grid
     cells show computed values like Excel, formulas live in the
     formula bar.
+13. **Speed round two (owner, 2026-12-13):** CSV grids of 100k+ rows by
+    200 columns must open and scroll smoothly (virtualized rendering,
+    dirty-flag, content-sized columns). Large text/DOCX/PDF views are
+    virtualized or async. A filename index cache makes repeat global
+    searches near-instant.
+14. **Real terminals where they belong (owner, 2026-12-13):** the code
+    runner gains PTY mode (programs see a real terminal, Stop kills the
+    whole process group) with piped line input as fallback, plus an
+    integrated shell. Interactive input works by typing in the panel.
+15. **Repo-aware Folder (owner, 2026-12-13):** a Git panel shows status
+    and diffs for the current folder's repository, and global search can
+    respect `.gitignore`. Archives (zip/tar) can be browsed and
+    extracted. Image thumbnails appear in grid view, the current folder
+    auto-refreshes on disk changes, and the editor gains find/replace
+    and multiple open files in tabs.
 
 ## Left to the builder
 
