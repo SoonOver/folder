@@ -678,9 +678,9 @@ fn send_hits(tx: &mpsc::Sender<SearchBatch>, hits: Vec<SearchHit>, truncated: bo
 /// when cancelled (checked at least every [`CANCEL_CHECK_EVERY`]
 /// entries): a partial list must never be cached or searched as if
 /// complete.
-fn collect_index_paths(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
+fn index_walk(walk_root: &Path) -> jwalk::WalkDir {
     let prune_root = walk_root.to_path_buf();
-    let walk = jwalk::WalkDir::new(walk_root)
+    jwalk::WalkDir::new(walk_root)
         .skip_hidden(false)
         .follow_links(false)
         .process_read_dir(move |_depth, _path, _state, children| {
@@ -692,7 +692,11 @@ fn collect_index_paths(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<Path
                 }
                 Err(_) => false,
             });
-        });
+        })
+}
+
+fn collect_index_paths(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
+    let walk = index_walk(walk_root);
     let mut paths = Vec::new();
     let mut checked = 0usize;
     for entry in walk {
@@ -707,6 +711,68 @@ fn collect_index_paths(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<Path
         paths.push(entry.path());
     }
     Some(paths)
+}
+
+/// Stream the index walk straight into the cache temp file (the
+/// `build_index` path): each accepted path is written as one line as
+/// the parallel walk yields it, so memory stays O(1) lines instead of
+/// holding every path in RAM. Acceptance rules are exactly
+/// [`write_index_cache`]'s (skip non-UTF-8, `\n`-containing, and
+/// `\r`-trailing paths), the cancel cadence matches
+/// [`collect_index_paths`], and on cancel the temp file is deleted
+/// with no cache written. Returns `Ok(true)` when the cache was
+/// atomically renamed into place, `Ok(false)` when cancelled.
+fn stream_index_cache_from_walk(
+    cache_path: &Path,
+    walk_root: &Path,
+    cancel: &AtomicBool,
+) -> std::io::Result<bool> {
+    if let Some(parent) = cache_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let dir = cache_path.parent().filter(|p| !p.as_os_str().is_empty());
+    let (tmp_path, file) = create_index_temp_file(dir)?;
+    let mut writer = BufWriter::new(file);
+    let mut checked = 0usize;
+    let mut cancelled = false;
+    let mut write_result: std::io::Result<()> = Ok(());
+    for entry in index_walk(walk_root) {
+        let Ok(entry) = entry else { continue };
+        if entry.depth() == 0 {
+            continue;
+        }
+        checked += 1;
+        if checked.is_multiple_of(CANCEL_CHECK_EVERY) && cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            break;
+        }
+        let path = entry.path();
+        let Some(text) = path.to_str() else {
+            continue;
+        };
+        if text.contains('\n') || text.ends_with('\r') {
+            continue;
+        }
+        if let Err(err) = writeln!(writer, "{text}") {
+            write_result = Err(err);
+            break;
+        }
+    }
+    if cancelled || cancel.load(Ordering::Relaxed) {
+        drop(writer);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Ok(false);
+    }
+    let result = write_result.and_then(|()| writer.flush()).and_then(|()| {
+        drop(writer);
+        std::fs::rename(&tmp_path, cache_path)
+    });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    result.map(|()| true)
 }
 
 /// Search using the persistent filename-index cache at `cache_path`.
@@ -828,13 +894,14 @@ pub fn search_indexed_filtered(
 
 /// Build the filename-index cache at `cache_path` in the background
 /// (fire-and-forget): walk `walk_root` with the same rules as live
-/// search (see `collect_index_paths`), then write the cache
-/// atomically via `write_index_cache` — but ONLY on complete success.
-/// A cancelled build (cancel flag set before/during the walk, or set
-/// again before the write) leaves any existing cache file untouched,
-/// creates no new cache file, and the temp file (if the write ever
-/// started) is cleaned up by `write_index_cache` on failure. The
-/// stale v1 sibling is dropped best-effort just before writing,
+/// search, streaming each accepted path straight into the cache temp
+/// file (see `stream_index_cache_from_walk`) — never holding the
+/// whole path list in RAM — then atomically rename it into place,
+/// but ONLY on complete success. A cancelled build (cancel flag set
+/// before/during the walk, or set again before the rename) leaves
+/// any existing cache file untouched, creates no new cache file, and
+/// the temp file is cleaned up on failure/cancel. The stale v1
+/// sibling is dropped best-effort after a successful write,
 /// mirroring the rebuild path of [`search_indexed_filtered`].
 ///
 /// This sends NO `Hits` batches — results are for callers to fetch
@@ -858,19 +925,12 @@ pub fn build_index(
             let _ = tx.send(SearchBatch::Done { truncated: false });
             return;
         }
-        let Some(built) = collect_index_paths(&walk_root, &cancel) else {
-            // Cancelled during the walk: no cache write at all.
-            let _ = tx.send(SearchBatch::Done { truncated: false });
-            return;
-        };
-        if cancel.load(Ordering::Relaxed) {
-            let _ = tx.send(SearchBatch::Done { truncated: false });
-            return;
+        // Streaming build: cancelled during the walk deletes the
+        // temp file and writes no cache. Best effort: a write
+        // failure must not break the caller.
+        if let Ok(true) = stream_index_cache_from_walk(&cache_path, &walk_root, &cancel) {
+            remove_stale_v1_cache(&cache_path);
         }
-        remove_stale_v1_cache(&cache_path);
-        // Best effort: a write failure must not break the caller,
-        // and `write_index_cache` removes its temp file on error.
-        let _ = write_index_cache(&cache_path, &built);
         let _ = tx.send(SearchBatch::Done { truncated: false });
     });
     rx
@@ -1309,6 +1369,58 @@ mod tests {
             Err(e) => panic!("build_index channel closed without Done: {e}"),
         }
         assert!(!cache_path.exists(), "cancelled build must not write cache");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn build_index_cache_lines_equal_tree_paths_sorted() {
+        let dir = temp_dir("build-index-lines-root");
+        let cache_dir = temp_dir("build-index-lines-cache");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::write(dir.join("alpha.txt"), b"x").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/beta.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad = std::ffi::OsString::from_vec(b"bad-\xff.txt".to_vec());
+            fs::write(dir.join(&bad), b"x").unwrap();
+        }
+
+        let rx = build_index(&cache_path, &dir, Arc::new(AtomicBool::new(false)));
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(SearchBatch::Done { .. }) => {}
+            other => panic!("expected Done, got {other:?}"),
+        }
+
+        // Order-insensitive: parallel walk arrival order may vary.
+        let content = fs::read_to_string(&cache_path).unwrap();
+        let mut lines: Vec<&str> = content.lines().collect();
+        lines.sort_unstable();
+        let mut expected = [
+            dir.join("alpha.txt").to_string_lossy().into_owned(),
+            dir.join("sub").to_string_lossy().into_owned(),
+            dir.join("sub/beta.txt").to_string_lossy().into_owned(),
+        ];
+        expected.sort();
+        let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+        assert_eq!(lines, expected_refs, "cache lines: {content:?}");
+        assert!(
+            !content.contains('\u{FFFD}'),
+            "non-UTF8 path skipped: {content:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            // Live search still finds the non-UTF8-named file exactly.
+            let hits = collect(dir.clone(), "bad-", Arc::new(AtomicBool::new(false)));
+            assert!(
+                hits.iter().any(|h| h.path.to_str().is_none()),
+                "live search misses non-UTF8 path: {hits:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cache_dir);

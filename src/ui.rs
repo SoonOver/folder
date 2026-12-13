@@ -1,6 +1,6 @@
 use crate::app::{bookmarks, Navigator};
 use crate::csv_model::{load_csv, save_csv, CsvDocument};
-use crate::docx::{load_docx, save_docx, DocxAlignment, DocxParagraph};
+use crate::docx::{load_docx, save_docx, DocxAlignment, DocxDocument, DocxParagraph};
 use crate::fs_ops::{
     copy_entry, create_dir, create_empty_file, delete_permanent, filter_entries, find_collisions,
     format_size, list_entries, move_entry, rename_entry, sort_entries, trash_entry, Entry, SortKey,
@@ -49,11 +49,12 @@ const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 /// falls back to a live walk plus a background rebuild.
 const INDEX_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
-/// Startup refresh threshold: a cache older than this (or missing)
-/// gets a background rebuild on the first frame, so the day's first
-/// search can already use it. The 7-day window above still decides
-/// whether a search is served from the cache at all.
-const STARTUP_INDEX_MAX_AGE_SECS: u64 = 24 * 3600;
+/// Cap on effective markdown blockquote/list nesting in the builder:
+/// deeper levels flatten into the capped container (content still
+/// renders), so renderer recursion and `"│ ".repeat(depth)` stay
+/// bounded (~2× this in the worst alternating quote/list case)
+/// instead of overflowing on crafted deeply-nested input.
+const MAX_MD_NESTING: usize = 32;
 
 /// How many global-result rows are built per frame. Hits themselves
 /// stay capped at `MAX_RESULTS` in the core; only rendering is
@@ -409,10 +410,14 @@ fn load_config(path: &Path) -> PersistedConfig {
     };
     let mut cfg = PersistedConfig::default();
     if let Some(s) = object.get("view_mode").and_then(|v| v.as_str()) {
-        cfg.view_mode = s.to_string();
+        // Normalize through the enum (unknown/case variants -> the
+        // default variant's canonical string) so load alone returns
+        // per-field defaults and the startup snapshot matches the
+        // live config exactly (no heal write on unchanged startup).
+        cfg.view_mode = view_mode_to_str(view_mode_from_str(s)).to_string();
     }
     if let Some(s) = object.get("sort_key").and_then(|v| v.as_str()) {
-        cfg.sort_key = s.to_string();
+        cfg.sort_key = sort_key_to_str(sort_key_from_str(s)).to_string();
     }
     if let Some(b) = object.get("sort_ascending").and_then(|v| v.as_bool()) {
         cfg.sort_ascending = b;
@@ -1425,15 +1430,17 @@ pub struct FileManagerApp {
     /// Receiver of the running index build, drained/discarded per
     /// frame by `poll_index_build` until its `Done`/disconnect.
     index_build_rx: Option<mpsc::Receiver<SearchBatch>>,
-    /// One-shot guard for the startup index refresh (first `update`
-    /// frame): at most one check (and thus at most one background
-    /// build) per app session, deduped against a search-time build
-    /// via `index_build`.
-    startup_index_checked: bool,
     /// Whether the current global search was served from the cached
     /// filename index (`true`) or a live walk (`false`); drives the
     /// status-bar suffix.
     search_used_index: bool,
+    /// Interact ids of the listing rows/cards (or search-result
+    /// rows) rendered last frame, rebuilt at the top of each
+    /// list/grid/search render. `handle_keyboard` (pre-render, so
+    /// it reads the previous frame's set) uses it to exempt any
+    /// Tab-focused listing row/card — not just the cursor's — from
+    /// Enter/Space suppression.
+    row_focus_ids: HashSet<egui::Id>,
     /// Active/last run shown in the Reader's output panel, if any.
     /// Stopped and dropped whenever the reader closes or is replaced.
     run_state: Option<RunUiState>,
@@ -1618,8 +1625,8 @@ impl Default for FileManagerApp {
             search_active: false,
             index_build: None,
             index_build_rx: None,
-            startup_index_checked: false,
             search_used_index: false,
+            row_focus_ids: HashSet::new(),
             run_state: None,
             use_pty: true,
             shell_panel_open: false,
@@ -2356,11 +2363,25 @@ impl FileManagerApp {
     /// immediately rewrite an identical file. Only called explicitly
     /// from `main.rs` — `Default` never touches the config file.
     pub fn load_persisted_config(&mut self) {
-        self.config_path = config_file_path();
-        let cfg = load_config(&self.config_path);
+        let path = config_file_path();
+        self.load_persisted_config_from(&path);
+    }
+
+    /// Path-parameterized [`Self::load_persisted_config`] (tests
+    /// pass a temp path; no env mutation). The snapshot/attempted
+    /// are taken from `current_persisted_config()` AFTER apply —
+    /// not the verbatim loaded config — so a loaded-but-unapplied
+    /// value (e.g. a dead `current_path`, unknown enum strings
+    /// already normalized by `load_config`) never triggers a
+    /// heal write on an unchanged startup, including first launch
+    /// (the file is created only after the first real change).
+    fn load_persisted_config_from(&mut self, path: &Path) {
+        self.config_path = path.to_path_buf();
+        let cfg = load_config(path);
         self.apply_persisted_config(&cfg);
-        self.persisted_snapshot = Some(cfg.clone());
-        self.persisted_attempted = Some(cfg);
+        let applied = self.current_persisted_config();
+        self.persisted_snapshot = Some(applied.clone());
+        self.persisted_attempted = Some(applied);
     }
 
     /// Applies persisted values to the live fields. A saved
@@ -2611,7 +2632,8 @@ impl FileManagerApp {
         // otherwise stream live results as before AND kick off a
         // background build (unless one is already running) so the
         // NEXT search can use the index. The build never blocks or
-        // delays the live walk.
+        // delays the live walk. Cold start does no index I/O at all:
+        // a missing/stale cache is only built here, at first search.
         let cache_path = index_cache_path();
         if cache_path.exists() && !index_is_stale(&cache_path, INDEX_CACHE_MAX_AGE_SECS) {
             self.search_rx = Some(search_indexed_filtered(
@@ -2724,9 +2746,8 @@ impl FileManagerApp {
     }
 
     /// Spawn the background filename-index build unless one is
-    /// already running (shared by the search-time stale-cache path
-    /// and the startup refresh, so the token/`index_build` dedupe
-    /// holds across both).
+    /// already running (search-time stale-cache path only, so the
+    /// token/`index_build` dedupe holds across searches).
     fn start_index_build(&mut self, cache_path: &Path) {
         if self.index_build.is_some() {
             return;
@@ -2738,32 +2759,6 @@ impl FileManagerApp {
             build_cancel.clone(),
         ));
         self.index_build = Some(build_cancel);
-    }
-
-    /// Startup index refresh, run once on the first `update` frame
-    /// (lazy flag, never in `Default` — tests construct the app
-    /// heavily and must not spawn a full-disk walk): when the cache
-    /// is missing or older than [`STARTUP_INDEX_MAX_AGE_SECS`], kick
-    /// off the same background build a stale-cache search would
-    /// start, so the first search of the day finds a fresh index
-    /// instead of waiting for a stale search to trigger the build.
-    /// Cost: at most one background full walk per app session (the
-    /// `index_build` token dedupes against search-time builds);
-    /// search results are unaffected — a search started while the
-    /// build runs still live-walks (7-day policy) until the cache
-    /// lands. `poll_index_build` drains it per frame as usual.
-    fn maybe_startup_index_refresh(&mut self) {
-        if self.startup_index_checked {
-            return;
-        }
-        self.startup_index_checked = true;
-        if self.index_build.is_some() {
-            return;
-        }
-        let cache_path = index_cache_path();
-        if !cache_path.exists() || index_is_stale(&cache_path, STARTUP_INDEX_MAX_AGE_SECS) {
-            self.start_index_build(&cache_path);
-        }
     }
 
     /// Status-bar suffix for the current global search: which path
@@ -3231,20 +3226,18 @@ impl FileManagerApp {
         // keyboard-focused button (toolbar/dialog) on Enter/Space
         // during the render pass, after this pre-render handler.
         // Suppress the LIST Enter/Space actions whenever a widget
-        // currently has focus, EXCEPT when that focused id is the
-        // cursor's listing row/card (`entry-row`/`grid-card`
-        // path-based ids) — rows/cards activate nothing themselves,
-        // and a click-focused row keeps Enter opening the selection
-        // as intended. Arrows/type-ahead are unaffected here (text
-        // fields are already covered by the flags above).
+        // currently has focus, EXCEPT when that focused id is any
+        // listing row/card rendered last frame (`row_focus_ids`,
+        // rebuilt each list/grid/search render; read here
+        // pre-render so it is the previous frame's set) — rows/cards
+        // activate nothing themselves. (Mouse clicks here are
+        // unaffected: rows don't retain focus in egui 0.33, so a
+        // clicked row's Enter still opens the selection as intended
+        // via this same exemption when it does hold focus.)
+        // Arrows/type-ahead are unaffected here (text fields are
+        // already covered by the flags above).
         let focused_id = ctx.memory(|memory| memory.focused());
-        let focused_is_listing = focused_id.is_some_and(|id| {
-            let Some(cursor) = self.cursor.as_ref() else {
-                return false;
-            };
-            id == egui::Id::new(("entry-row", cursor.clone()))
-                || id == egui::Id::new(("grid-card", cursor.clone()))
-        });
+        let focused_is_listing = focused_id.is_some_and(|id| self.row_focus_ids.contains(&id));
         let suppress_activation = focused_id.is_some() && !focused_is_listing;
         if list_keys_active {
             if ctrl_shift_n {
@@ -4428,6 +4421,7 @@ impl FileManagerApp {
     /// frame (the rest are summarised by an indicator row), so frame
     /// cost stays bounded at the 5,000-hit cap while scanning.
     fn show_global_results(&mut self, ui: &mut egui::Ui) {
+        self.row_focus_ids.clear();
         if self.search_results.is_empty() {
             if self.search_scanning {
                 ui.label("Scanning\u{2026}");
@@ -4478,6 +4472,7 @@ impl FileManagerApp {
                 egui::Id::new(("search-hit-row", hit.path.clone())),
                 egui::Sense::click(),
             );
+            self.row_focus_ids.insert(row_response.id);
             row_response
                 .clone()
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -4535,6 +4530,7 @@ impl FileManagerApp {
     }
 
     fn show_list(&mut self, ui: &mut egui::Ui) {
+        self.row_focus_ids.clear();
         // Consume any keyboard scroll request once, even if this
         // render draws no rows (flag must not leak to a later view).
         let scroll_pending = std::mem::take(&mut self.cursor_scroll_pending);
@@ -4617,6 +4613,7 @@ impl FileManagerApp {
                 egui::Id::new(("entry-row", entry.path.clone())),
                 egui::Sense::click(),
             );
+            self.row_focus_ids.insert(row_response.id);
             if scroll_pending && self.cursor.as_ref() == Some(&entry.path) {
                 row_response.scroll_to_me(Some(egui::Align::Center));
             }
@@ -4687,6 +4684,7 @@ impl FileManagerApp {
     }
 
     fn show_grid(&mut self, ui: &mut egui::Ui) {
+        self.row_focus_ids.clear();
         let scroll_pending = std::mem::take(&mut self.cursor_scroll_pending);
         let visible = self.visible_entries();
         if visible.is_empty() {
@@ -4754,6 +4752,7 @@ impl FileManagerApp {
                         egui::Id::new(("grid-card", entry.path.clone())),
                         egui::Sense::click(),
                     );
+                    self.row_focus_ids.insert(card_response.id);
                     if scroll_pending && self.cursor.as_ref() == Some(&entry.path) {
                         card_response.scroll_to_me(Some(egui::Align::Center));
                     }
@@ -6868,7 +6867,7 @@ impl FileManagerApp {
                          paragraphs: &[DocxParagraph],
                          original: &mut Vec<DocxParagraph>,
                          save_error: &mut Option<String>| {
-                            match save_docx(path, paragraphs) {
+                            match save_docx_guarded(path, paragraphs) {
                                 Ok(()) => {
                                     *original = paragraphs.to_vec();
                                     *save_error = None;
@@ -9051,7 +9050,6 @@ impl FileManagerApp {
 
 impl eframe::App for FileManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.maybe_startup_index_refresh();
         self.handle_app_close_request(ctx);
         // U-G3: snapshot the previous-frame capture state for
         // shortcut suppression, then forward this frame's events
@@ -11777,6 +11775,35 @@ fn reader_kind_for_open(path: &Path) -> ReaderKind {
     }
 }
 
+/// DOCX load on the UI thread, panic-guarded like the XLSX reader
+/// (`xlsx.rs` `load_workbook`): a panicking parse becomes an ordinary
+/// `Err` (wrapped by `wrap_reader_error` at the call site) instead of
+/// crashing the app. Effective because Cargo.toml sets no
+/// `panic = "abort"` profile override (default unwind).
+fn load_docx_guarded(path: &Path) -> Result<DocxDocument, String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load_docx(path))) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "failed to read docx {}: internal error while parsing",
+            path.display()
+        )),
+    }
+}
+
+/// DOCX save counterpart of [`load_docx_guarded`]: callers surface
+/// the `Err` via the existing `save_error` path and leave the dirty
+/// flag/`original` snapshot untouched, so an edit is never marked
+/// saved after a panicking write.
+fn save_docx_guarded(path: &Path, paragraphs: &[DocxParagraph]) -> Result<(), String> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| save_docx(path, paragraphs))) {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "failed to save docx {}: internal error while parsing",
+            path.display()
+        )),
+    }
+}
+
 /// Builds one Reader state for `path` (no session bookkeeping;
 /// `open_reader` pushes/activates it). Failure becomes an `Error`
 /// state shown inside the Reader window.
@@ -11866,7 +11893,7 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                 path,
             },
         },
-        ReaderKind::Docx => match load_docx(&path) {
+        ReaderKind::Docx => match load_docx_guarded(&path) {
             Ok(doc) => ReaderState::Docx {
                 original: doc.paragraphs.clone(),
                 path,
@@ -12269,7 +12296,7 @@ fn save_reader_state(state: &mut ReaderState) -> Result<(), String> {
             save_error,
             ..
         } => {
-            save_docx(path, paragraphs)?;
+            save_docx_guarded(path, paragraphs)?;
             *original = paragraphs.clone();
             *save_error = None;
             Ok(())
@@ -13823,6 +13850,10 @@ struct MdBuilder {
     image_alt: Option<String>,
     image_depth: i32,
     list_stack: Vec<MdListCtx>,
+    /// Lists opened beyond [`MAX_MD_NESTING`] are not pushed onto
+    /// `list_stack` (their items flatten into the capped list); this
+    /// counts them so their `End(List)` events don't pop a real list.
+    list_ignored_depth: usize,
     item_stack: Vec<Option<ListItem>>,
     quote_stack: Vec<Vec<MdBlock>>,
     root: Vec<MdBlock>,
@@ -13845,6 +13876,7 @@ impl MdBuilder {
             image_alt: None,
             image_depth: 0,
             list_stack: Vec::new(),
+            list_ignored_depth: 0,
             item_stack: Vec::new(),
             quote_stack: Vec::new(),
             root: Vec::new(),
@@ -13854,6 +13886,13 @@ impl MdBuilder {
             table_overflow: false,
             table_rows_seen: 0,
         }
+    }
+
+    /// Effective quote depth for prefixes: raw depth clamped to
+    /// [`MAX_MD_NESTING`], so `"│ ".repeat(..)` is never quadratic in
+    /// crafted nesting.
+    fn quote_prefix(&self) -> String {
+        "\u{2502} ".repeat(self.blockquote_depth.min(MAX_MD_NESTING))
     }
 
     /// Push a finished block into the current destination: the
@@ -13944,7 +13983,7 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                 Tag::Paragraph => {
                     b.in_paragraph = true;
                     if b.blockquote_depth > 0 && !b.quote_prefix_on_line {
-                        let pre = "\u{2502} ".repeat(b.blockquote_depth);
+                        let pre = b.quote_prefix();
                         b.walk.push_plain(pre);
                         b.quote_prefix_on_line = true;
                     }
@@ -13953,14 +13992,20 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                     b.quote_prefix_on_line = false;
                     b.walk.heading = Some((level, Vec::new()));
                     if b.blockquote_depth > 0 {
-                        let pre = "\u{2502} ".repeat(b.blockquote_depth);
+                        let pre = b.quote_prefix();
                         b.walk.push_plain(pre);
                         b.quote_prefix_on_line = true;
                     }
                 }
                 Tag::BlockQuote(_) => {
                     b.blockquote_depth += 1;
-                    b.quote_stack.push(Vec::new());
+                    // Beyond the cap the level flattens into the
+                    // innermost capped quote: no new container, so
+                    // the block tree (and renderer recursion) stays
+                    // ≤ MAX_MD_NESTING quotes deep.
+                    if b.blockquote_depth <= MAX_MD_NESTING {
+                        b.quote_stack.push(Vec::new());
+                    }
                 }
                 Tag::CodeBlock(kind) => {
                     b.quote_prefix_on_line = false;
@@ -13988,16 +14033,23 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                     {
                         b.flush_para(false);
                     }
-                    b.list_stack.push(MdListCtx {
-                        ordered: start.is_some(),
-                        next: start.unwrap_or(1),
-                        items: Vec::new(),
-                    });
+                    if b.list_stack.len() >= MAX_MD_NESTING {
+                        // Flatten deeper lists into the capped list
+                        // (items still render); counted so the
+                        // matching End(List) doesn't pop a real list.
+                        b.list_ignored_depth += 1;
+                    } else {
+                        b.list_stack.push(MdListCtx {
+                            ordered: start.is_some(),
+                            next: start.unwrap_or(1),
+                            items: Vec::new(),
+                        });
+                    }
                 }
                 Tag::Item => {
                     b.quote_prefix_on_line = false;
                     if b.blockquote_depth > 0 {
-                        let pre = "\u{2502} ".repeat(b.blockquote_depth);
+                        let pre = b.quote_prefix();
                         b.walk.push_plain(pre);
                         b.quote_prefix_on_line = true;
                     }
@@ -14069,9 +14121,14 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                     b.quote_prefix_on_line = false;
                 }
                 TagEnd::BlockQuote(_) => {
+                    let raw_depth = b.blockquote_depth;
                     b.blockquote_depth = b.blockquote_depth.saturating_sub(1);
-                    if let Some(blocks) = b.quote_stack.pop() {
-                        b.dest_push(MdBlock::BlockQuote { blocks });
+                    // Flattened levels (> cap) pushed no container:
+                    // only pop/wrap when this close matches a push.
+                    if raw_depth <= MAX_MD_NESTING {
+                        if let Some(blocks) = b.quote_stack.pop() {
+                            b.dest_push(MdBlock::BlockQuote { blocks });
+                        }
                     }
                 }
                 TagEnd::CodeBlock => {
@@ -14097,7 +14154,9 @@ fn build_markdown_blocks(text: &str, base_dir: &Path) -> Vec<MdBlock> {
                     b.html_block_depth = b.html_block_depth.saturating_sub(1);
                 }
                 TagEnd::List(_) => {
-                    if let Some(ctx) = b.list_stack.pop() {
+                    if b.list_ignored_depth > 0 {
+                        b.list_ignored_depth -= 1;
+                    } else if let Some(ctx) = b.list_stack.pop() {
                         b.dest_push(MdBlock::List { items: ctx.items });
                     }
                 }
@@ -14300,14 +14359,20 @@ fn render_markdown_blocks(
             }
             MdBlock::Code { text, lang } => {
                 if quote_depth > 0 {
-                    ui.label(egui::RichText::new("\u{2502} ".repeat(quote_depth)).weak());
+                    ui.label(
+                        egui::RichText::new("\u{2502} ".repeat(quote_depth.min(MAX_MD_NESTING)))
+                            .weak(),
+                    );
                 }
                 show_md_code_block(ui, text, lang.as_deref(), code_cache, code_order);
                 ui.add_space(4.0);
             }
             MdBlock::Mermaid { text, diagram } => {
                 if quote_depth > 0 {
-                    ui.label(egui::RichText::new("\u{2502} ".repeat(quote_depth)).weak());
+                    ui.label(
+                        egui::RichText::new("\u{2502} ".repeat(quote_depth.min(MAX_MD_NESTING)))
+                            .weak(),
+                    );
                 }
                 show_mermaid_diagram(ui, diagram, text);
                 ui.add_space(4.0);
@@ -15613,6 +15678,100 @@ mod tests {
     }
 
     #[test]
+    fn md_deep_nesting_is_capped_and_content_survives() {
+        fn max_prefix(blocks: &[MdBlock]) -> usize {
+            let segs_prefix = |segs: &[InlineSeg]| {
+                segs.iter()
+                    .map(|s| s.text.matches("\u{2502} ").count())
+                    .max()
+                    .unwrap_or(0)
+            };
+            let mut max = 0usize;
+            for block in blocks {
+                max = max.max(match block {
+                    MdBlock::Paragraph { segments, .. } => segs_prefix(segments),
+                    MdBlock::Heading { segments, .. } => segs_prefix(segments),
+                    MdBlock::BlockQuote { blocks } => max_prefix(blocks),
+                    MdBlock::List { items } => items
+                        .iter()
+                        .map(|item| max_prefix(&item.body))
+                        .max()
+                        .unwrap_or(0),
+                    _ => 0,
+                });
+            }
+            max
+        }
+        fn all_text(blocks: &[MdBlock], out: &mut String) {
+            for block in blocks {
+                match block {
+                    MdBlock::Paragraph { segments, .. } | MdBlock::Heading { segments, .. } => {
+                        for seg in segments {
+                            out.push_str(&seg.text);
+                        }
+                    }
+                    MdBlock::BlockQuote { blocks } => all_text(blocks, out),
+                    MdBlock::List { items } => {
+                        for item in items {
+                            all_text(&item.body, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        fn nesting_depth(blocks: &[MdBlock]) -> usize {
+            let mut max = 0usize;
+            for block in blocks {
+                max = max.max(match block {
+                    MdBlock::BlockQuote { blocks } => 1 + nesting_depth(blocks),
+                    MdBlock::List { items } => {
+                        1 + items
+                            .iter()
+                            .map(|item| nesting_depth(&item.body))
+                            .max()
+                            .unwrap_or(0)
+                    }
+                    _ => 0,
+                });
+            }
+            max
+        }
+
+        // 500 nested blockquotes: builder must clamp, not overflow.
+        let quoted = format!("{}deepquote", "> ".repeat(500));
+        let blocks = build_markdown_blocks(&quoted, Path::new("/tmp/docs"));
+        let mut text = String::new();
+        all_text(&blocks, &mut text);
+        assert!(text.contains("deepquote"), "quoted text survives: {text:?}");
+        assert!(
+            nesting_depth(&blocks) <= MAX_MD_NESTING,
+            "quote nesting {} exceeds cap",
+            nesting_depth(&blocks)
+        );
+        assert!(
+            max_prefix(&blocks) <= MAX_MD_NESTING,
+            "quote prefix exceeds cap"
+        );
+
+        // 500-level nested list (2-space indent per level).
+        let mut list_md = String::new();
+        for level in 0..500 {
+            list_md.push_str(&"  ".repeat(level));
+            list_md.push_str("- deeplist\n");
+        }
+        let blocks = build_markdown_blocks(&list_md, Path::new("/tmp/docs"));
+        let mut text = String::new();
+        all_text(&blocks, &mut text);
+        assert!(text.contains("deeplist"), "list text survives");
+        assert!(
+            nesting_depth(&blocks) <= MAX_MD_NESTING,
+            "list nesting {} exceeds cap",
+            nesting_depth(&blocks)
+        );
+    }
+
+    #[test]
     fn pdf_collapse_keeps_latest_tag_per_path() {
         let req = |path: &str, page: u32, tag: u64| PdfRequest {
             path: PathBuf::from(path),
@@ -16890,6 +17049,36 @@ mod tests {
         );
         assert!(csv.contains("UTF-8"), "unexpected: {csv}");
         assert!(csv.contains("invalid utf-8"), "detail kept: {csv}");
+    }
+
+    #[test]
+    fn docx_guarded_load_corrupt_errs_and_valid_ok() {
+        use std::io::Write as _;
+        let root = persisted_temp_root("docx-guarded");
+        std::fs::create_dir_all(&root).expect("temp dir");
+
+        let corrupt = root.join("corrupt.docx");
+        std::fs::write(&corrupt, b"not a zip").expect("corrupt docx");
+        assert!(load_docx_guarded(&corrupt).is_err());
+
+        let valid = root.join("valid.docx");
+        {
+            let file = std::fs::File::create(&valid).expect("valid docx file");
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file(
+                "word/document.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .expect("zip entry");
+            zip.write_all(
+                b"<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body><w:p><w:r><w:t>hi</w:t></w:r></w:p></w:body></w:document>",
+            )
+            .expect("xml");
+            zip.finish().expect("zip finish");
+        }
+        let doc = load_docx_guarded(&valid).expect("valid minimal docx loads");
+        assert_eq!(doc.paragraphs.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -19044,8 +19233,10 @@ mod tests {
         )
         .expect("config");
         let cfg = load_config(&path);
-        // Bad-typed / unknown fields fall back per-field; good fields survive.
-        assert_eq!(cfg.view_mode, "Bogus");
+        // Bad-typed / unknown fields fall back per-field (unknown
+        // enum strings normalize to the default variant's string);
+        // good fields survive.
+        assert_eq!(cfg.view_mode, "List");
         assert_eq!(view_mode_from_str(&cfg.view_mode), ViewMode::List);
         assert_eq!(cfg.sort_key, "Name");
         assert!(!cfg.sort_ascending);
@@ -19213,6 +19404,45 @@ mod tests {
             Some(app.current_persisted_config())
         );
         assert_ne!(app.persisted_attempted, Some(attempted));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_persisted_config_from_dead_path_is_idempotent_no_heal_write() {
+        let root = persisted_temp_root("load-idempotent");
+        std::fs::create_dir_all(root.join("folder")).expect("temp dirs");
+        let path = root.join("folder").join("config.json");
+        let dead = root.join("does-not-exist");
+        let original = format!(
+            "{{\"view_mode\":\"Grid\",\"sort_key\":\"Size\",\"sort_ascending\":false,\
+             \"show_hidden\":true,\"current_path\":\"{}\",\"respect_gitignore\":true,\
+             \"use_pty\":false}}",
+            dead.display()
+        );
+        std::fs::write(&path, &original).expect("config");
+
+        let mut app = FileManagerApp::default();
+        app.load_persisted_config_from(&path);
+
+        // Applied fields took effect; snapshot/attempted come from
+        // the live config (dead path dropped), not the file bytes.
+        assert_eq!(app.view_mode, ViewMode::Grid);
+        assert!(app.show_hidden);
+        let applied = app.current_persisted_config();
+        // Dead saved path was not applied: the live folder is the
+        // default home, which is what the snapshot now records.
+        assert_eq!(
+            applied.current_path,
+            Some(app.navigator.current.display().to_string())
+        );
+        assert_eq!(app.persisted_snapshot, Some(applied.clone()));
+        assert_eq!(app.persisted_attempted, Some(applied));
+
+        let before = std::fs::read(&path).expect("config bytes");
+        app.sync_persisted_config();
+        let after = std::fs::read(&path).expect("config bytes after sync");
+        assert_eq!(before, after, "unchanged startup must not heal-write");
+        assert_eq!(app.persisted_snapshot, Some(app.current_persisted_config()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }
