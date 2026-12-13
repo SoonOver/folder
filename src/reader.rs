@@ -21,6 +21,18 @@ pub enum ReaderKind {
 /// Maximum number of bytes [`load_text`] reads into memory.
 pub const MAX_TEXT_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Maximum total pixels [`load_image_rgba`] will fully decode.
+///
+/// OOM protection against decompression bombs: a tiny compressed file can
+/// claim enormous dimensions in its header, so dimensions are read from the
+/// header and checked *before* decode. 64M pixels caps the RGBA buffer at
+/// ~256 MiB.
+pub const MAX_IMAGE_PIXELS: u64 = 64_000_000;
+
+/// Maximum width or height (px) for a single dimension. Generous enough for
+/// large photos/scans/panoramas while rejecting absurd headers outright.
+pub const MAX_IMAGE_DIMENSION: u32 = 32_768;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextPreview {
     pub text: String,
@@ -133,8 +145,36 @@ pub fn load_text(path: &Path) -> Result<TextPreview, String> {
     Ok(TextPreview { text, truncated })
 }
 
+fn check_image_dimensions(width: u32, height: u32) -> Result<(), String> {
+    // u64 multiplication: u32::MAX * u32::MAX cannot wrap a u64, and the
+    // checked call keeps that guarantee explicit.
+    let pixels = u64::from(width).checked_mul(u64::from(height));
+    match pixels {
+        Some(pixels)
+            if width <= MAX_IMAGE_DIMENSION
+                && height <= MAX_IMAGE_DIMENSION
+                && pixels <= MAX_IMAGE_PIXELS =>
+        {
+            Ok(())
+        }
+        _ => Err(format!("image dimensions too large ({width}x{height})")),
+    }
+}
+
 /// Decode an image to RGBA bytes, returning `(rgba, width, height)`.
+///
+/// Header dimensions are checked against [`MAX_IMAGE_PIXELS`] /
+/// [`MAX_IMAGE_DIMENSION`] before any full decode, so a forged header
+/// cannot force a huge allocation. A file whose header cannot be read is
+/// rejected here (it would not decode anyway) instead of falling through
+/// to a decode attempt. For animated formats the dimensions are the
+/// canvas/first-frame size reported by the decoder.
 pub fn load_image_rgba(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    let (width, height) = image::ImageReader::open(path)
+        .map_err(|err| err.to_string())?
+        .into_dimensions()
+        .map_err(|err| err.to_string())?;
+    check_image_dimensions(width, height)?;
     let image = image::ImageReader::open(path)
         .map_err(|err| err.to_string())?
         .decode()
@@ -287,6 +327,79 @@ mod tests {
     fn parse_pdfinfo_pages_reads_pages_line() {
         assert_eq!(parse_pdfinfo_pages("Title: x\nPages: 42\n"), Some(42));
         assert_eq!(parse_pdfinfo_pages("garbage\nno pages here\n"), None);
+    }
+
+    fn png_chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        // PNG CRC-32 (IEEE, reflected poly 0xEDB88320) over kind + data.
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in kind.iter().chain(data) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        let crc = crc ^ 0xFFFF_FFFF;
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(kind);
+        chunk.extend_from_slice(data);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+        chunk
+    }
+
+    #[test]
+    fn load_image_rgba_valid_tiny_png_loads() {
+        let image = image::DynamicImage::new_rgba8(3, 2);
+        let mut bytes = Vec::new();
+        image
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode tiny png");
+        let path = write_temp("tiny.png", &bytes);
+        let (rgba, width, height) = load_image_rgba(&path).expect("tiny png must load");
+        assert_eq!((width, height), (3, 2));
+        assert_eq!(rgba.len(), 3 * 2 * 4);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_image_rgba_rejects_forged_huge_png_header() {
+        // Signature + IHDR claiming 20000x20000 + an empty IDAT (the png
+        // crate reads chunks up to the first IDAT before reporting
+        // dimensions; a file truncated right after IHDR errors generically
+        // instead). This is a decompression-bomb header: the pre-decode
+        // dimension check must reject it with the limit error, not a
+        // generic decode failure, and without decoding any pixels.
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&20_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, no interlace
+        bytes.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+        bytes.extend_from_slice(&png_chunk(b"IDAT", &[]));
+        let path = write_temp("forged-huge.png", &bytes);
+        let err = load_image_rgba(&path).expect_err("huge header must be rejected");
+        assert!(
+            err.contains("dimensions too large") && err.contains("20000x20000"),
+            "expected dimension-limit error, got: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn check_image_dimensions_limits_and_overflow() {
+        // Exactly at the pixel cap passes; one row over fails.
+        assert!(check_image_dimensions(8000, 8000).is_ok());
+        assert!(check_image_dimensions(8000, 8001).is_err());
+        // Per-dimension cap boundary.
+        assert!(check_image_dimensions(MAX_IMAGE_DIMENSION, 1).is_ok());
+        assert!(check_image_dimensions(1, MAX_IMAGE_DIMENSION + 1).is_err());
+        // Max header values must not wrap the pixel count to a small pass.
+        let err = check_image_dimensions(u32::MAX, u32::MAX).expect_err("overflow dims");
+        assert!(err.contains("dimensions too large"), "got: {err}");
     }
 
     #[test]
