@@ -19,6 +19,7 @@ use crate::search::{
     HitFilter, SearchBatch, SearchHit, MAX_RESULTS,
 };
 use crate::xlsx::{load_xlsx, save_xlsx, XlsxAlign, XlsxCell, XlsxDocument, XlsxSheet};
+use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -303,6 +304,145 @@ fn font_candidates(weight: &str) -> Vec<PathBuf> {
 enum ViewMode {
     List,
     Grid,
+}
+
+/// On-disk user preferences (`~/.config/folder/config.json`), written
+/// best-effort whenever they change (see `sync_persisted_config`).
+/// Enum-like fields are strings matching the Rust variant names and
+/// are parsed tolerantly: an unknown value falls back to that field's
+/// default instead of failing the whole load. Window geometry and
+/// egui state are deliberately NOT persisted here (out of scope).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct PersistedConfig {
+    pub view_mode: String,
+    pub sort_key: String,
+    pub sort_ascending: bool,
+    pub show_hidden: bool,
+    pub current_path: Option<String>,
+    pub respect_gitignore: bool,
+    pub use_pty: bool,
+}
+
+impl Default for PersistedConfig {
+    /// Mirrors `FileManagerApp::default()` exactly.
+    fn default() -> Self {
+        Self {
+            view_mode: "List".to_string(),
+            sort_key: "Name".to_string(),
+            sort_ascending: true,
+            show_hidden: false,
+            current_path: None,
+            respect_gitignore: false,
+            use_pty: true,
+        }
+    }
+}
+
+fn view_mode_from_str(value: &str) -> ViewMode {
+    if value.eq_ignore_ascii_case("Grid") {
+        ViewMode::Grid
+    } else {
+        ViewMode::List
+    }
+}
+
+fn sort_key_from_str(value: &str) -> SortKey {
+    if value.eq_ignore_ascii_case("Size") {
+        SortKey::Size
+    } else if value.eq_ignore_ascii_case("Modified") {
+        SortKey::Modified
+    } else {
+        SortKey::Name
+    }
+}
+
+fn view_mode_to_str(mode: ViewMode) -> &'static str {
+    match mode {
+        ViewMode::List => "List",
+        ViewMode::Grid => "Grid",
+    }
+}
+
+fn sort_key_to_str(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "Name",
+        SortKey::Size => "Size",
+        SortKey::Modified => "Modified",
+    }
+}
+
+/// Pure config-path resolution: `config_base/folder/config.json` when
+/// a config base is known, else `$HOME/.config/folder/config.json`,
+/// else a temp-dir fallback. Empty bases count as missing. Factorable
+/// without env mutation so tests can pass explicit bases.
+fn config_path_from(config_base: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    if let Some(base) = config_base.filter(|p| !p.as_os_str().is_empty()) {
+        base.join("folder").join("config.json")
+    } else if let Some(home) = home.filter(|p| !p.as_os_str().is_empty()) {
+        home.join(".config").join("folder").join("config.json")
+    } else {
+        std::env::temp_dir().join("folder-config.json")
+    }
+}
+
+fn config_file_path() -> PathBuf {
+    let config_base = directories::BaseDirs::new().map(|dirs| dirs.config_dir().to_path_buf());
+    let home = directories::UserDirs::new()
+        .map(|dirs| dirs.home_dir().to_path_buf())
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+    config_path_from(config_base, home)
+}
+
+/// Loads persisted preferences field-by-field: a missing/unreadable
+/// file, corrupt JSON, a non-object document, or a field of the wrong
+/// type each yield that field's default rather than failing the load.
+fn load_config(path: &Path) -> PersistedConfig {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return PersistedConfig::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return PersistedConfig::default();
+    };
+    let Some(object) = value.as_object() else {
+        return PersistedConfig::default();
+    };
+    let mut cfg = PersistedConfig::default();
+    if let Some(s) = object.get("view_mode").and_then(|v| v.as_str()) {
+        cfg.view_mode = s.to_string();
+    }
+    if let Some(s) = object.get("sort_key").and_then(|v| v.as_str()) {
+        cfg.sort_key = s.to_string();
+    }
+    if let Some(b) = object.get("sort_ascending").and_then(|v| v.as_bool()) {
+        cfg.sort_ascending = b;
+    }
+    if let Some(b) = object.get("show_hidden").and_then(|v| v.as_bool()) {
+        cfg.show_hidden = b;
+    }
+    if let Some(s) = object.get("current_path").and_then(|v| v.as_str()) {
+        cfg.current_path = Some(s.to_string());
+    }
+    if let Some(b) = object.get("respect_gitignore").and_then(|v| v.as_bool()) {
+        cfg.respect_gitignore = b;
+    }
+    if let Some(b) = object.get("use_pty").and_then(|v| v.as_bool()) {
+        cfg.use_pty = b;
+    }
+    cfg
+}
+
+/// Writes preferences atomically (parent dirs created, pretty JSON,
+/// temp file + rename via `save_text_file`). Returns the error for
+/// testability; the app caller discards it (best-effort persistence).
+fn save_config(path: &Path, cfg: &PersistedConfig) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+    let text = serde_json::to_string_pretty(cfg).map_err(|err| err.to_string())?;
+    save_text_file(path, &text)
 }
 
 /// Which tab the Git panel shows.
@@ -1412,6 +1552,17 @@ pub struct FileManagerApp {
     /// `None` = not attempted yet, `Some(None)` = load failed
     /// permanently (never retried), `Some(Some(tex))` = ready to draw.
     bg_texture: Option<Option<egui::TextureHandle>>,
+    /// Settings persistence: config loaded at startup (the value
+    /// last successfully written). `None` until
+    /// `load_persisted_config()` runs — including in `Default` — so
+    /// tests never read or write the real config file.
+    persisted_snapshot: Option<PersistedConfig>,
+    /// Last attempted write, possibly ahead of `persisted_snapshot`
+    /// after a failed save: sync retries only when the live config
+    /// changes again, never every frame against a broken path.
+    persisted_attempted: Option<PersistedConfig>,
+    /// Resolved once by `load_persisted_config()`; empty until then.
+    config_path: PathBuf,
 }
 
 impl Default for FileManagerApp {
@@ -1512,6 +1663,9 @@ impl Default for FileManagerApp {
                 .unwrap_or_else(Instant::now),
             watch_pending: false,
             bg_texture: None,
+            persisted_snapshot: None,
+            persisted_attempted: None,
+            config_path: PathBuf::new(),
         };
         app.refresh();
         app
@@ -2193,6 +2347,92 @@ impl FileManagerApp {
         // ops (and after navigation, which calls `refresh()` too).
         if self.git_panel_open && self.repo_info.is_some() {
             self.refresh_git_data();
+        }
+    }
+
+    /// Startup settings load: resolves the config path once, loads
+    /// it, applies it, and records it as both the last-written and
+    /// last-attempted snapshot so the first `update()` sync does not
+    /// immediately rewrite an identical file. Only called explicitly
+    /// from `main.rs` — `Default` never touches the config file.
+    pub fn load_persisted_config(&mut self) {
+        self.config_path = config_file_path();
+        let cfg = load_config(&self.config_path);
+        self.apply_persisted_config(&cfg);
+        self.persisted_snapshot = Some(cfg.clone());
+        self.persisted_attempted = Some(cfg);
+    }
+
+    /// Applies persisted values to the live fields. A saved
+    /// `current_path` that is still a directory becomes the start
+    /// folder with a fresh back-stack (`Navigator::new`, matching
+    /// fresh-start semantics); a stale/non-directory path keeps the
+    /// default home start. Ends with `refresh()` (the same call
+    /// `Default` uses for its initial listing) so the restored
+    /// folder, hidden-files flag, and sort order take effect now.
+    fn apply_persisted_config(&mut self, cfg: &PersistedConfig) {
+        self.view_mode = view_mode_from_str(&cfg.view_mode);
+        self.sort_key = sort_key_from_str(&cfg.sort_key);
+        self.sort_ascending = cfg.sort_ascending;
+        self.show_hidden = cfg.show_hidden;
+        self.respect_gitignore = cfg.respect_gitignore;
+        self.use_pty = cfg.use_pty;
+        if let Some(saved) = &cfg.current_path {
+            let candidate = PathBuf::from(saved);
+            if candidate.is_dir() {
+                self.navigator = Navigator::new(candidate);
+                self.clear_selection();
+                self.path_text = self.navigator.current.display().to_string();
+                self.synced_to = self.navigator.current.clone();
+            }
+        }
+        self.refresh();
+    }
+
+    /// Builds the config that the live fields currently represent.
+    /// A current folder that is no longer a directory (deleted
+    /// mid-session) keeps the snapshot's last persisted path instead
+    /// of persisting a nonexistent one.
+    fn current_persisted_config(&self) -> PersistedConfig {
+        let current_path = if self.navigator.current.is_dir() {
+            Some(self.navigator.current.display().to_string())
+        } else {
+            self.persisted_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.current_path.clone())
+        };
+        PersistedConfig {
+            view_mode: view_mode_to_str(self.view_mode).to_string(),
+            sort_key: sort_key_to_str(self.sort_key).to_string(),
+            sort_ascending: self.sort_ascending,
+            show_hidden: self.show_hidden,
+            current_path,
+            respect_gitignore: self.respect_gitignore,
+            use_pty: self.use_pty,
+        }
+    }
+
+    /// End-of-`update()` persistence sync (no-op until
+    /// `load_persisted_config()` has run). Writes only when the live
+    /// config differs from `persisted_snapshot`; a failed write
+    /// leaves the snapshot untouched but records the attempt in
+    /// `persisted_attempted`, so the next retry happens only once
+    /// the config changes again — not every frame. Save errors are
+    /// discarded here: persistence is best-effort.
+    fn sync_persisted_config(&mut self) {
+        let Some(snapshot) = self.persisted_snapshot.clone() else {
+            return;
+        };
+        if self.config_path.as_os_str().is_empty() {
+            return;
+        }
+        let cfg = self.current_persisted_config();
+        if cfg == snapshot || self.persisted_attempted.as_ref() == Some(&cfg) {
+            return;
+        }
+        self.persisted_attempted = Some(cfg.clone());
+        if save_config(&self.config_path, &cfg).is_ok() {
+            self.persisted_snapshot = Some(cfg);
         }
     }
 
@@ -8980,6 +9220,10 @@ impl eframe::App for FileManagerApp {
         self.show_pending_op(ctx);
         self.show_reader(ctx);
         self.show_missing_tools_window(ctx);
+        // Settings persistence last, so every interaction this frame
+        // (view/sort/hidden toggles, navigation, PTY checkbox) is
+        // captured; unchanged configs cost one comparison.
+        self.sync_persisted_config();
     }
 }
 
@@ -18743,5 +18987,232 @@ mod tests {
             seen,
             "watcher should report creation of watched-file.txt within 3s"
         );
+    }
+
+    fn persisted_temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "folder-ui-persisted-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn persisted_config_serde_roundtrip_non_defaults() {
+        let cfg = PersistedConfig {
+            view_mode: "Grid".to_string(),
+            sort_key: "Size".to_string(),
+            sort_ascending: false,
+            show_hidden: true,
+            current_path: Some("/tmp/somewhere".to_string()),
+            respect_gitignore: true,
+            use_pty: false,
+        };
+        let text = serde_json::to_string(&cfg).expect("serialize");
+        let back: PersistedConfig = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn load_config_missing_and_corrupt_give_defaults() {
+        let root = persisted_temp_root("load");
+        let missing = root.join("folder").join("config.json");
+        assert_eq!(load_config(&missing), PersistedConfig::default());
+
+        std::fs::create_dir_all(missing.parent().expect("parent")).expect("temp parent");
+        std::fs::write(&missing, b"{not json").expect("corrupt config");
+        assert_eq!(load_config(&missing), PersistedConfig::default());
+
+        std::fs::write(&missing, b"[1, 2, 3]").expect("non-object config");
+        assert_eq!(load_config(&missing), PersistedConfig::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_config_tolerates_bad_field_types_per_field() {
+        let root = persisted_temp_root("tolerant");
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let path = root.join("config.json");
+        std::fs::write(
+            &path,
+            br#"{"view_mode":"Bogus","sort_key":123,"sort_ascending":false,
+                 "show_hidden":true,"current_path":42,"respect_gitignore":true,
+                 "use_pty":"no"}"#,
+        )
+        .expect("config");
+        let cfg = load_config(&path);
+        // Bad-typed / unknown fields fall back per-field; good fields survive.
+        assert_eq!(cfg.view_mode, "Bogus");
+        assert_eq!(view_mode_from_str(&cfg.view_mode), ViewMode::List);
+        assert_eq!(cfg.sort_key, "Name");
+        assert!(!cfg.sort_ascending);
+        assert!(cfg.show_hidden);
+        assert_eq!(cfg.current_path, None);
+        assert!(cfg.respect_gitignore);
+        assert!(cfg.use_pty);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn config_path_from_resolution_order() {
+        assert_eq!(
+            config_path_from(Some(PathBuf::from("/cfg")), Some(PathBuf::from("/home/x"))),
+            PathBuf::from("/cfg/folder/config.json")
+        );
+        assert_eq!(
+            config_path_from(None, Some(PathBuf::from("/home/x"))),
+            PathBuf::from("/home/x/.config/folder/config.json")
+        );
+        assert_eq!(
+            config_path_from(None, None),
+            std::env::temp_dir().join("folder-config.json")
+        );
+    }
+
+    #[test]
+    fn apply_persisted_config_sets_fields_and_navigates() {
+        let root = persisted_temp_root("apply");
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let mut app = FileManagerApp::default();
+        let cfg = PersistedConfig {
+            view_mode: "Grid".to_string(),
+            sort_key: "Size".to_string(),
+            sort_ascending: false,
+            show_hidden: true,
+            current_path: Some(root.display().to_string()),
+            respect_gitignore: true,
+            use_pty: false,
+        };
+        app.apply_persisted_config(&cfg);
+        assert_eq!(app.view_mode, ViewMode::Grid);
+        assert_eq!(app.sort_key, SortKey::Size);
+        assert!(!app.sort_ascending);
+        assert!(app.show_hidden);
+        assert!(app.respect_gitignore);
+        assert!(!app.use_pty);
+        assert_eq!(app.navigator.current, root);
+        assert!(!app.navigator.go_back(), "restored folder is a fresh root");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_persisted_config_nonexistent_path_keeps_home() {
+        let fresh_home = FileManagerApp::default().navigator.current;
+        let root = persisted_temp_root("apply-missing");
+        let mut app = FileManagerApp::default();
+        let cfg = PersistedConfig {
+            current_path: Some(root.join("does-not-exist").display().to_string()),
+            ..PersistedConfig::default()
+        };
+        app.apply_persisted_config(&cfg);
+        assert_eq!(app.navigator.current, fresh_home);
+    }
+
+    #[test]
+    fn save_config_creates_parents_and_reloads_equal() {
+        let root = persisted_temp_root("save");
+        let path = root.join("deep").join("folder").join("config.json");
+        let cfg = PersistedConfig {
+            view_mode: "Grid".to_string(),
+            sort_key: "Modified".to_string(),
+            sort_ascending: false,
+            show_hidden: true,
+            current_path: Some("/tmp/somewhere".to_string()),
+            respect_gitignore: true,
+            use_pty: false,
+        };
+        save_config(&path, &cfg).expect("save");
+        assert!(path.is_file());
+        assert_eq!(load_config(&path), cfg);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn current_persisted_config_keeps_snapshot_path_when_folder_gone() {
+        let root = persisted_temp_root("gone");
+        let saved = root.join("was-here");
+        let app = FileManagerApp {
+            persisted_snapshot: Some(PersistedConfig {
+                current_path: Some(saved.display().to_string()),
+                ..PersistedConfig::default()
+            }),
+            navigator: Navigator::new(root.join("deleted")),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.current_persisted_config().current_path,
+            Some(saved.display().to_string())
+        );
+    }
+
+    #[test]
+    fn sync_persisted_config_writes_on_change_only() {
+        let root = persisted_temp_root("sync");
+        let mut app = FileManagerApp {
+            config_path: root.join("folder").join("config.json"),
+            ..Default::default()
+        };
+        let base = app.current_persisted_config();
+        app.persisted_snapshot = Some(base.clone());
+        app.persisted_attempted = Some(base);
+
+        app.sync_persisted_config();
+        assert!(!app.config_path.exists(), "unchanged config is not written");
+
+        app.show_hidden = true;
+        app.sync_persisted_config();
+        assert!(app.config_path.is_file(), "change is written");
+        assert!(load_config(&app.config_path).show_hidden);
+        assert_eq!(app.persisted_snapshot, Some(app.current_persisted_config()));
+
+        // Unchanged again: deleting the file is not "repaired" until
+        // the live config actually changes.
+        std::fs::remove_file(&app.config_path).expect("remove config");
+        app.sync_persisted_config();
+        assert!(!app.config_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_persisted_config_failed_write_retries_only_on_next_change() {
+        let root = persisted_temp_root("sync-fail");
+        std::fs::create_dir_all(&root).expect("temp dir");
+        let blocker = root.join("blocker");
+        std::fs::write(&blocker, b"file, not a dir").expect("blocker");
+
+        let mut app = FileManagerApp {
+            config_path: blocker.join("config.json"),
+            ..Default::default()
+        };
+        let base = app.current_persisted_config();
+        app.persisted_snapshot = Some(base.clone());
+        app.persisted_attempted = Some(base.clone());
+
+        app.show_hidden = true;
+        app.sync_persisted_config();
+        assert_eq!(
+            app.persisted_snapshot,
+            Some(base.clone()),
+            "snapshot survives failure"
+        );
+        let attempted = app.current_persisted_config();
+        assert_eq!(app.persisted_attempted, Some(attempted.clone()));
+
+        // Same live config again: no retry (attempted already matches).
+        app.sync_persisted_config();
+        assert_eq!(app.persisted_snapshot, Some(base));
+
+        // A further change is a new attempt.
+        app.view_mode = ViewMode::Grid;
+        app.sync_persisted_config();
+        assert_eq!(
+            app.persisted_attempted,
+            Some(app.current_persisted_config())
+        );
+        assert_ne!(app.persisted_attempted, Some(attempted));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

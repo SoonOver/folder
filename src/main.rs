@@ -36,7 +36,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             ui::setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::FileManagerApp::default()))
+            let mut app = ui::FileManagerApp::default();
+            app.load_persisted_config();
+            Ok(Box::new(app))
         }),
     )
 }
