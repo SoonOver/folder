@@ -133,7 +133,38 @@ pub(crate) struct RunUiState {
     /// rest of this run; a new run starts a fresh state with
     /// `false`.
     stdin_closed: bool,
+    /// Whether this run was started under a PTY (merged
+    /// stdout+stderr); shown as a dim note in the panel header.
+    run_used_pty: bool,
+    /// Directory compile errors are resolved against (the plan's
+    /// first step cwd, else the file's parent).
+    run_cwd: PathBuf,
+    /// Last PTY size (cols, rows) sent at start / via `resize_pty`;
+    /// bucket-compared against the measured panel size each frame.
+    pty_size: (u16, u16),
 }
+
+/// App-level state for the integrated shell terminal panel. The
+/// streaming/polling/stdin machinery is reused wholesale from the
+/// run panel (`run`); this wrapper only adds shell identity —
+/// where it was spawned and what to title it — plus the last PTY
+/// size sent. Dropping/stopping the state ends the shell session.
+pub(crate) struct ShellUiState {
+    run: RunUiState,
+    /// Directory the shell was spawned in (its PTY cwd; label).
+    cwd_label: PathBuf,
+    /// Shell program basename (e.g. `zsh`), shown in the header.
+    program_label: String,
+    /// Last PTY size (cols, rows) sent to the shell.
+    pty_size: (u16, u16),
+}
+
+/// Stable egui id of the Text reader's multiline editor, so a
+/// clickable compile-error line can place the cursor via
+/// `TextEditState` after the editor has been drawn that frame
+/// (the state is picked up on the next frame). There is only ever
+/// one reader editor, so a fixed id is safe.
+const READER_EDITOR_ID: &str = "reader-text-editor";
 
 /// Loads JetBrains Mono from a system font path and points both the
 /// proportional and monospace families at it, so the whole UI (including
@@ -633,6 +664,19 @@ pub struct FileManagerApp {
     /// Active/last run shown in the Reader's output panel, if any.
     /// Stopped and dropped whenever the reader closes or is replaced.
     run_state: Option<RunUiState>,
+    /// Run-panel `Terminal (PTY)` toggle (default on); app-level,
+    /// persisted across runs for the session. Never changed while
+    /// a run is active (the checkbox is disabled then).
+    use_pty: bool,
+    /// Integrated shell terminal panel open flag (independent of
+    /// the Git panel; both may be open and stack).
+    shell_panel_open: bool,
+    /// Live shell session behind the terminal panel, if any.
+    /// Closing the panel stops and drops it.
+    shell_state: Option<ShellUiState>,
+    /// Same previous-frame pattern as `run_input_has_focus`, for
+    /// the shell panel's stdin row.
+    shell_input_has_focus: bool,
     /// Whether the missing-toolchain dialog is open (its plan is read
     /// from the current Text reader's cached `run_plan`).
     show_missing_tools: bool,
@@ -698,6 +742,10 @@ impl Default for FileManagerApp {
             search_active: false,
             search_generation: 0,
             run_state: None,
+            use_pty: true,
+            shell_panel_open: false,
+            shell_state: None,
+            shell_input_has_focus: false,
             show_missing_tools: false,
             git_panel_open: false,
             repo_info: None,
@@ -1066,15 +1114,65 @@ impl FileManagerApp {
             }
         } else {
             // Not dirty: the app really exits now, so stop any run
-            // first — dropping the handle alone would orphan the child
-            // process (the runner core only kills on `stop()`).
+            // (and the shell session) first — dropping the handle
+            // alone would orphan the child process (the runner core
+            // only kills on `stop()`).
             self.stop_run();
+            self.stop_shell();
         }
     }
 
     /// Stop the active run (if any) and drop its UI state.
     fn stop_run(&mut self) {
         stop_run_ui(&mut self.run_state);
+    }
+
+    /// Stop the shell session (if any) and drop its UI state.
+    fn stop_shell(&mut self) {
+        stop_shell_ui(&mut self.shell_state);
+    }
+
+    /// Spawn the shell session if none exists (first open / reopen
+    /// after a stop); an existing session is kept as-is. The PTY
+    /// starts at 120×32 and resizes to the measured panel size on
+    /// the first rendered frame (see `show_shell_panel`).
+    fn ensure_shell_state(&mut self) {
+        if self.shell_state.is_some() {
+            return;
+        }
+        let cwd = absolutize(&self.navigator.current);
+        let program = crate::runner::shell_program_from(std::env::var("SHELL").ok().as_deref());
+        let program_label = Path::new(&program)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| program.clone());
+        let run = match crate::runner::start_shell_pty(&cwd, 120, 32) {
+            Ok(handle) => RunUiState {
+                handle: Some(handle),
+                lines: Vec::new(),
+                running: true,
+                status: None,
+                failed: false,
+                output_changed: false,
+                input_draft: String::new(),
+                stdin_closed: false,
+                run_used_pty: true,
+                run_cwd: cwd.clone(),
+                pty_size: (120, 32),
+            },
+            Err(err) => {
+                let mut failed = failed_run_ui(&format_run_start_error(&err));
+                failed.run_used_pty = true;
+                failed.run_cwd = cwd.clone();
+                failed
+            }
+        };
+        self.shell_state = Some(ShellUiState {
+            run,
+            cwd_label: cwd,
+            program_label,
+            pty_size: (120, 32),
+        });
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context) {
@@ -1106,6 +1204,13 @@ impl FileManagerApp {
                 .run_state
                 .as_ref()
                 .is_some_and(|run| stdin_submit_allowed(run.running, run.stdin_closed));
+        // The shell panel's stdin row shares the same suppression
+        // (combined into one flag for all handlers below).
+        let run_input_focus = run_input_focus
+            || (self.shell_input_has_focus
+                && self.shell_state.as_ref().is_some_and(|shell| {
+                    stdin_submit_allowed(shell.run.running, shell.run.stdin_closed)
+                }));
         if ctrl_l && !reader_focus && !run_input_focus {
             self.path_focus = true;
         }
@@ -1200,6 +1305,24 @@ impl FileManagerApp {
                     if self.git_panel_open {
                         self.sync_repo();
                         self.refresh_git_data();
+                    }
+                }
+            }
+            // Terminal toggle is always visible (the shell works in
+            // any folder, repo or not). Opening spawns the session
+            // (or keeps a live one); closing the panel ends it.
+            {
+                let toggled = ui
+                    .selectable_label(self.shell_panel_open, "Terminal")
+                    .clicked();
+                if toggled {
+                    if self.shell_panel_open {
+                        self.shell_panel_open = false;
+                        self.shell_input_has_focus = false;
+                        self.stop_shell();
+                    } else {
+                        self.shell_panel_open = true;
+                        self.ensure_shell_state();
                     }
                 }
             }
@@ -1298,6 +1421,172 @@ impl FileManagerApp {
                 let target = prefix.clone();
                 self.go_to(target);
             }
+        }
+    }
+
+    /// Integrated shell terminal: header (shell + cwd folder name,
+    /// status, Stop/Clear/Close), scrolling output (ANSI stripped
+    /// at render time; storage stays raw), and the same stdin row
+    /// UX as the run panel. Closing via X (or Stop, or the toolbar
+    /// toggle) hides the panel AND ends the shell session; the
+    /// next open spawns a fresh one in the then-current folder.
+    /// The PTY is resized whenever the measured output rect's
+    /// bucket (cols×rows from the mono cell size) changes.
+    fn show_shell_panel(&mut self, ui: &mut egui::Ui) {
+        if !self.shell_panel_open {
+            return;
+        }
+        self.ensure_shell_state();
+        let mut shell_opt = self.shell_state.take();
+        let mut shell_input_focus = false;
+        let mut end_session = false;
+        {
+            let Some(shell) = shell_opt.as_mut() else {
+                return;
+            };
+            poll_run_ui(&mut shell.run, ui.ctx());
+            let folder_name = shell
+                .cwd_label
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| shell.cwd_label.display().to_string());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Terminal").strong());
+                ui.label(
+                    egui::RichText::new(format!("{} \u{b7} {}", shell.program_label, folder_name))
+                        .small()
+                        .color(egui::Color32::GRAY),
+                );
+                if let Some(status) = &shell.run.status {
+                    let mut rich = egui::RichText::new(status).strong();
+                    if shell.run.failed {
+                        rich = rich.color(egui::Color32::from_rgb(255, 120, 120));
+                    }
+                    ui.label(rich);
+                } else if shell.run.running {
+                    ui.label("Running\u{2026}");
+                }
+                if ui.button("Stop").clicked() {
+                    end_session = true;
+                }
+                if ui.button("Clear").clicked() {
+                    shell.run.lines.clear();
+                }
+                if ui.button("X").clicked() {
+                    end_session = true;
+                }
+            });
+            if end_session {
+                // Handled after the block: stop + drop, hide panel.
+            } else {
+                let (char_w, line_h) = mono_char_size(ui);
+                let stick_to_bottom = shell.run.running || shell.run.output_changed;
+                let scroll_height = (ui.available_height() - 40.0).max(60.0);
+                let inner = egui::ScrollArea::vertical()
+                    .id_salt("shell-output")
+                    .auto_shrink([false, false])
+                    .max_height(scroll_height)
+                    .show(ui, |ui| {
+                        let mut last_response = None;
+                        let hidden = shell
+                            .run
+                            .lines
+                            .len()
+                            .saturating_sub(RUN_OUTPUT_DISPLAY_MAX_LINES);
+                        if hidden > 0 {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "\u{2026} {hidden} earlier lines hidden"
+                                ))
+                                .small()
+                                .color(egui::Color32::GRAY),
+                            );
+                        }
+                        for (kind, text) in &shell.run.lines[hidden..] {
+                            let stripped = strip_ansi(text);
+                            let shown = if stripped.is_empty() {
+                                " ".to_string()
+                            } else {
+                                stripped
+                            };
+                            last_response = Some(
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(shown)
+                                            .monospace()
+                                            .color(run_line_color(*kind)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                ),
+                            );
+                        }
+                        if stick_to_bottom {
+                            if let Some(response) = last_response {
+                                response.scroll_to_me(Some(egui::Align::BOTTOM));
+                            }
+                        }
+                    });
+                // Resize the PTY when the output rect's bucket
+                // changed since the size last sent. Shell handles
+                // are always PTY handles, so Err is unexpected;
+                // ignore it silently either way.
+                let rect = inner.inner_rect;
+                let desired = pty_size_for_area(rect.width(), rect.height(), char_w, line_h);
+                if desired != shell.pty_size {
+                    shell.pty_size = desired;
+                    if let Some(handle) = shell.run.handle.as_ref() {
+                        let _ = handle.resize_pty(desired.0, desired.1);
+                    }
+                }
+                shell.run.output_changed = false;
+                // Stdin row: identical UX to the run panel.
+                let enabled = stdin_submit_allowed(shell.run.running, shell.run.stdin_closed);
+                let hint = if !shell.run.running {
+                    "Shell tidak berjalan"
+                } else if shell.run.stdin_closed {
+                    "Input ditutup (EOF)"
+                } else {
+                    "Ketik perintah, Enter untuk jalankan"
+                };
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 130.0).max(120.0);
+                    let response = ui.add_enabled(
+                        enabled,
+                        egui::TextEdit::singleline(&mut shell.run.input_draft)
+                            .hint_text(hint)
+                            .desired_width(width),
+                    );
+                    shell_input_focus = response.has_focus();
+                    let enter_pressed =
+                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let send_clicked = ui
+                        .add_enabled(enabled, egui::Button::new("Kirim"))
+                        .clicked();
+                    let eof_clicked = ui.add_enabled(enabled, egui::Button::new("EOF")).clicked();
+                    if eof_clicked {
+                        close_run_stdin(&mut shell.run);
+                    } else if enter_pressed || send_clicked {
+                        submit_stdin_draft_echo(&mut shell.run, "[in]");
+                        if stdin_submit_allowed(shell.run.running, shell.run.stdin_closed) {
+                            response.request_focus();
+                            shell_input_focus = true;
+                        }
+                    }
+                });
+            }
+        }
+        if end_session {
+            if let Some(shell) = shell_opt.as_mut() {
+                if let Some(handle) = shell.run.handle.as_ref() {
+                    handle.stop();
+                }
+            }
+            self.shell_state = None;
+            self.shell_panel_open = false;
+            self.shell_input_has_focus = false;
+        } else {
+            self.shell_state = shell_opt;
+            self.shell_input_has_focus = shell_input_focus;
         }
     }
 
@@ -2682,6 +2971,15 @@ impl FileManagerApp {
         }
         let mut run_ui = self.run_state.take();
         let mut run_clicked = false;
+        // Local copy of the app-level PTY toggle (the window
+        // closure cannot borrow `self`); written back after the
+        // window, before the run-start handling below.
+        let mut use_pty_local = self.use_pty;
+        // A clicked compile-error location in the run output,
+        // acted on after the window (same-file cursor placement
+        // needs the buffer; other files go through the guarded
+        // `reader_request` dispatch).
+        let mut location_click: Option<(PathBuf, usize)> = None;
         let spreadsheet_sized = matches!(state, ReaderState::Csv { .. } | ReaderState::Xlsx { .. });
         let no_dialog_open = self.pending_op.is_none();
         let title = format!(
@@ -2786,6 +3084,16 @@ impl FileManagerApp {
                         {
                             run_clicked = true;
                         }
+                        // PTY toggle: app-level (persisted via the
+                        // local write-back after the window),
+                        // disabled while a run is active. Shown
+                        // here (next to Run) so it can be flipped
+                        // before the first run creates the output
+                        // panel; the panel header repeats it.
+                        ui.add_enabled(
+                            !running_now,
+                            egui::Checkbox::new(&mut use_pty_local, "Terminal (PTY)"),
+                        );
                     }
                     if dirty {
                         ui.label("\u{2022} modified");
@@ -2897,6 +3205,7 @@ impl FileManagerApp {
                                 .unwrap_or_else(|| egui::FontId::monospace(14.0));
                             let editor_response = ui.add(
                                 egui::TextEdit::multiline(buffer)
+                                    .id(egui::Id::new(READER_EDITOR_ID))
                                     .font(editor_font)
                                     .desired_width(f32::INFINITY)
                                     .layouter(&mut layouter),
@@ -2946,12 +3255,28 @@ impl FileManagerApp {
                 }
                 if run_ui.is_some() {
                     ui.separator();
-                    let (status_text, status_failed, is_running) =
-                        run_ui.as_ref().map_or((None, false, false), |run| {
-                            (run.status.clone(), run.failed, run.running)
+                    let (status_text, status_failed, is_running, run_used_pty) =
+                        run_ui.as_ref().map_or((None, false, false, false), |run| {
+                            (
+                                run.status.clone(),
+                                run.failed,
+                                run.running,
+                                run.run_used_pty,
+                            )
                         });
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Output").strong());
+                        if run_used_pty {
+                            ui.label(
+                                egui::RichText::new("PTY: stdout+stderr merged")
+                                    .small()
+                                    .color(egui::Color32::GRAY),
+                            );
+                        }
+                        ui.add_enabled(
+                            !is_running,
+                            egui::Checkbox::new(&mut use_pty_local, "Terminal (PTY)"),
+                        );
                         if let Some(status) = &status_text {
                             let mut rich = egui::RichText::new(status).strong();
                             if status_failed {
@@ -2977,7 +3302,8 @@ impl FileManagerApp {
                     let stick_to_bottom = run_ui
                         .as_ref()
                         .is_some_and(|run| run.running || run.output_changed);
-                    egui::ScrollArea::vertical()
+                    let (mono_cw, mono_lh) = mono_char_size(ui);
+                    let run_inner = egui::ScrollArea::vertical()
                         .id_salt("reader-run-output")
                         .auto_shrink([false, false])
                         .max_height(RUN_OUTPUT_PANEL_HEIGHT - 84.0)
@@ -2999,15 +3325,53 @@ impl FileManagerApp {
                                 }
                                 for (kind, text) in &run.lines[hidden..] {
                                     let color = run_line_color(*kind);
-                                    let shown = if text.is_empty() { " " } else { text };
-                                    last_response = Some(
-                                        ui.add(
+                                    // ANSI stripped at render time
+                                    // (storage stays raw): PTY
+                                    // programs and `--color` compiler
+                                    // output become readable here.
+                                    let stripped = strip_ansi(text);
+                                    let shown = if stripped.is_empty() {
+                                        " ".to_string()
+                                    } else {
+                                        stripped
+                                    };
+                                    let location = match kind {
+                                        RunLineKind::Stdout | RunLineKind::Stderr => {
+                                            parse_location_ref(&shown, &run.run_cwd)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(target) = location {
+                                        let response = ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(shown).monospace().color(color),
+                                                egui::RichText::new(shown)
+                                                    .monospace()
+                                                    .color(color)
+                                                    .underline(),
                                             )
-                                            .wrap_mode(egui::TextWrapMode::Extend),
-                                        ),
-                                    );
+                                            .wrap_mode(egui::TextWrapMode::Extend)
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if response.hovered() {
+                                            ui.ctx()
+                                                .set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if response.clicked() {
+                                            location_click = Some(target);
+                                        }
+                                        last_response = Some(response);
+                                    } else {
+                                        last_response = Some(
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(shown)
+                                                        .monospace()
+                                                        .color(color),
+                                                )
+                                                .wrap_mode(egui::TextWrapMode::Extend),
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                             if stick_to_bottom {
@@ -3016,6 +3380,24 @@ impl FileManagerApp {
                                 }
                             }
                         });
+                    // PTY resize: when the measured output rect's
+                    // bucket differs from the size last sent, push
+                    // the new size (SIGWINCH); Err (step still
+                    // compiling / finished) is ignored — the next
+                    // bucket change retries implicitly.
+                    if run_used_pty && is_running {
+                        let rect = run_inner.inner_rect;
+                        let desired =
+                            pty_size_for_area(rect.width(), rect.height(), mono_cw, mono_lh);
+                        if let Some(run) = run_ui.as_mut() {
+                            if desired != run.pty_size {
+                                run.pty_size = desired;
+                                if let Some(handle) = run.handle.as_ref() {
+                                    let _ = handle.resize_pty(desired.0, desired.1);
+                                }
+                            }
+                        }
+                    }
                     if let Some(run) = run_ui.as_mut() {
                         run.output_changed = false;
                     }
@@ -4350,6 +4732,33 @@ impl FileManagerApp {
         });
         self.reader_has_focus = reader_editor_focus;
         self.run_input_has_focus = run_input_focus;
+        self.use_pty = use_pty_local;
+        if let Some((target, line_no)) = location_click {
+            // Clickable compile-error location: same file as the
+            // open reader switches to edit mode with the cursor at
+            // the line start; any other file goes through the
+            // normal open dispatch (dirty guards apply).
+            let current = reader_path(&state).to_path_buf();
+            let same_file = absolutize(&target) == absolutize(&current)
+                || matches!(
+                    (
+                        std::fs::canonicalize(&target),
+                        std::fs::canonicalize(&current)
+                    ),
+                    (Ok(a), Ok(b)) if a == b
+                );
+            if same_file {
+                if let ReaderState::Text {
+                    buffer, editing, ..
+                } = &mut state
+                {
+                    *editing = true;
+                    place_editor_cursor(ctx, buffer, line_no);
+                }
+            } else {
+                self.open_file_path(&target);
+            }
+        }
         if run_clicked {
             // Run was clicked in the toolbar; the actual start happens
             // here (outside the window closure) so it can use `self`
@@ -4417,7 +4826,32 @@ impl FileManagerApp {
                                 self.show_missing_tools = true;
                             }
                             Some(plan) => {
-                                match crate::runner::start(&plan, &absolutize(&path)) {
+                                let absolutized = absolutize(&path);
+                                // Compile errors resolve against
+                                // the first step's cwd (the Cargo
+                                // root for cargo plans), falling
+                                // back to the file's parent dir.
+                                let run_cwd = plan
+                                    .steps
+                                    .first()
+                                    .map(|step| step.cwd.clone())
+                                    .filter(|cwd| !cwd.as_os_str().is_empty())
+                                    .unwrap_or_else(|| {
+                                        absolutized
+                                            .parent()
+                                            .map(|p| p.to_path_buf())
+                                            .unwrap_or_else(|| PathBuf::from("."))
+                                    });
+                                // Start size 120x32; the output
+                                // panel's bucket resize corrects
+                                // it to the measured rect next frame.
+                                let (cols, rows) = (120u16, 32u16);
+                                let start_result = if self.use_pty {
+                                    crate::runner::start_pty(&plan, &absolutized, cols, rows)
+                                } else {
+                                    crate::runner::start(&plan, &absolutized)
+                                };
+                                match start_result {
                                     Ok(handle) => {
                                         stop_run_ui(&mut run_ui);
                                         run_ui = Some(RunUiState {
@@ -4429,11 +4863,19 @@ impl FileManagerApp {
                                             output_changed: false,
                                             input_draft: String::new(),
                                             stdin_closed: false,
+                                            run_used_pty: self.use_pty,
+                                            run_cwd,
+                                            pty_size: (cols, rows),
                                         });
                                     }
                                     Err(err) => {
                                         stop_run_ui(&mut run_ui);
-                                        run_ui = Some(failed_run_ui(&format_run_start_error(&err)));
+                                        let mut failed =
+                                            failed_run_ui(&format_run_start_error(&err));
+                                        failed.run_used_pty = self.use_pty;
+                                        failed.run_cwd = run_cwd;
+                                        failed.pty_size = (cols, rows);
+                                        run_ui = Some(failed);
                                     }
                                 }
                                 ctx.request_repaint();
@@ -4547,6 +4989,7 @@ impl FileManagerApp {
                 if self.quit_after_reader_confirm {
                     self.quit_after_reader_confirm = false;
                     self.pending_reader_request = None;
+                    self.stop_shell();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
@@ -4609,6 +5052,7 @@ impl FileManagerApp {
                             // on failure below we stay open instead.
                             if self.quit_after_reader_confirm {
                                 self.quit_after_reader_confirm = false;
+                                self.stop_shell();
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                             return;
@@ -4628,6 +5072,7 @@ impl FileManagerApp {
                     self.pending_reader_request = None;
                     if self.quit_after_reader_confirm {
                         self.quit_after_reader_confirm = false;
+                        self.stop_shell();
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     return;
@@ -4814,6 +5259,19 @@ impl eframe::App for FileManagerApp {
         egui::TopBottomPanel::bottom("statusbar").show(ctx, |ui| {
             self.show_status_bar(ui);
         });
+
+        // Terminal panel before the Git panel, so Git stacks above
+        // it (first panel added is outermost/closest to the edge):
+        // status bar, then Terminal, then Git.
+        if self.shell_panel_open {
+            egui::TopBottomPanel::bottom("shell-panel")
+                .resizable(true)
+                .default_height(220.0)
+                .min_height(80.0)
+                .show(ctx, |ui| {
+                    self.show_shell_panel(ui);
+                });
+        }
 
         if self.git_panel_open && self.repo_info.is_some() {
             egui::TopBottomPanel::bottom("git-panel")
@@ -6631,6 +7089,249 @@ fn stop_run_ui(run: &mut Option<RunUiState>) {
     }
 }
 
+/// Stop the shell behind `shell` (if any) and drop the whole
+/// session (see [`stop_run_ui`]).
+fn stop_shell_ui(shell: &mut Option<ShellUiState>) {
+    if let Some(state) = shell.take() {
+        if let Some(handle) = state.run.handle.as_ref() {
+            handle.stop();
+        }
+    }
+}
+
+/// Remove ANSI escape sequences from `s` for display: CSI
+/// (`ESC [ …` final byte `@`–`~`), OSC (`ESC ] …` terminated by
+/// BEL or ST `ESC \`), and single-char escapes (`ESC` + one byte
+/// in `@`–`_`); an incomplete trailing escape is dropped. Other
+/// text (including unicode) passes through untouched. Applied at
+/// render time only — stored lines keep their raw text.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            None => break, // trailing lone ESC: dropped
+            Some('[') => {
+                chars.next();
+                for e in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&e) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                let mut prev_esc = false;
+                for e in chars.by_ref() {
+                    if e == '\u{7}' || (prev_esc && e == '\\') {
+                        break;
+                    }
+                    prev_esc = e == '\u{1b}';
+                }
+            }
+            Some(&n) if ('\u{40}'..='\u{5f}').contains(&n) => {
+                chars.next();
+            }
+            Some(_) => {
+                // ESC before a non-escape byte: drop only the ESC.
+            }
+        }
+    }
+    out
+}
+
+/// Source extensions a `path:line` reference may point at (see
+/// [`parse_location_ref`]).
+const SOURCE_EXTENSIONS: &[&str] = &[
+    "rs", "c", "cc", "cpp", "h", "hpp", "py", "js", "ts", "go", "java", "sh", "rb", "pl", "php",
+    "lua",
+];
+
+/// Resolve `path` against `cwd` (when relative) and normalize away
+/// `.` components, without touching the filesystem.
+fn resolve_source_path(path: &str, cwd: &Path) -> PathBuf {
+    let raw = Path::new(path);
+    let joined = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        cwd.join(raw)
+    };
+    let mut out = PathBuf::new();
+    for comp in joined.components() {
+        use std::path::Component;
+        match comp {
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
+/// Parse a clickable `path:line` reference out of one output line.
+/// Supports gcc/rustc style `path:line[:col]` anywhere in the line
+/// (the path is the whitespace-delimited token before the first
+/// `:<digits>` whose extension is a known source extension or
+/// which contains `/`, trimmed of leading `-->`/quotes) and
+/// Python's `File "<path>", line <N>`. Relative paths resolve
+/// against `cwd`. Returns `(absolute-ish path, 1-based line)` only
+/// when the resolved path exists, so ordinary program output
+/// (`time 12:30`, prose) never becomes a false link.
+fn parse_location_ref(line: &str, cwd: &Path) -> Option<(PathBuf, usize)> {
+    // Python traceback style: File "<path>", line <N>
+    if let Some(start) = line.find("File \"") {
+        let rest = &line[start + "File \"".len()..];
+        if let Some(end) = rest.find('"') {
+            let path_part = &rest[..end];
+            let after = &rest[end + 1..];
+            if let Some(line_at) = after.find(", line ") {
+                let digits: String = after[line_at + ", line ".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(n) = digits.parse::<usize>() {
+                    if n > 0 {
+                        let resolved = resolve_source_path(path_part, cwd);
+                        if resolved.exists() {
+                            return Some((resolved, n));
+                        }
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    // gcc/rustc style: scan each `:<digits>` left to right.
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if let Ok(n) = line[i + 1..j].parse::<usize>() {
+                if n > 0 {
+                    let prefix = &line[..i];
+                    let token = prefix.split_whitespace().last().unwrap_or("");
+                    let token = token.trim_start_matches(['-', '>', '"', '\'', '(']);
+                    let token = token.trim_end_matches(['"', '\'', ')', ',']);
+                    let ext_ok = Path::new(token)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            SOURCE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str())
+                        });
+                    if ext_ok || token.contains('/') {
+                        let resolved = resolve_source_path(token, cwd);
+                        if resolved.exists() {
+                            return Some((resolved, n));
+                        }
+                    }
+                }
+            }
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Byte offset of the start of 1-based `line` in `text` (one past
+/// the previous `\n`), clamped to `text.len()` — the position is a
+/// char boundary by construction.
+fn line_byte_offset(text: &str, line: usize) -> usize {
+    if line <= 1 {
+        return 0;
+    }
+    let mut seen = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            seen += 1;
+            if seen == line - 1 {
+                return (idx + ch.len_utf8()).min(text.len());
+            }
+        }
+    }
+    text.len()
+}
+
+/// Char offset (egui `CCursor` units are chars, not bytes) of the
+/// start of 1-based `line` in `text`.
+fn line_char_offset(text: &str, line: usize) -> usize {
+    let byte = line_byte_offset(text, line);
+    text[..byte].chars().count()
+}
+
+/// Place the Text reader editor's cursor at the start of 1-based
+/// `line` of `buffer` and focus the editor. The editor is drawn
+/// with the stable [`READER_EDITOR_ID`], so storing the state now
+/// (after this frame's editor was drawn) takes effect next frame.
+fn place_editor_cursor(ctx: &egui::Context, buffer: &str, line: usize) {
+    use egui::text::{CCursor, CCursorRange};
+    let id = egui::Id::new(READER_EDITOR_ID);
+    let idx = line_char_offset(buffer, line);
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(CCursorRange::two(
+        CCursor::new(idx),
+        CCursor::new(idx),
+    )));
+    egui::TextEdit::store_state(ctx, id, state);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// PTY size for a panel of `width`×`height` px with monospace
+/// cells of `char_w`×`line_h` px, clamped to at least 10×5 (and
+/// sane maxima). Pure; non-positive cell sizes fall back to
+/// 8×16 px so the result is always usable.
+fn pty_size_for_area(width: f32, height: f32, char_w: f32, line_h: f32) -> (u16, u16) {
+    let cw = if char_w > 0.0 { char_w } else { 8.0 };
+    let lh = if line_h > 0.0 { line_h } else { 16.0 };
+    let cols = (width / cw).floor();
+    let rows = (height / lh).floor();
+    let cols = cols.clamp(10.0, 500.0) as u16;
+    let rows = rows.clamp(5.0, 200.0) as u16;
+    (cols, rows)
+}
+
+/// Measure the current monospace cell: (char width, line height)
+/// in px. Char width is measured from a 10-`M` layout job (falls
+/// back to 0.6× font size when the job has no width); line height
+/// is the monospace text-style height.
+fn mono_char_size(ui: &egui::Ui) -> (f32, f32) {
+    let font_id = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Monospace)
+        .cloned()
+        .unwrap_or_else(|| egui::FontId::monospace(14.0));
+    let font_size = font_id.size;
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        "MMMMMMMMMM",
+        0.0,
+        egui::TextFormat {
+            font_id: font_id.clone(),
+            ..Default::default()
+        },
+    );
+    let galley = ui.fonts_mut(|f| f.layout_job(job));
+    let measured = galley.rect.width() / 10.0;
+    let char_w = if measured > 0.0 {
+        measured
+    } else {
+        font_size * 0.6
+    };
+    (char_w, ui.text_style_height(&egui::TextStyle::Monospace))
+}
+
 /// Status label text for a `Finished(code)` event.
 fn finished_status_text(code: Option<i32>) -> String {
     match code {
@@ -6670,6 +7371,9 @@ fn failed_run_ui(message: &str) -> RunUiState {
         output_changed: true,
         input_draft: String::new(),
         stdin_closed: true,
+        run_used_pty: false,
+        run_cwd: PathBuf::from("."),
+        pty_size: (120, 32),
     }
 }
 
@@ -6691,6 +7395,12 @@ fn stdin_submit_allowed(running: bool, stdin_closed: bool) -> bool {
 /// can simply press Enter again. Returns whether the draft was
 /// sent. No-op (no line, draft kept) when not allowed.
 fn submit_stdin_draft(state: &mut RunUiState) -> bool {
+    submit_stdin_draft_echo(state, ">")
+}
+
+/// [`submit_stdin_draft`] with a custom echo prefix: the run panel
+/// echoes `> …`, the shell panel echoes `[in] …`.
+fn submit_stdin_draft_echo(state: &mut RunUiState, echo_prefix: &str) -> bool {
     if !stdin_submit_allowed(state.running, state.stdin_closed) {
         return false;
     }
@@ -6703,7 +7413,7 @@ fn submit_stdin_draft(state: &mut RunUiState) -> bool {
             let draft = std::mem::take(&mut state.input_draft);
             push_output_line(
                 &mut state.lines,
-                (RunLineKind::InputEcho, format!("> {draft}")),
+                (RunLineKind::InputEcho, format!("{echo_prefix} {draft}")),
             );
             state.output_changed = true;
             true
@@ -10160,6 +10870,9 @@ mod tests {
             output_changed: false,
             input_draft: "halo".to_string(),
             stdin_closed: false,
+            run_used_pty: false,
+            run_cwd: PathBuf::from("."),
+            pty_size: (120, 32),
         };
         assert!(!submit_stdin_draft(&mut state));
         assert_eq!(state.input_draft, "halo");
@@ -10186,6 +10899,102 @@ mod tests {
         close_run_stdin(&mut state);
         assert!(!state.stdin_closed);
         assert_eq!(state.lines.len(), line_count);
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_escapes() {
+        assert_eq!(strip_ansi("\u{1b}[1;31mred\u{1b}[0m plain"), "red plain");
+        assert_eq!(strip_ansi("\u{1b}[38;5;196mX\u{1b}[m"), "X");
+        // OSC hyperlink terminated by BEL, and by ST (ESC \).
+        assert_eq!(
+            strip_ansi("\u{1b}]8;;http://example.com\u{7}link\u{1b}]8;;\u{7}"),
+            "link"
+        );
+        assert_eq!(strip_ansi("\u{1b}]0;title\u{1b}\\after"), "after");
+        assert_eq!(strip_ansi("plain text"), "plain text");
+        assert_eq!(strip_ansi("héllo→world"), "héllo→world");
+        // Incomplete trailing escapes dropped safely.
+        assert_eq!(strip_ansi("abc\u{1b}"), "abc");
+        assert_eq!(strip_ansi("abc\u{1b}[31"), "abc");
+        assert_eq!(strip_ansi(""), "");
+        // Single-char escape (ESC + byte in @-_).
+        assert_eq!(strip_ansi("a\u{1b}Mb"), "ab");
+    }
+
+    fn location_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-loc-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("src")).expect("temp loc dir");
+        std::fs::write(dir.join("src").join("main.rs"), b"fn main(){}").unwrap();
+        std::fs::write(dir.join("main.c"), b"int main(void){return 0;}").unwrap();
+        std::fs::write(dir.join("script.py"), b"raise SystemExit(1)\n").unwrap();
+        dir
+    }
+
+    #[test]
+    fn parse_location_ref_rustc_gcc_python_and_false_positives() {
+        let dir = location_test_dir("cases");
+        // rustc `-->` line:col style, relative to cwd.
+        assert_eq!(
+            parse_location_ref("  --> src/main.rs:12:5", &dir),
+            Some((dir.join("src/main.rs"), 12))
+        );
+        // gcc `path:line:col: error:` style.
+        assert_eq!(
+            parse_location_ref("main.c:42:10: error: boom", &dir),
+            Some((dir.join("main.c"), 42))
+        );
+        // Line-only variant (no column).
+        assert_eq!(
+            parse_location_ref("src/main.rs:12", &dir),
+            Some((dir.join("src/main.rs"), 12))
+        );
+        // Python traceback style, relative and absolute paths.
+        assert_eq!(
+            parse_location_ref("  File \"script.py\", line 7, in <module>", &dir),
+            Some((dir.join("script.py"), 7))
+        );
+        let abs_py = dir.join("script.py");
+        assert_eq!(
+            parse_location_ref(&format!("  File \"{}\", line 3", abs_py.display()), &dir),
+            Some((abs_py, 3))
+        );
+        // No source extension / no path: ordinary output stays unlinked.
+        assert_eq!(parse_location_ref("hello 12:30", &dir), None);
+        assert_eq!(parse_location_ref("time 12:30 done", &dir), None);
+        assert_eq!(parse_location_ref("just some output", &dir), None);
+        // Known extension but the file does not exist: not clickable.
+        assert_eq!(parse_location_ref("nope.rs:9:1", &dir), None);
+        assert_eq!(parse_location_ref("missing/main.rs:9", &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn line_offsets_are_byte_and_char_based() {
+        let text = "ab\ncdé\nx";
+        assert_eq!(line_byte_offset(text, 1), 0);
+        assert_eq!(line_char_offset(text, 1), 0);
+        assert_eq!(line_byte_offset(text, 2), 3);
+        assert_eq!(line_char_offset(text, 2), 3);
+        // é is 2 bytes: line 3 starts at byte 8, char 7.
+        assert_eq!(line_byte_offset(text, 3), 8);
+        assert_eq!(line_char_offset(text, 3), 7);
+        assert_eq!(line_byte_offset(text, 99), text.len());
+        assert_eq!(line_byte_offset("", 4), 0);
+    }
+
+    #[test]
+    fn pty_size_for_area_clamps() {
+        assert_eq!(pty_size_for_area(800.0, 400.0, 8.0, 16.0), (100, 25));
+        assert_eq!(pty_size_for_area(10.0, 10.0, 8.0, 16.0), (10, 5));
+        assert_eq!(pty_size_for_area(80.0, 80.0, 0.0, 0.0), (10, 5));
+        assert_eq!(pty_size_for_area(0.0, 0.0, 8.0, 16.0), (10, 5));
     }
 
     #[test]
