@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +21,10 @@ pub enum SearchBatch {
 const BATCH_SIZE: usize = 256;
 const CANCEL_CHECK_EVERY: usize = 1024;
 const PRUNED_AT_ROOT: [&str; 4] = ["proc", "sys", "dev", "run"];
+
+/// Monotonic counter for index-cache temp file names (mirrors the
+/// `TEMP_COUNTER` pattern in `csv_model::create_temp_file`).
+static INDEX_TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 /// Pure pruning predicate: when the walk root is `/`, the top-level
 /// system directories `/proc`, `/sys`, `/dev` and `/run` are pruned.
@@ -271,13 +275,52 @@ fn read_index_cache(cache_path: &Path) -> Option<Vec<PathBuf>> {
     }
 }
 
+/// Create a fresh temp file for the index cache in `dir` (or the
+/// current directory when `dir` is `None`), using `create_new(true)`
+/// so an existing file is never truncated, and retrying with the next
+/// counter value on `AlreadyExists` — bounded to 16 attempts, mirroring
+/// `csv_model::create_temp_file`. On success the caller owns the
+/// returned path (and must clean it up on failure); on error no temp
+/// file was created by this call, so nothing must be removed.
+fn create_index_temp_file(dir: Option<&Path>) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let counter = INDEX_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            ".filename-index-v1.txt.tmp-{}-{counter}",
+            std::process::id()
+        );
+        let tmp_path = match dir {
+            Some(d) => d.join(&tmp_name),
+            None => PathBuf::from(&tmp_name),
+        };
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.expect("at least one attempt ran"))
+}
+
 /// Write `paths` to the cache atomically: write a temp file in the
 /// same directory, then rename over `cache_path` (creating parent
-/// directories first). Paths whose lossy string contains `\n` are
-/// skipped — they would corrupt the one-path-per-line format; such
-/// files remain findable via live search. On any failure the temp
-/// file is removed and `Err` returned; callers proceed with the
-/// in-memory list anyway, so a write failure never breaks search.
+/// directories first). Paths that cannot round-trip exactly through
+/// the one-path-per-line format are skipped: those whose string
+/// contains `\n` (would corrupt the line format), those ending with
+/// `\r` (stripped on read by `BufRead::lines`), and those that are not
+/// valid UTF-8 (`path.to_str()` is `None` — a lossy write would store a
+/// mangled U+FFFD name that does not exist on disk). Such files remain
+/// findable via live search, which returns the exact `OsStr` path.
+/// On any failure the temp file created by this call is removed and
+/// `Err` returned; callers proceed with the in-memory list anyway, so
+/// a write failure never breaks search.
 fn write_index_cache(cache_path: &Path, paths: &[PathBuf]) -> std::io::Result<()> {
     if let Some(parent) = cache_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -285,21 +328,14 @@ fn write_index_cache(cache_path: &Path, paths: &[PathBuf]) -> std::io::Result<()
         }
     }
     let dir = cache_path.parent().filter(|p| !p.as_os_str().is_empty());
-    let unique = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_name = format!(".filename-index-v1.txt.tmp-{}-{unique}", std::process::id());
-    let tmp_path = match dir {
-        Some(d) => d.join(&tmp_name),
-        None => PathBuf::from(&tmp_name),
-    };
+    let (tmp_path, file) = create_index_temp_file(dir)?;
     let result = (|| {
-        let file = std::fs::File::create(&tmp_path)?;
         let mut writer = BufWriter::new(file);
         for path in paths {
-            let text = path.to_string_lossy();
-            if text.contains('\n') {
+            let Some(text) = path.to_str() else {
+                continue;
+            };
+            if text.contains('\n') || text.ends_with('\r') {
                 continue;
             }
             writeln!(writer, "{text}")?;
@@ -367,9 +403,12 @@ fn build_index(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<PathBuf>> {
 
 /// Search using the persistent filename-index cache at `cache_path`.
 ///
-/// Cache format: one path per line, UTF-8 lossy, no header. Paths
-/// containing `\n` are skipped when the cache is written (they remain
-/// findable via live [`start_search`]).
+/// Cache format: one valid-UTF-8 path per line, no header. Paths
+/// that cannot round-trip exactly through the line format are skipped
+/// when the cache is written: paths containing `\n`, paths ending
+/// with `\r`, and non-UTF-8 paths (`to_str()` is `None`). Such files
+/// remain findable via live [`start_search`], which returns the exact
+/// `OsStr` path.
 ///
 /// Flow: an empty/whitespace query sends `Done { truncated: false }`
 /// immediately with no I/O (mirroring live search). If the cache file
@@ -807,5 +846,68 @@ mod tests {
             hits.len() < 20,
             "preset-cancelled should not deliver all hits: {hits:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_indexed_skips_non_utf8_paths_in_cache_but_live_search_finds_them() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = temp_dir("indexed-nonutf8-root");
+        let cache_dir = temp_dir("indexed-nonutf8-cache");
+        let cache_path = cache_dir.join("folder/filename-index-v1.txt");
+
+        // Real filename with an invalid-UTF-8 byte (0xFF).
+        let bad_name = std::ffi::OsString::from_vec(b"bad-\xff.txt".to_vec());
+        let bad_path = dir.join(&bad_name);
+        fs::write(&bad_path, b"x").unwrap();
+        assert!(bad_path.to_str().is_none(), "fixture must be non-UTF-8");
+        // A normal UTF-8 match keeps the cache non-empty on reuse.
+        let keeper = dir.join("bad-keeper.txt");
+        fs::write(&keeper, b"x").unwrap();
+
+        // First call builds the cache (and searches the in-memory list,
+        // which still holds the exact non-UTF-8 path).
+        let (hits, truncated) =
+            collect_indexed(&cache_path, &dir, "bad", Arc::new(AtomicBool::new(false)));
+        assert!(!truncated);
+        assert!(hits.iter().any(|h| h.path == bad_path), "{hits:?}");
+        assert!(hits.iter().any(|h| h.path == keeper), "{hits:?}");
+
+        // The cache must not contain the lossily mangled (U+FFFD) name.
+        let cache_text = fs::read_to_string(&cache_path).unwrap();
+        assert!(
+            !cache_text.contains('\u{FFFD}'),
+            "cache contains mangled non-UTF-8 path: {cache_text:?}"
+        );
+        assert!(cache_text.contains("bad-keeper.txt"), "{cache_text:?}");
+
+        // Reuse: the mangled path must not be served as a (nonexistent)
+        // hit, and the skipped exact path is absent from cache results;
+        // the keeper is still found via the cache.
+        let (hits, truncated) =
+            collect_indexed(&cache_path, &dir, "bad", Arc::new(AtomicBool::new(false)));
+        assert!(!truncated);
+        let mangled = dir.join("bad-\u{FFFD}.txt");
+        assert!(
+            !hits.iter().any(|h| h.path == mangled),
+            "cache served mangled path: {hits:?}"
+        );
+        assert!(
+            !hits.iter().any(|h| h.path == bad_path),
+            "skipped non-UTF-8 path must not come from cache: {hits:?}"
+        );
+        assert!(hits.iter().any(|h| h.path == keeper), "{hits:?}");
+
+        // Live search (existing start_search via collect) still returns
+        // the exact OsStr path for the non-UTF-8 file.
+        let live_hits = collect(dir.clone(), "bad", Arc::new(AtomicBool::new(false)));
+        assert!(
+            live_hits.iter().any(|h| h.path == bad_path),
+            "live search must find exact non-UTF-8 path: {live_hits:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
     }
 }
