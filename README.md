@@ -77,7 +77,9 @@ Opening a big file should not hang the window. Text view renders only the
 lines on screen and previews at most 2 MiB. Syntax highlighting turns off
 above 256 KiB so typing stays responsive. Spreadsheet grids build only
 the cells inside the viewport, so a 100,000 row by 200 column CSV scrolls
-like a small one. PDF pages render on a background thread, cache the last
+like a small one. Column widths are sampled from the content when a sheet
+opens and grow as cells grow, numbers and dates align right, and booleans
+center. PDF pages render on a background thread, cache the last
 few pages, and prefetch the next one. DOCX view draws paragraphs as
 grouped text jobs instead of one widget per paragraph.
 
@@ -88,8 +90,10 @@ system and compiles or runs the file in its own folder: Rust (single file
 with rustc, or cargo run inside a Cargo project), C and C++ with
 cc/gcc/clang or c++/g++/clang++, Go, Java single-file programs, Python,
 Node.js, TypeScript through tsx, bash, Ruby, Perl, PHP, and Lua. Output
-streams into a panel under the editor with a Stop button. There is no
-stdin support yet.
+streams into a panel under the editor with a Stop button. Programs that
+read input get a line field in that panel: type, press Enter, and the line
+goes to the program. The EOF button closes its input. This is piped line
+input, so programs that need a real terminal will not run interactively.
 
 If the toolchain is missing, Run opens a dialog instead of failing
 silently. Each missing tool lists the Arch install command with a copy
