@@ -48,11 +48,74 @@ fn is_pruned(root: &Path, path: &Path) -> bool {
         .is_some_and(|name| PRUNED_AT_ROOT.contains(&name))
 }
 
+/// Allocation-free ASCII-case-insensitive substring test on raw bytes:
+/// `needle_lower` must already be lowercased ONCE per search by the
+/// caller; haystack bytes are compared with `eq_ignore_ascii_case`
+/// (only ASCII `A-Z` folds, all other bytes compare exact), so no
+/// per-entry `String` is allocated on this path.
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle_lower.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle_lower)
+            .all(|(h, n)| h.eq_ignore_ascii_case(n))
+    })
+}
+
+/// Whether `haystack` contains `needle_lower` (already Unicode-
+/// lowercased once per search) under the search matching rules.
+///
+/// Fast path (unix): byte-wise ASCII folding via [`contains_ascii_ci`]
+/// over the raw `OsStr` bytes — allocation-free. Unicode case folding
+/// is intentionally unsupported on this path (non-ASCII bytes compare
+/// exact), EXCEPT for the documented slow-path fallback: when both
+/// the needle and this haystack contain non-ASCII bytes, fall back to
+/// the historical lossy Unicode-lowercase compare for this entry only
+/// (allocates only then), preserving e.g. `Ä`↔`ä` matching.
+///
+/// Non-unix fallback: the old lossy-lowercase compare for every entry
+/// (this app is Linux-first; non-unix keeps compiling via `cfg`).
+fn haystack_matches(
+    haystack: &std::ffi::OsStr,
+    needle_lower: &str,
+    needle_has_non_ascii: bool,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = haystack.as_bytes();
+        if needle_has_non_ascii && bytes.iter().any(|&b| b >= 0x80) {
+            return haystack
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(needle_lower);
+        }
+        contains_ascii_ci(bytes, needle_lower.as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = needle_has_non_ascii;
+        // Non-unix fallback: lossy Unicode-lowercase compare (allocates).
+        haystack
+            .to_string_lossy()
+            .to_lowercase()
+            .contains(needle_lower)
+    }
+}
+
 /// Starts a whole-tree filename search on a background thread.
 ///
 /// Matching is case-insensitive: a query containing `/` is matched
 /// against the full lowercase path, otherwise against the lowercase
-/// file name only. An empty/whitespace query sends
+/// file name only (ASCII folding is allocation-free per entry; see
+/// [`haystack_matches`] for the documented non-ASCII slow path). An
+/// empty/whitespace query sends
 /// `Done { truncated: false }` immediately without walking. Symlinks
 /// are not followed, hidden files are included, entry errors
 /// (permissions etc.) are skipped silently, and top-level system
@@ -94,6 +157,7 @@ pub fn start_search_filtered(
         }
 
         let match_full_path = needle.contains('/');
+        let needle_has_non_ascii = !needle.is_ascii();
         let prune_root = root.clone();
         let walk = jwalk::WalkDir::new(&root)
             .skip_hidden(false)
@@ -122,13 +186,9 @@ pub fn start_search_filtered(
 
             let path = entry.path();
             let matched = if match_full_path {
-                path.to_string_lossy().to_lowercase().contains(&needle)
+                haystack_matches(path.as_os_str(), &needle, needle_has_non_ascii)
             } else {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(&needle)
+                haystack_matches(entry.file_name(), &needle, needle_has_non_ascii)
             };
             if !matched {
                 continue;
@@ -293,6 +353,7 @@ fn search_paths_with_include(
         return (Vec::new(), false);
     }
     let match_full_path = needle.contains('/');
+    let needle_has_non_ascii = !needle.is_ascii();
     let mut hits: Vec<SearchHit> = Vec::new();
     let mut checked = 0usize;
     for path in paths {
@@ -301,10 +362,10 @@ fn search_paths_with_include(
             return (hits, false);
         }
         let matched = if match_full_path {
-            path.to_string_lossy().to_lowercase().contains(&needle)
+            haystack_matches(path.as_os_str(), &needle, needle_has_non_ascii)
         } else {
             path.file_name()
-                .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&needle))
+                .is_some_and(|name| haystack_matches(name, &needle, needle_has_non_ascii))
         };
         if !matched {
             continue;
@@ -520,7 +581,15 @@ pub fn search_indexed(
 /// [`HitFilter`]): the filter is applied while searching the cached
 /// path list, so filtered-out matches do not count toward
 /// [`MAX_RESULTS`] and never trigger `truncated`. The cache itself
-/// always stores the unfiltered path list.
+/// always stores the unfiltered path list. Additionally, each matched
+/// hit is existence-validated with `symlink_metadata` inside the
+/// include-predicate chain (before the cap is counted in
+/// `search_paths_with_include`): a hit whose path no longer exists
+/// (deleted since indexing) is dropped — neither emitted, counted
+/// toward [`MAX_RESULTS`], nor triggering `truncated`. This check
+/// lives only in this indexed layer; the pure [`search_paths`] fn
+/// keeps its original semantics for synthetic/test paths. Live
+/// search is unaffected (the walker yields real entries).
 pub fn search_indexed_filtered(
     cache_path: &Path,
     walk_root: &Path,
@@ -559,12 +628,25 @@ pub fn search_indexed_filtered(
             }
         };
 
+        // Existence validation chained ahead of the caller's filter:
+        // `search_paths_with_include` runs the include predicate
+        // BEFORE cap counting / truncation, so deleted hits never
+        // consume cap. Pure `search_paths` is left untouched.
+        let existence_filter: HitFilter = Arc::new(move |path: &Path, is_dir: bool| {
+            if std::fs::symlink_metadata(path).is_err() {
+                return false;
+            }
+            match &include_filter {
+                Some(filter) => filter(path, is_dir),
+                None => true,
+            }
+        });
         let (hits, truncated) = search_paths_with_include(
             &paths,
             &query,
             MAX_RESULTS,
             &cancel,
-            include_filter.as_ref(),
+            Some(&existence_filter),
         );
         send_hits(&tx, hits, truncated);
     });
@@ -851,36 +933,88 @@ mod tests {
     }
 
     #[test]
-    fn search_indexed_reuses_cache_for_deleted_source() {
+    fn search_indexed_drops_deleted_source_hit_on_cache_reuse() {
+        // Supersedes the former `..._reuses_cache_for_deleted_source`
+        // expectation: a cache hit for a since-deleted file must be
+        // dropped (existence validated), not served as a nonexistent hit.
         let dir = temp_dir("indexed-reuse-root");
         let cache_dir = temp_dir("indexed-reuse-cache");
         let cache_path = cache_dir.join("folder/filename-index-v2.txt");
         let victim = dir.join("victim-report.txt");
+        let keeper = dir.join("keeper-report.txt");
         fs::write(&victim, b"x").unwrap();
-        fs::write(dir.join("keeper.txt"), b"x").unwrap();
+        fs::write(&keeper, b"x").unwrap();
 
         let (hits, _) = collect_indexed(
             &cache_path,
             &dir,
-            "victim",
+            "report",
             Arc::new(AtomicBool::new(false)),
         );
-        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits.len(), 2, "{hits:?}");
         assert!(cache_path.exists());
 
         fs::remove_file(&victim).unwrap();
-        // A live walk would now miss the deleted file; the cache must hit.
+        // Cache still serves the surviving file; the deleted hit is
+        // dropped instead of being emitted.
         let (hits, truncated) = collect_indexed(
             &cache_path,
             &dir,
-            "victim",
+            "report",
             Arc::new(AtomicBool::new(false)),
         );
         assert!(!truncated);
         assert_eq!(hits.len(), 1, "{hits:?}");
-        assert_eq!(hits[0].path, victim);
+        assert_eq!(hits[0].path, keeper);
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn contains_ascii_ci_folds_ascii_only() {
+        assert!(contains_ascii_ci(b"Hello.TXT", b"hello"));
+        assert!(contains_ascii_ci(b"Hello.TXT", b"lo.t"));
+        assert!(contains_ascii_ci(b"", b""));
+        assert!(!contains_ascii_ci(b"Hello.TXT", b"xyz"));
+        assert!(!contains_ascii_ci(b"hi", b"hello"));
+        // Non-ASCII bytes compare exact on the fast path (no folding).
+        assert!(contains_ascii_ci(
+            "Änderung".as_bytes(),
+            "nderung".as_bytes()
+        ));
+        assert!(!contains_ascii_ci(
+            "Änderung".as_bytes(),
+            "änderung".as_bytes()
+        ));
+    }
+
+    #[test]
+    fn search_paths_unicode_fallback_matches_uppercase_umlaut() {
+        // ASCII fast path cannot fold Ä<->ä; the documented slow path
+        // (both haystack and needle non-ASCII) must preserve the old
+        // full-Unicode-lowercase matching for this entry.
+        let paths = vec![
+            PathBuf::from("/tmp/x/Änderung.txt"),
+            PathBuf::from("/tmp/x/other.bin"),
+        ];
+        for q in ["änderung", "ÄNDERUNG"] {
+            let (hits, truncated) = search_paths(&paths, q, 5000, &AtomicBool::new(false));
+            assert!(!truncated, "query {q:?}");
+            assert_eq!(hits.len(), 1, "query {q:?}: {hits:?}");
+            assert!(hits[0].path.ends_with("Änderung.txt"), "{hits:?}");
+        }
+    }
+
+    #[test]
+    fn live_search_unicode_fallback_matches_uppercase_umlaut() {
+        let dir = temp_dir("unicode-live");
+        fs::write(dir.join("Änderung.txt"), b"x").unwrap();
+        fs::write(dir.join("other.bin"), b"x").unwrap();
+
+        let hits = collect(dir.clone(), "änderung", Arc::new(AtomicBool::new(false)));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("Änderung.txt"));
     }
 
     #[test]
