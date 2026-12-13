@@ -95,8 +95,13 @@ cc/gcc/clang or c++/g++/clang++, Go, Java single-file programs, Python,
 Node.js, TypeScript through tsx, bash, Ruby, Perl, PHP, and Lua. Output
 streams into a panel under the editor with a Stop button. Programs that
 read input get a line field in that panel: type, press Enter, and the line
-goes to the program. The EOF button closes its input. This is piped line
-input, so programs that need a real terminal will not run interactively.
+goes to the program. The EOF button closes its input. Runs use a
+pseudo-terminal by default (toggle it off for a plain pipe), so programs
+that check for a terminal see one, and Stop kills the whole process
+group. Click the output area to capture the keyboard: keystrokes,
+Ctrl+C, and arrow keys go straight to the program until you click
+outside. The Terminal button in the toolbar opens a shell in the current
+folder with the same input and capture behavior.
 
 If the toolchain is missing, Run opens a dialog instead of failing
 silently. Each missing tool lists the Arch install command with a copy
@@ -148,6 +153,15 @@ gitGraph
   commit id: "office ribbon"
   commit id: "markdown + mermaid"
 ```
+
+## Git panel
+
+When the current folder is inside a Git repository, a Git button appears
+in the toolbar. The panel lists working tree changes with staged marks,
+shows the diff for the selected file, and lists recent commits. Files can
+be staged and unstaged per entry, and staged changes can be committed
+from the panel message field. Global search can also respect the repo's
+`.gitignore` with the checkbox next to the search field.
 
 ## Build
 
