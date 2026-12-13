@@ -232,7 +232,10 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         };
         #[cfg(not(unix))]
         let kind = "fifo/socket/device";
-        Err(format!("skipping special file {} ({kind})", src.display()))
+        Err(format!(
+            "cannot copy special file {} ({kind})",
+            src.display()
+        ))
     }
 }
 
@@ -656,7 +659,7 @@ mod tests {
         let dst_fifo = dir.join("fifo-dst");
         let err = copy_recursive(&fifo, &dst_fifo).unwrap_err();
         assert!(
-            err.contains("special") && err.contains("fifo") && err.contains("pipe"),
+            err.contains("cannot copy") && err.contains("fifo") && err.contains("pipe"),
             "error should name the special FIFO: {err}"
         );
         assert!(fs::symlink_metadata(&dst_fifo).is_err());
@@ -665,7 +668,7 @@ mod tests {
         let dst = dir.join("dst");
         let err = copy_entry(&src, &dst).unwrap_err();
         assert!(
-            err.contains("special") && err.contains("fifo"),
+            err.contains("cannot copy") && err.contains("fifo"),
             "error should name the special FIFO: {err}"
         );
         // copy_entry removes the partially-copied destination, source intact.
