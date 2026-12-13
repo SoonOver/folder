@@ -1,12 +1,6 @@
 # Folder
 
-```
-  +------------+
-  |  folder    +-----------------+
-  |  .txt  .rs   .pdf            |
-  |                              |
-  +------------------------------+
-```
+<p align="center"><img src="assets/blackhole.png" width="180" alt="Black hole"></p>
 
 Folder is a desktop file manager written in Rust. It runs as one native
 binary built with egui. The same binary holds the file operations and a
