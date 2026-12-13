@@ -12,6 +12,12 @@ pub struct SearchHit {
 
 pub const MAX_RESULTS: usize = 5_000;
 
+/// Optional hit filter for filtered search variants: called with the
+/// hit's path and whether it is a directory; returning `true` INCLUDEs
+/// (keeps) the hit, `false` drops it. Dropped hits are neither counted
+/// toward [`MAX_RESULTS`] nor emitted. `None` includes everything.
+pub type HitFilter = Arc<dyn Fn(&Path, bool) -> bool + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchBatch {
     Hits(Vec<SearchHit>),
@@ -62,6 +68,18 @@ pub fn start_search(
     root: PathBuf,
     query: String,
     cancel: Arc<AtomicBool>,
+) -> mpsc::Receiver<SearchBatch> {
+    start_search_filtered(root, query, cancel, None)
+}
+
+/// [`start_search`] with an optional include filter (see [`HitFilter`]):
+/// hits for which `include_filter` returns `false` are neither counted
+/// toward [`MAX_RESULTS`] nor emitted, so the cap applies post-filter.
+pub fn start_search_filtered(
+    root: PathBuf,
+    query: String,
+    cancel: Arc<AtomicBool>,
+    include_filter: Option<HitFilter>,
 ) -> mpsc::Receiver<SearchBatch> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -117,6 +135,11 @@ pub fn start_search(
             }
 
             let is_dir = entry.file_type().is_dir() || (entry.path_is_symlink() && path.is_dir());
+            if let Some(include) = &include_filter {
+                if !include(&path, is_dir) {
+                    continue;
+                }
+            }
             batch.push(SearchHit { path, is_dir });
             total += 1;
 
@@ -249,6 +272,19 @@ fn search_paths(
     cap: usize,
     cancel: &AtomicBool,
 ) -> (Vec<SearchHit>, bool) {
+    search_paths_with_include(paths, query, cap, cancel, None)
+}
+
+/// [`search_paths`] with an optional include filter (see [`HitFilter`]):
+/// filtered-out matches do not count toward `cap` and never trigger
+/// `truncated`.
+fn search_paths_with_include(
+    paths: &[PathBuf],
+    query: &str,
+    cap: usize,
+    cancel: &AtomicBool,
+    include_filter: Option<&HitFilter>,
+) -> (Vec<SearchHit>, bool) {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return (Vec::new(), false);
@@ -271,6 +307,20 @@ fn search_paths(
                 .is_some_and(|name| name.to_string_lossy().to_lowercase().contains(&needle))
         };
         if !matched {
+            continue;
+        }
+        if let Some(include) = include_filter {
+            let is_dir = path.is_dir();
+            if !include(path, is_dir) {
+                continue;
+            }
+            if hits.len() >= cap {
+                return (hits, true);
+            }
+            hits.push(SearchHit {
+                path: path.clone(),
+                is_dir,
+            });
             continue;
         }
         if hits.len() >= cap {
@@ -463,6 +513,21 @@ pub fn search_indexed(
     query: String,
     cancel: Arc<AtomicBool>,
 ) -> mpsc::Receiver<SearchBatch> {
+    search_indexed_filtered(cache_path, walk_root, query, cancel, None)
+}
+
+/// [`search_indexed`] with an optional include filter (see
+/// [`HitFilter`]): the filter is applied while searching the cached
+/// path list, so filtered-out matches do not count toward
+/// [`MAX_RESULTS`] and never trigger `truncated`. The cache itself
+/// always stores the unfiltered path list.
+pub fn search_indexed_filtered(
+    cache_path: &Path,
+    walk_root: &Path,
+    query: String,
+    cancel: Arc<AtomicBool>,
+    include_filter: Option<HitFilter>,
+) -> mpsc::Receiver<SearchBatch> {
     let (tx, rx) = mpsc::channel();
     let cache_path = cache_path.to_path_buf();
     let walk_root = walk_root.to_path_buf();
@@ -494,7 +559,13 @@ pub fn search_indexed(
             }
         };
 
-        let (hits, truncated) = search_paths(&paths, &query, MAX_RESULTS, &cancel);
+        let (hits, truncated) = search_paths_with_include(
+            &paths,
+            &query,
+            MAX_RESULTS,
+            &cancel,
+            include_filter.as_ref(),
+        );
         send_hits(&tx, hits, truncated);
     });
     rx
@@ -977,6 +1048,136 @@ mod tests {
         assert!(!v1_path.exists(), "stale v1 cache must be removed");
         let v2_text = fs::read_to_string(&v2_path).unwrap();
         assert!(!v2_text.contains('\u{FFFD}'), "{v2_text:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    fn collect_filtered(
+        root: PathBuf,
+        query: &str,
+        cancel: Arc<AtomicBool>,
+        include_filter: Option<HitFilter>,
+    ) -> Vec<SearchHit> {
+        let rx = start_search_filtered(root, query.to_string(), cancel, include_filter);
+        let mut hits = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "filtered search timed out");
+            match rx.recv_timeout(remaining) {
+                Ok(SearchBatch::Hits(batch)) => hits.extend(batch),
+                Ok(SearchBatch::Done { .. }) => break,
+                Err(e) => panic!("filtered search channel closed without Done: {e}"),
+            }
+        }
+        hits
+    }
+
+    fn collect_indexed_filtered(
+        cache_path: &Path,
+        root: &Path,
+        query: &str,
+        cancel: Arc<AtomicBool>,
+        include_filter: Option<HitFilter>,
+    ) -> (Vec<SearchHit>, bool) {
+        let rx =
+            search_indexed_filtered(cache_path, root, query.to_string(), cancel, include_filter);
+        let mut hits = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "filtered indexed search timed out");
+            match rx.recv_timeout(remaining) {
+                Ok(SearchBatch::Hits(batch)) => hits.extend(batch),
+                Ok(SearchBatch::Done { truncated }) => return (hits, truncated),
+                Err(e) => panic!("filtered indexed search channel closed without Done: {e}"),
+            }
+        }
+    }
+
+    fn skipme_filter() -> HitFilter {
+        Arc::new(|path: &Path, _is_dir: bool| !path.to_string_lossy().contains("skipme"))
+    }
+
+    #[test]
+    fn filtered_live_search_excludes_filtered_hits() {
+        let dir = temp_dir("filtered-live");
+        fs::write(dir.join("match-keep.txt"), b"x").unwrap();
+        fs::write(dir.join("match-skipme.txt"), b"x").unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub/match-skipme-deep.txt"), b"x").unwrap();
+        fs::write(dir.join("sub/match-keep2.txt"), b"x").unwrap();
+
+        let hits = collect_filtered(
+            dir.clone(),
+            "match",
+            Arc::new(AtomicBool::new(false)),
+            Some(skipme_filter()),
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits
+            .iter()
+            .all(|h| !h.path.to_string_lossy().contains("skipme")));
+        assert!(hits.iter().any(|h| h.path.ends_with("match-keep.txt")));
+        assert!(hits.iter().any(|h| h.path.ends_with("match-keep2.txt")));
+    }
+
+    #[test]
+    fn filtered_cap_counts_only_included_hits() {
+        let paths = vec![
+            PathBuf::from("/tmp/x/match-skipme1.txt"),
+            PathBuf::from("/tmp/x/match-keep1.txt"),
+            PathBuf::from("/tmp/x/match-skipme2.txt"),
+            PathBuf::from("/tmp/x/match-keep2.txt"),
+            PathBuf::from("/tmp/x/match-keep3.txt"),
+        ];
+        let cancel = AtomicBool::new(false);
+        let filter = skipme_filter();
+        // Included matches == cap (2 kept before keep3 would exceed):
+        // cap 3 admits all three keeps without truncation, even though
+        // 5 raw matches exist.
+        let (hits, truncated) =
+            search_paths_with_include(&paths, "match", 3, &cancel, Some(&filter));
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert!(!truncated);
+        assert!(hits
+            .iter()
+            .all(|h| !h.path.to_string_lossy().contains("skipme")));
+        // Cap 2: the third included match truncates.
+        let (hits, truncated) =
+            search_paths_with_include(&paths, "match", 2, &cancel, Some(&filter));
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn filtered_indexed_search_excludes_filtered_hits() {
+        let dir = temp_dir("filtered-indexed-root");
+        let cache_dir = temp_dir("filtered-indexed-cache");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::write(dir.join("match-keep.txt"), b"x").unwrap();
+        fs::write(dir.join("match-skipme.txt"), b"x").unwrap();
+
+        // Build the cache with the unfiltered variant first.
+        let (hits, truncated) =
+            collect_indexed(&cache_path, &dir, "match", Arc::new(AtomicBool::new(false)));
+        assert!(!truncated);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(cache_path.exists());
+
+        let (hits, truncated) = collect_indexed_filtered(
+            &cache_path,
+            &dir,
+            "match",
+            Arc::new(AtomicBool::new(false)),
+            Some(skipme_filter()),
+        );
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("match-keep.txt"));
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cache_dir);
