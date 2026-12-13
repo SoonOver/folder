@@ -185,6 +185,18 @@ pub(crate) struct ShellUiState {
     pty_size: (u16, u16),
 }
 
+/// Which terminal panel raw keystrokes are captured for (U-G3
+/// capture mode). Set by clicking inside that panel's output area
+/// during render (see `forward_terminal_capture` for the
+/// frame-order rules); cleared by a pointer press outside the
+/// panel's stored output rect, the header capture chip, or the
+/// target's run/shell ending.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalTarget {
+    Run,
+    Shell,
+}
+
 /// Stable egui id of the Text reader's multiline editor, so a
 /// clickable compile-error line can place the cursor via
 /// `TextEditState` after the editor has been drawn that frame
@@ -1031,6 +1043,23 @@ pub struct FileManagerApp {
     /// Same previous-frame pattern as `run_input_has_focus`, for
     /// the shell panel's stdin row.
     shell_input_has_focus: bool,
+    /// U-G3 capture mode: `Some(target)` while raw keystrokes are
+    /// forwarded verbatim (`RunHandle::write_raw`) to that
+    /// terminal instead of driving app shortcuts. Set during
+    /// render when the user presses inside the target's output
+    /// area, so it takes effect the NEXT frame (previous-frame
+    /// semantics, like the focus flags above); cleared at the
+    /// top of `update()` on an outside press, and whenever the
+    /// target ends. See `forward_terminal_capture`.
+    terminal_capture: Option<TerminalTarget>,
+    /// Last rendered run-panel output rect (updated every frame
+    /// the panel renders; the capture outside-press test reads
+    /// it). The run stdin row sits below this rect, so clicking
+    /// the row releases capture and focuses the field — the
+    /// line-input fallback stays reachable.
+    run_output_rect: Option<egui::Rect>,
+    /// Same stored-rect pattern for the shell panel's output.
+    shell_output_rect: Option<egui::Rect>,
     /// Same previous-frame pattern for the Reader Text find/replace
     /// fields, OR-ed into the run-input suppression flag in
     /// `handle_keyboard` so main-window shortcuts (incl. plain
@@ -1155,6 +1184,9 @@ impl Default for FileManagerApp {
             shell_panel_open: false,
             shell_state: None,
             shell_input_has_focus: false,
+            terminal_capture: None,
+            run_output_rect: None,
+            shell_output_rect: None,
             find_has_focus: false,
             show_missing_tools: false,
             git_panel_open: false,
@@ -2147,13 +2179,26 @@ impl FileManagerApp {
     }
 
     /// Stop the active run (if any) and drop its UI state.
+    /// Capture for the run panel (if active) is released here;
+    /// the direct `stop_run_ui` sites inside `show_reader` are
+    /// backstopped by the dead-target check in
+    /// `forward_terminal_capture` (and by nothing ever reusing a
+    /// captured target across a fresh run — see the run-start
+    /// clear in `show_reader`).
     fn stop_run(&mut self) {
         stop_run_ui(&mut self.run_state);
+        if self.terminal_capture == Some(TerminalTarget::Run) {
+            self.terminal_capture = None;
+        }
     }
 
     /// Stop the shell session (if any) and drop its UI state.
+    /// Capture for the shell panel (if active) is released here.
     fn stop_shell(&mut self) {
         stop_shell_ui(&mut self.shell_state);
+        if self.terminal_capture == Some(TerminalTarget::Shell) {
+            self.terminal_capture = None;
+        }
     }
 
     /// Spawn the shell session if none exists (first open / reopen
@@ -2199,7 +2244,101 @@ impl FileManagerApp {
         });
     }
 
-    fn handle_keyboard(&mut self, ctx: &egui::Context) {
+    /// U-G3 capture forwarding, run at the very top of `update()`,
+    /// BEFORE `handle_keyboard`. Frame order: egui hands out one
+    /// input snapshot per frame and `key_pressed()` reads it
+    /// without consuming, so forwarding cannot "eat" events from
+    /// the shortcut handlers — suppression instead rides the
+    /// previous-frame pattern: the capture state at frame entry
+    /// (set last frame by an output-area press during render, or
+    /// cleared below) is passed to `handle_keyboard`, which ORs
+    /// it into the same suppression chain as the input-focus
+    /// flags. A click this frame therefore captures from the
+    /// NEXT frame, exactly like the focus flags.
+    ///
+    /// Per event: `Text(s)` forwards `s.as_bytes()` verbatim in
+    /// one `write_raw` (a multi-char paste is one write);
+    /// `Key{pressed:true}` forwards `key_to_bytes` when it maps
+    /// (releases ignored; key repeat arrives as repeated
+    /// pressed events and forwards each, terminal-like; plain
+    /// letters/digits map to `None` so the `Text` path is the
+    /// only sender and nothing double-sends). Escape forwards as
+    /// the ESC byte — capture exits via an outside press or the
+    /// header chip, never via Escape. Errors (the child finished
+    /// between frames) are ignored silently; a dead target
+    /// clears capture outright (this backstops every stop site,
+    /// including the direct `stop_run_ui` calls in `show_reader`
+    /// and terminal `Finished`/`Failed` events landing in
+    /// `poll_run_ui` during render).
+    ///
+    /// Works for piped runs too (`write_raw` is verbatim on a
+    /// pipe): note Ctrl+C (0x03) to a piped child does nothing —
+    /// there is no line discipline to turn it into SIGINT; TUIs
+    /// and signal keys need the PTY run/shell.
+    fn forward_terminal_capture(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.terminal_capture else {
+            return;
+        };
+        let handle = match target {
+            TerminalTarget::Run => self
+                .run_state
+                .as_ref()
+                .filter(|run| run.running)
+                .and_then(|run| run.handle.as_ref())
+                .filter(|handle| handle.is_running()),
+            TerminalTarget::Shell => self
+                .shell_state
+                .as_ref()
+                .filter(|shell| shell.run.running)
+                .and_then(|shell| shell.run.handle.as_ref())
+                .filter(|handle| handle.is_running()),
+        };
+        let Some(handle) = handle else {
+            self.terminal_capture = None;
+            return;
+        };
+        let rect = match target {
+            TerminalTarget::Run => self.run_output_rect,
+            TerminalTarget::Shell => self.shell_output_rect,
+        };
+        // Exit before forwarding this frame: a primary press
+        // outside the captured panel's stored rect (including
+        // the stdin row below it, which then takes focus during
+        // render as the line-input fallback).
+        let pressed_outside = ctx.input(|input| {
+            input.pointer.primary_pressed()
+                && match (rect, input.pointer.interact_pos()) {
+                    (Some(rect), Some(pos)) => !rect.contains(pos),
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+        });
+        if pressed_outside {
+            self.terminal_capture = None;
+            return;
+        }
+        let events = ctx.input(|input| input.events.clone());
+        for event in &events {
+            match event {
+                egui::Event::Text(text) if !text.is_empty() => {
+                    let _ = handle.write_raw(text.as_bytes());
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    if let Some(bytes) = key_to_bytes(*key, modifiers) {
+                        let _ = handle.write_raw(&bytes);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_keyboard(&mut self, ctx: &egui::Context, capture_active: bool) {
         let (ctrl_l, ctrl_f, ctrl_h, backspace, delete) = ctx.input(|input| {
             (
                 input.modifiers.ctrl && input.key_pressed(egui::Key::L),
@@ -2256,6 +2395,11 @@ impl FileManagerApp {
         // it whenever the field is not drawn).
         let run_input_focus = run_input_focus
             || (self.git_commit_has_focus && self.git_panel_open && self.repo_info.is_some());
+        // U-G3 capture (previous-frame state passed in by
+        // `update`, captured before this frame's forwarding may
+        // have cleared it): every shortcut below stays inert
+        // while keystrokes belong to the captured terminal.
+        let run_input_focus = run_input_focus || capture_active;
         if ctrl_l && !reader_focus && !run_input_focus {
             self.path_focus = true;
         }
@@ -2481,17 +2625,34 @@ impl FileManagerApp {
     /// bucket (cols×rows from the mono cell size) changes.
     fn show_shell_panel(&mut self, ui: &mut egui::Ui) {
         if !self.shell_panel_open {
+            self.shell_output_rect = None;
             return;
         }
         self.ensure_shell_state();
         let mut shell_opt = self.shell_state.take();
         let mut shell_input_focus = false;
         let mut end_session = false;
+        // U-G3 capture locals (applied to `self` after the taken
+        // state block below, like `shell_input_focus`): this
+        // frame's output rect, a press inside it (enters capture
+        // for the shell from the next frame), and the header
+        // chip's toggle-off. `capture_active` is the
+        // previous-frame state for the header indicator/border.
+        let mut shell_capture_active = self.terminal_capture == Some(TerminalTarget::Shell);
+        let mut shell_output_rect_local: Option<egui::Rect> = None;
+        let mut shell_capture_pressed = false;
+        let mut shell_capture_off = false;
         {
             let Some(shell) = shell_opt.as_mut() else {
                 return;
             };
             poll_run_ui(&mut shell.run, ui.ctx());
+            // U-G3: a terminal event just polled ends capture
+            // for the shell panel this same frame.
+            if !shell.run.running && self.terminal_capture == Some(TerminalTarget::Shell) {
+                self.terminal_capture = None;
+                shell_capture_active = false;
+            }
             let folder_name = shell
                 .cwd_label
                 .file_name()
@@ -2512,6 +2673,19 @@ impl FileManagerApp {
                     ui.label(rich);
                 } else if shell.run.running {
                     ui.label("Running\u{2026}");
+                }
+                if shell_capture_active {
+                    if ui
+                        .add(egui::Button::new("Terminal capture").selected(true))
+                        .clicked()
+                    {
+                        shell_capture_off = true;
+                    }
+                    ui.label(
+                        egui::RichText::new("capture \u{2014} klik di luar untuk keluar")
+                            .small()
+                            .color(egui::Color32::from_rgb(70, 120, 200)),
+                    );
                 }
                 if ui.button("Stop").clicked() {
                     end_session = true;
@@ -2580,6 +2754,32 @@ impl FileManagerApp {
                 // the stored size unchanged so the next frame
                 // retries instead of believing the resize happened.
                 let rect = inner.inner_rect;
+                // U-G3: remember this frame's output rect (the
+                // outside-press exit test reads it next frame)
+                // and note a press inside it — entering capture
+                // takes effect next frame (see
+                // `forward_terminal_capture`). Pressed, not
+                // clicked: a press-and-drag-out still captures.
+                // While captured, outline the output area.
+                shell_output_rect_local = Some(rect);
+                if shell.run.running
+                    && ui.input(|i| {
+                        i.pointer.primary_pressed()
+                            && i.pointer
+                                .interact_pos()
+                                .is_some_and(|pos| rect.contains(pos))
+                    })
+                {
+                    shell_capture_pressed = true;
+                }
+                if shell_capture_active {
+                    ui.painter().rect_stroke(
+                        rect.expand(1.0),
+                        egui::CornerRadius::same(4),
+                        egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(70, 120, 200)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let desired = pty_size_for_area(rect.width(), rect.height(), char_w, line_h);
                 if desired != shell.pty_size {
                     let resize_ok = shell
@@ -2635,9 +2835,19 @@ impl FileManagerApp {
             self.shell_state = None;
             self.shell_panel_open = false;
             self.shell_input_has_focus = false;
+            if self.terminal_capture == Some(TerminalTarget::Shell) {
+                self.terminal_capture = None;
+            }
         } else {
             self.shell_state = shell_opt;
             self.shell_input_has_focus = shell_input_focus;
+        }
+        self.shell_output_rect = shell_output_rect_local;
+        if shell_capture_pressed {
+            self.terminal_capture = Some(TerminalTarget::Shell);
+        }
+        if shell_capture_off && self.terminal_capture == Some(TerminalTarget::Shell) {
+            self.terminal_capture = None;
         }
     }
 
@@ -3788,6 +3998,7 @@ impl FileManagerApp {
         if self.sessions.is_empty() {
             self.quit_after_reader_confirm = false;
             self.stop_run();
+            self.run_output_rect = None;
             self.show_missing_tools = false;
             return;
         }
@@ -3977,6 +4188,14 @@ impl FileManagerApp {
         if let Some(run) = self.run_state.as_mut() {
             poll_run_ui(run, ctx);
         }
+        // U-G3: a terminal event just polled (Finished/Failed/
+        // disconnect sets `running = false`) ends capture for
+        // the run panel this same frame.
+        if self.terminal_capture == Some(TerminalTarget::Run)
+            && self.run_state.as_ref().is_none_or(|run| !run.running)
+        {
+            self.terminal_capture = None;
+        }
         let mut run_ui = self.run_state.take();
         let mut run_clicked = false;
         // Local copy of the app-level PTY toggle (the window
@@ -3991,10 +4210,11 @@ impl FileManagerApp {
         // handle_keyboard -> shell panel -> show_reader, and the
         // shell panel updates `shell_input_has_focus` as it
         // renders, so by reader render time this flag is current.
-        let shell_input_suppresses_grid_keys = self.shell_input_has_focus
+        let shell_input_suppresses_grid_keys = (self.shell_input_has_focus
             && self.shell_state.as_ref().is_some_and(|shell| {
                 stdin_submit_allowed(shell.run.running, shell.run.stdin_closed)
-            });
+            }))
+            || self.terminal_capture.is_some();
         // A clicked compile-error location in the run output,
         // acted on after the window (same-file cursor placement
         // needs the buffer; other files go through the guarded
@@ -4029,6 +4249,17 @@ impl FileManagerApp {
         let mut reader_editor_focus = false;
         let mut find_input_focus = false;
         let mut run_input_focus = false;
+        // U-G3 capture locals, applied to `self` right after the
+        // window (before every closing return path below):
+        // this frame's run output rect, a press inside it
+        // (capture from the next frame), and the header chip's
+        // toggle-off. `run_capture_active` is the
+        // previous-frame state for the header indicator/border
+        // and the Ctrl+Shift+F find-toggle gate.
+        let run_capture_active = self.terminal_capture == Some(TerminalTarget::Run);
+        let mut run_output_rect_local: Option<egui::Rect> = None;
+        let mut run_capture_pressed = false;
+        let mut run_capture_off = false;
         // Archive actions requested inside the window closure, acted
         // on after it closes (extraction + open/refresh need `self`).
         let mut archive_open_request: Option<String> = None;
@@ -4194,7 +4425,7 @@ impl FileManagerApp {
                     // stays the main-window file search; see
                     // `handle_keyboard`). Edit mode only: truncated
                     // previews cannot edit, so they cannot find/replace.
-                    if *editing && !truncated && no_dialog_open {
+                    if *editing && !truncated && no_dialog_open && !run_capture_active {
                         let toggle_find = ui.input(|i| {
                             i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::F)
                         });
@@ -4516,6 +4747,21 @@ impl FileManagerApp {
                             } else if is_running {
                                 ui.label("Running…");
                             }
+                            if run_capture_active {
+                                if ui
+                                    .add(egui::Button::new("Terminal capture").selected(true))
+                                    .clicked()
+                                {
+                                    run_capture_off = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(
+                                        "capture \u{2014} klik di luar untuk keluar",
+                                    )
+                                    .small()
+                                    .color(egui::Color32::from_rgb(70, 120, 200)),
+                                );
+                            }
                             if is_running && ui.button("Stop").clicked() {
                                 if let Some(run) = run_ui.as_mut() {
                                     if let Some(handle) = run.handle.as_ref() {
@@ -4613,6 +4859,36 @@ impl FileManagerApp {
                                     }
                                 }
                             });
+                        // U-G3: remember this frame's output rect
+                        // (the outside-press exit test reads it
+                        // next frame) and note a press inside it —
+                        // pressed, not clicked, so a press-drag-out
+                        // still captures; capture itself takes
+                        // effect next frame. While captured,
+                        // outline the output area. Applied to
+                        // `self` right after the window closes.
+                        run_output_rect_local = Some(run_inner.inner_rect);
+                        if is_running
+                            && ui.input(|i| {
+                                i.pointer.primary_pressed()
+                                    && i.pointer
+                                        .interact_pos()
+                                        .is_some_and(|pos| run_inner.inner_rect.contains(pos))
+                            })
+                        {
+                            run_capture_pressed = true;
+                        }
+                        if run_capture_active {
+                            ui.painter().rect_stroke(
+                                run_inner.inner_rect.expand(1.0),
+                                egui::CornerRadius::same(4),
+                                egui::Stroke::new(
+                                    1.5_f32,
+                                    egui::Color32::from_rgb(70, 120, 200),
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         // PTY resize: when the measured output rect's
                         // bucket differs from the size last sent, push
                         // the new size (SIGWINCH). The stored size is
@@ -6246,6 +6522,19 @@ impl FileManagerApp {
                 }
             }
         });
+        // U-G3: apply this frame's run-output rect and capture
+        // changes now (before every closing return below, which
+        // stops the run and is backstopped by the dead-target
+        // check in `forward_terminal_capture`). A press inside
+        // the output only captures a still-running run; a fresh
+        // run start below clears capture explicitly.
+        self.run_output_rect = run_output_rect_local;
+        if run_capture_pressed && run_ui.as_ref().is_some_and(|run| run.running) {
+            self.terminal_capture = Some(TerminalTarget::Run);
+        }
+        if run_capture_off && self.terminal_capture == Some(TerminalTarget::Run) {
+            self.terminal_capture = None;
+        }
         // Archive actions (see the `Archive` arm above): both flows
         // start a worker-thread extraction (never on the UI thread);
         // completion is applied by `poll_extract`/`apply_extract_done`
@@ -6407,6 +6696,12 @@ impl FileManagerApp {
                                 // rect (the PTY step may not exist
                                 // yet during compile steps).
                                 let (cols, rows) = (120u16, 32u16);
+                                // A fresh run replaces the old one
+                                // (stopped below): never let capture
+                                // survive onto the new target.
+                                if self.terminal_capture == Some(TerminalTarget::Run) {
+                                    self.terminal_capture = None;
+                                }
                                 let start_result = if self.use_pty {
                                     crate::runner::start_pty(&plan, &absolutized, cols, rows)
                                 } else {
@@ -6798,7 +7093,15 @@ impl eframe::App for FileManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.maybe_startup_index_refresh();
         self.handle_app_close_request(ctx);
-        self.handle_keyboard(ctx);
+        // U-G3: snapshot the previous-frame capture state for
+        // shortcut suppression, then forward this frame's events
+        // to the captured terminal BEFORE any shortcut handler
+        // reads the same input snapshot (events are not consumed
+        // by cloning, so suppression — not consumption — is what
+        // keeps the two apart).
+        let capture_active = self.terminal_capture.is_some();
+        self.forward_terminal_capture(ctx);
+        self.handle_keyboard(ctx, capture_active);
         self.poll_search(ctx);
         self.poll_index_build();
 
@@ -9150,6 +9453,105 @@ fn failed_run_ui(message: &str) -> RunUiState {
         run_cwd: PathBuf::from("."),
         pty_size: (120, 32),
     }
+}
+
+/// Lowercase ASCII byte for a letter key (`A`→`a` … `Z`→`z`);
+/// `None` for every non-letter key.
+fn letter_key_byte(key: egui::Key) -> Option<u8> {
+    Some(match key {
+        egui::Key::A => b'a',
+        egui::Key::B => b'b',
+        egui::Key::C => b'c',
+        egui::Key::D => b'd',
+        egui::Key::E => b'e',
+        egui::Key::F => b'f',
+        egui::Key::G => b'g',
+        egui::Key::H => b'h',
+        egui::Key::I => b'i',
+        egui::Key::J => b'j',
+        egui::Key::K => b'k',
+        egui::Key::L => b'l',
+        egui::Key::M => b'm',
+        egui::Key::N => b'n',
+        egui::Key::O => b'o',
+        egui::Key::P => b'p',
+        egui::Key::Q => b'q',
+        egui::Key::R => b'r',
+        egui::Key::S => b's',
+        egui::Key::T => b't',
+        egui::Key::U => b'u',
+        egui::Key::V => b'v',
+        egui::Key::W => b'w',
+        egui::Key::X => b'x',
+        egui::Key::Y => b'y',
+        egui::Key::Z => b'z',
+        _ => return None,
+    })
+}
+
+/// Map a key press to the raw bytes a terminal would send (U-G3
+/// capture mode). Pure; unit-tested.
+///
+/// Covers ONLY non-text keys and modifier combos — plain
+/// letters/digits/punctuation return `None` because those arrive
+/// as `Event::Text` (forwarded verbatim by the caller), and
+/// returning bytes here too would double-send. Ctrl chords are
+/// recognized via `modifiers.ctrl && !modifiers.alt` (`cmd` is
+/// ignored: Windows/Linux Ctrl is the terminal chord there);
+/// Alt+letter forwards ESC + the lowercase letter byte (meta).
+/// Accepted ambiguities, identical to a real terminal encoding:
+/// Ctrl+I is the Tab byte, Ctrl+M is the Enter byte. Escape maps
+/// to the ESC byte itself — it does NOT exit capture (exit is an
+/// outside press, the header chip, or the target ending).
+fn key_to_bytes(key: egui::Key, modifiers: &egui::Modifiers) -> Option<Vec<u8>> {
+    if modifiers.ctrl && !modifiers.alt {
+        if let Some(letter) = letter_key_byte(key) {
+            return Some(vec![letter - b'a' + 1]);
+        }
+        if key == egui::Key::Space {
+            return Some(vec![0x00]);
+        }
+    }
+    if modifiers.alt && !modifiers.ctrl {
+        if let Some(letter) = letter_key_byte(key) {
+            return Some(vec![0x1b, letter]);
+        }
+    }
+    Some(match key {
+        egui::Key::Enter => b"\r".to_vec(),
+        egui::Key::Backspace => vec![0x7f],
+        egui::Key::Tab => {
+            if modifiers.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
+        egui::Key::Escape => vec![0x1b],
+        egui::Key::ArrowUp => b"\x1b[A".to_vec(),
+        egui::Key::ArrowDown => b"\x1b[B".to_vec(),
+        egui::Key::ArrowRight => b"\x1b[C".to_vec(),
+        egui::Key::ArrowLeft => b"\x1b[D".to_vec(),
+        egui::Key::Home => b"\x1b[H".to_vec(),
+        egui::Key::End => b"\x1b[F".to_vec(),
+        egui::Key::PageUp => b"\x1b[5~".to_vec(),
+        egui::Key::PageDown => b"\x1b[6~".to_vec(),
+        egui::Key::Delete => b"\x1b[3~".to_vec(),
+        egui::Key::Insert => b"\x1b[2~".to_vec(),
+        egui::Key::F1 => b"\x1bOP".to_vec(),
+        egui::Key::F2 => b"\x1bOQ".to_vec(),
+        egui::Key::F3 => b"\x1bOR".to_vec(),
+        egui::Key::F4 => b"\x1bOS".to_vec(),
+        egui::Key::F5 => b"\x1b[15~".to_vec(),
+        egui::Key::F6 => b"\x1b[17~".to_vec(),
+        egui::Key::F7 => b"\x1b[18~".to_vec(),
+        egui::Key::F8 => b"\x1b[19~".to_vec(),
+        egui::Key::F9 => b"\x1b[20~".to_vec(),
+        egui::Key::F10 => b"\x1b[21~".to_vec(),
+        egui::Key::F11 => b"\x1b[23~".to_vec(),
+        egui::Key::F12 => b"\x1b[24~".to_vec(),
+        _ => return None,
+    })
 }
 
 /// Whether stdin may be written to right now: the program is still
@@ -14092,6 +14494,100 @@ mod tests {
             pty_size_after_resize((100, 25), (100, 25), false),
             (100, 25)
         );
+    }
+
+    #[test]
+    fn key_to_bytes_maps_non_text_and_modifier_keys() {
+        let none = egui::Modifiers::default();
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        // Editing/navigation keys.
+        assert_eq!(key_to_bytes(egui::Key::Enter, &none), Some(b"\r".to_vec()));
+        assert_eq!(key_to_bytes(egui::Key::Backspace, &none), Some(vec![0x7f]));
+        assert_eq!(key_to_bytes(egui::Key::Tab, &none), Some(b"\t".to_vec()));
+        assert_eq!(
+            key_to_bytes(egui::Key::Tab, &shift),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(key_to_bytes(egui::Key::Escape, &none), Some(vec![0x1b]));
+        assert_eq!(
+            key_to_bytes(egui::Key::ArrowUp, &none),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::ArrowDown, &none),
+            Some(b"\x1b[B".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::ArrowRight, &none),
+            Some(b"\x1b[C".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::ArrowLeft, &none),
+            Some(b"\x1b[D".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::Home, &none),
+            Some(b"\x1b[H".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::End, &none),
+            Some(b"\x1b[F".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::PageUp, &none),
+            Some(b"\x1b[5~".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::PageDown, &none),
+            Some(b"\x1b[6~".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::Delete, &none),
+            Some(b"\x1b[3~".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::Insert, &none),
+            Some(b"\x1b[2~".to_vec())
+        );
+        // Function keys.
+        assert_eq!(key_to_bytes(egui::Key::F1, &none), Some(b"\x1bOP".to_vec()));
+        assert_eq!(key_to_bytes(egui::Key::F4, &none), Some(b"\x1bOS".to_vec()));
+        assert_eq!(
+            key_to_bytes(egui::Key::F5, &none),
+            Some(b"\x1b[15~".to_vec())
+        );
+        assert_eq!(
+            key_to_bytes(egui::Key::F12, &none),
+            Some(b"\x1b[24~".to_vec())
+        );
+        // Ctrl chords: letter offset, plus Ctrl+Space NUL.
+        assert_eq!(key_to_bytes(egui::Key::C, &ctrl), Some(vec![0x03]));
+        assert_eq!(key_to_bytes(egui::Key::D, &ctrl), Some(vec![0x04]));
+        assert_eq!(key_to_bytes(egui::Key::Z, &ctrl), Some(vec![0x1a]));
+        assert_eq!(key_to_bytes(egui::Key::L, &ctrl), Some(vec![0x0c]));
+        assert_eq!(key_to_bytes(egui::Key::U, &ctrl), Some(vec![0x15]));
+        assert_eq!(key_to_bytes(egui::Key::W, &ctrl), Some(vec![0x17]));
+        assert_eq!(key_to_bytes(egui::Key::A, &ctrl), Some(vec![0x01]));
+        assert_eq!(key_to_bytes(egui::Key::Space, &ctrl), Some(vec![0x00]));
+        // Alt+letter is ESC-prefixed meta (lowercase).
+        assert_eq!(key_to_bytes(egui::Key::B, &alt), Some(vec![0x1b, b'b']));
+        assert_eq!(key_to_bytes(egui::Key::X, &alt), Some(vec![0x1b, b'x']));
+        // Plain printable keys are the Text-event path: no bytes
+        // here, or typing would double-send.
+        assert_eq!(key_to_bytes(egui::Key::A, &none), None);
+        assert_eq!(key_to_bytes(egui::Key::Num5, &none), None);
+        assert_eq!(key_to_bytes(egui::Key::Space, &none), None);
     }
 
     #[test]
