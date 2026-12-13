@@ -7,6 +7,7 @@
 //! and newlines in file names survive intact.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -366,6 +367,121 @@ pub fn commit_staged(root: &Path, message: &str) -> Result<String, String> {
         &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new(message)],
     )?;
     Ok(out.trim().to_string())
+}
+
+/// Requires `root` itself to be a repository toplevel: runs
+/// `git rev-parse --show-toplevel` and compares canonicalized paths.
+/// Unlike [`detect_repo`] (which walks up from any subdirectory), a
+/// subdirectory of a repo is rejected here — push/upstream actions take
+/// the repo root, matching the other write actions in this module.
+fn require_repo_root(root: &Path) -> Result<(), String> {
+    let out = run_git(root, &["rev-parse", "--show-toplevel"])
+        .map_err(|_| "not a git repository".to_string())?;
+    let toplevel = PathBuf::from(out.trim());
+    let canonical_root = fs::canonicalize(root).map_err(|_| "not a git repository".to_string())?;
+    let canonical_toplevel =
+        fs::canonicalize(&toplevel).map_err(|_| "not a git repository".to_string())?;
+    if canonical_root != canonical_toplevel {
+        return Err(format!(
+            "not a git repository root: {} (toplevel is {})",
+            root.display(),
+            toplevel.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the current branch has a resolvable upstream ref, via
+/// `git -C <root> rev-parse --abbrev-ref --symbolic-full-name @{u}`.
+/// Any failure (no upstream configured, no remote-tracking ref yet,
+/// detached HEAD) counts as "no upstream".
+fn has_upstream(root: &Path) -> bool {
+    match run_git(
+        root,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    ) {
+        Ok(name) => !name.trim().is_empty(),
+        Err(_) => false,
+    }
+}
+
+/// Pushes the current branch to its configured upstream:
+/// `git -C <root> push` with no extra flags (no `--force`, no
+/// `--set-upstream`, no tags flag). Returns the last non-empty line
+/// of git's stdout, trimmed — commonly empty, since git writes push
+/// progress and ref updates to stderr, which the `run_git` helper
+/// discards on success.
+///
+/// Before pushing, the upstream is probed with
+/// `rev-parse --abbrev-ref --symbolic-full-name @{u}`; if it does not
+/// resolve, this returns `Err("no upstream configured for this
+/// branch")` without running `push`, so a bare `git push` can never
+/// fall back to a default remote/refspec the user did not configure.
+/// Detached HEAD takes the same error path (`@{u}` does not resolve
+/// without a branch). Note the probe needs the remote-tracking ref to
+/// exist locally (e.g. after a first `git push -u` or a fetch): a
+/// branch whose upstream is configured but never fetched/pushed yet
+/// also reports as unconfigured. Non-fast-forward, auth, network, and
+/// hook failures surface as `Err` with git's stderr (capped at 500
+/// chars by the `run_git` helper); credentials are whatever the
+/// user's git credential helpers provide — nothing is added here.
+pub fn push_current(root: &Path) -> Result<String, String> {
+    require_repo_root(root)?;
+    if !has_upstream(root) {
+        return Err("no upstream configured for this branch".to_string());
+    }
+    let out = run_git(root, &["push"])?;
+    Ok(out
+        .trim()
+        .lines()
+        .next_back()
+        .unwrap_or("")
+        .trim()
+        .to_string())
+}
+
+/// Ahead/behind counts of `HEAD` versus its upstream, as
+/// `(ahead, behind)`: `git -C <root> rev-list --left-right --count
+/// @{u}...HEAD` lists upstream-only commits first (behind) and
+/// `HEAD`-only commits second (ahead).
+///
+/// Returns `Ok(None)` when no upstream is configured or resolvable —
+/// including detached HEAD — probed the same way as [`push_current`].
+/// A non-repository `root` is `Err("not a git repository")` (via
+/// [`require_repo_root`]); any other git failure (e.g. `rev-list`
+/// failing after the upstream probe succeeded) is `Err` with context.
+pub fn upstream_status(root: &Path) -> Result<Option<(usize, usize)>, String> {
+    require_repo_root(root)?;
+    if !has_upstream(root) {
+        return Ok(None);
+    }
+    let out = run_git(
+        root,
+        &["rev-list", "--left-right", "--count", "@{u}...HEAD"],
+    )
+    .map_err(|e| format!("upstream status failed: {e}"))?;
+    let mut counts = out.split_whitespace();
+    let (behind, ahead) = match (counts.next(), counts.next(), counts.next()) {
+        (Some(behind), Some(ahead), None) => {
+            let parse = |s: &str| s.parse::<usize>();
+            match (parse(behind), parse(ahead)) {
+                (Ok(behind), Ok(ahead)) => (behind, ahead),
+                _ => {
+                    return Err(format!(
+                        "unexpected rev-list --count output: {}",
+                        out.trim()
+                    ))
+                }
+            }
+        }
+        _ => {
+            return Err(format!(
+                "unexpected rev-list --count output: {}",
+                out.trim()
+            ))
+        }
+    };
+    Ok(Some((ahead, behind)))
 }
 
 /// `.gitignore` matcher rooted at a repo root, wrapping the `ignore`
@@ -866,5 +982,107 @@ mod tests {
         assert!(unstage_file(&dir, &abs).is_err());
         // Guard errors happen before git runs: nothing staged.
         assert_eq!(staged_count(&dir).expect("staged count"), 0);
+    }
+
+    /// Bare `remote.git` plus a work repo whose `testbranch` already
+    /// tracks `origin/testbranch` (established by a setup
+    /// `git push -u`, via `Command` only — `push_current` itself never
+    /// sets upstream). Returns `(bare, work)`.
+    fn bare_remote_setup(tag: &str) -> (PathBuf, PathBuf) {
+        let base = temp_dir(tag);
+        git_ok(
+            &base,
+            &["init", "-q", "--bare", "-b", "testbranch", "remote.git"],
+        );
+        let bare = base.join("remote.git");
+        let work = base.join("work");
+        fs::create_dir_all(&work).expect("create work dir");
+        init_repo(&work);
+        write(&work, "a.txt", "one\n");
+        commit_all(&work, "first");
+        let bare_str = bare.to_str().expect("bare path is utf8 in tests");
+        git_ok(&work, &["remote", "add", "origin", bare_str]);
+        git_ok(&work, &["push", "-q", "-u", "origin", "testbranch"]);
+        (bare, work)
+    }
+
+    #[test]
+    fn push_current_and_upstream_status_with_local_bare_remote() {
+        if !git_available() {
+            return;
+        }
+        let (bare, work) = bare_remote_setup("pushremote");
+        assert_eq!(
+            upstream_status(&work).expect("upstream status"),
+            Some((0, 0))
+        );
+
+        write(&work, "a.txt", "one\ntwo\n");
+        commit_all(&work, "second");
+        assert_eq!(
+            upstream_status(&work).expect("upstream status"),
+            Some((1, 0))
+        );
+        assert_ne!(head(&bare), head(&work));
+
+        push_current(&work).expect("push_current");
+        assert_eq!(head(&bare), head(&work), "bare remote received the push");
+        assert_eq!(
+            upstream_status(&work).expect("upstream status"),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn no_upstream_push_errs_and_status_is_none() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("pushnoup");
+        init_repo(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_all(&dir, "first");
+
+        let err = push_current(&dir).expect_err("push without upstream must err");
+        assert!(err.contains("upstream"), "{err}");
+        assert_eq!(upstream_status(&dir).expect("upstream status"), None);
+    }
+
+    #[test]
+    fn upstream_status_reports_behind_after_fetch() {
+        if !git_available() {
+            return;
+        }
+        let (bare, work) = bare_remote_setup("pushbehind");
+        let base = bare.parent().expect("bare parent").to_path_buf();
+        git_ok(
+            &base,
+            &["clone", "-q", bare.to_str().expect("utf8"), "clone2"],
+        );
+        let clone2 = base.join("clone2");
+        git_ok(&clone2, &["config", "user.email", "test@example.com"]);
+        git_ok(&clone2, &["config", "user.name", "Tester"]);
+        git_ok(&clone2, &["config", "commit.gpgsign", "false"]);
+        write(&clone2, "b.txt", "from clone2\n");
+        commit_all(&clone2, "clone2 commit");
+        git_ok(&clone2, &["push", "-q"]);
+
+        git_ok(&work, &["fetch", "-q"]);
+        assert_eq!(
+            upstream_status(&work).expect("upstream status"),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn non_repo_dir_push_and_upstream_status_err() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("pushnonrepo");
+        let push_err = push_current(&dir).expect_err("push in non-repo must err");
+        assert!(push_err.contains("not a git repository"), "{push_err}");
+        let status_err = upstream_status(&dir).expect_err("upstream status in non-repo must err");
+        assert!(status_err.contains("not a git repository"), "{status_err}");
     }
 }
