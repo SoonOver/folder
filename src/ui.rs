@@ -533,6 +533,9 @@ enum PendingOp {
     Properties {
         entry: Entry,
     },
+    PropertiesMulti {
+        entries: Vec<Entry>,
+    },
 }
 
 /// Highlight cache for the editable reader: the syntect `LayoutJob`
@@ -1152,10 +1155,38 @@ fn load_blackhole_bg(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     ))
 }
 
+/// OS-clipboard fetch result receiver: `(paths, cut)` from the
+/// `wl-paste`/`xclip` worker thread.
+type OsPasteReceiver = mpsc::Receiver<Result<(Vec<PathBuf>, bool), String>>;
+
 pub struct FileManagerApp {
     navigator: Navigator,
     entries: Vec<Entry>,
-    selected: Option<PathBuf>,
+    /// Multi-selection for the main listing (list + grid). Search
+    /// results keep their own single `search_selected` selection.
+    selection: HashSet<PathBuf>,
+    /// Range anchor: set by plain click, Ctrl toggle-on, Space
+    /// toggle-on; Shift+click / Shift+arrows extend from here.
+    selection_anchor: Option<PathBuf>,
+    /// Last clicked / keyboard-focused entry ("current" item for
+    /// single-item ops like F2 rename and Enter-open fallback).
+    cursor: Option<PathBuf>,
+    /// Grid column count captured during the last grid render;
+    /// drives Left/Right and PageUp/PageDown steps in grid view.
+    grid_cols: usize,
+    /// Rows that fit the viewport at the last list/grid render;
+    /// drives PageUp/PageDown steps.
+    page_rows: usize,
+    /// Type-ahead prefix accumulated from printable Text events
+    /// while no field is focused; reset after a 1s gap.
+    typeahead_prefix: String,
+    typeahead_last: Option<Instant>,
+    /// In-flight OS-clipboard fetch (Ctrl+V / Paste with an empty
+    /// internal clipboard). The worker always sends exactly one
+    /// result; `os_paste_deadline` bounds the wait (700ms) without
+    /// blocking the UI thread.
+    os_paste_rx: Option<OsPasteReceiver>,
+    os_paste_deadline: Option<Instant>,
     view_mode: ViewMode,
     sort_key: SortKey,
     sort_ascending: bool,
@@ -1384,7 +1415,15 @@ impl Default for FileManagerApp {
         let mut app = Self {
             navigator: Navigator::new(start.clone()),
             entries: Vec::new(),
-            selected: None,
+            selection: HashSet::new(),
+            selection_anchor: None,
+            cursor: None,
+            grid_cols: 1,
+            page_rows: 1,
+            typeahead_prefix: String::new(),
+            typeahead_last: None,
+            os_paste_rx: None,
+            os_paste_deadline: None,
             view_mode: ViewMode::List,
             sort_key: SortKey::Name,
             sort_ascending: true,
@@ -2124,18 +2163,21 @@ impl FileManagerApp {
         match list_entries(&self.navigator.current, self.show_hidden) {
             Ok(mut entries) => {
                 sort_entries(&mut entries, self.sort_key, self.sort_ascending);
-                if let Some(selected) = &self.selected {
-                    if !entries.iter().any(|entry| &entry.path == selected) {
-                        self.selected = None;
-                    }
-                }
+                let present: HashSet<PathBuf> =
+                    entries.iter().map(|entry| entry.path.clone()).collect();
+                prune_selection_state(
+                    &mut self.selection,
+                    &mut self.selection_anchor,
+                    &mut self.cursor,
+                    &present,
+                );
                 self.entries = entries;
                 self.error = None;
                 self.last_load_error = None;
             }
             Err(err) => {
                 self.entries.clear();
-                self.selected = None;
+                self.clear_selection();
                 self.last_load_error = Some(err.clone());
                 self.error = Some(err);
             }
@@ -2151,9 +2193,143 @@ impl FileManagerApp {
     fn go_to(&mut self, target: PathBuf) {
         self.exit_global_search();
         self.navigator.navigate_to(target);
-        self.selected = None;
+        self.clear_selection();
         self.search_text.clear();
         self.refresh();
+    }
+
+    /// Clears the main-listing selection, anchor and cursor.
+    fn clear_selection(&mut self) {
+        self.selection.clear();
+        self.selection_anchor = None;
+        self.cursor = None;
+    }
+
+    /// Derived single "current" item: the cursor entry, when it is
+    /// part of the visible listing. For call sites that need the
+    /// one focused item (rename, single open fallback).
+    fn selected(&self) -> Option<PathBuf> {
+        self.cursor.clone()
+    }
+
+    fn set_single_selection(&mut self, path: &Path) {
+        self.selection.clear();
+        self.selection.insert(path.to_path_buf());
+        self.selection_anchor = Some(path.to_path_buf());
+        self.cursor = Some(path.to_path_buf());
+    }
+
+    /// Ctrl/Cmd+click toggle: anchor moves to the clicked item.
+    fn toggle_selection(&mut self, path: &Path) {
+        self.cursor = Some(path.to_path_buf());
+        self.selection_anchor = Some(path.to_path_buf());
+        if !self.selection.remove(path) {
+            self.selection.insert(path.to_path_buf());
+        }
+    }
+
+    /// Shift+click / Shift+arrow range: selection becomes the
+    /// inclusive range between the anchor and `target` in the
+    /// current visible order; the anchor itself does not move.
+    fn range_select_to(&mut self, target: &Path, visible_paths: &[PathBuf]) {
+        let anchor = self
+            .selection_anchor
+            .clone()
+            .filter(|path| visible_paths.contains(path))
+            .unwrap_or_else(|| target.to_path_buf());
+        let range = selection_range(visible_paths, &anchor, target);
+        if range.is_empty() {
+            self.set_single_selection(target);
+            return;
+        }
+        self.selection = range.into_iter().collect();
+        self.selection_anchor = Some(anchor);
+        self.cursor = Some(target.to_path_buf());
+    }
+
+    /// Mouse click selection dispatch (plain / Ctrl-or-Cmd toggle /
+    /// Shift range) over the current visible order.
+    fn apply_click_selection(
+        &mut self,
+        path: &Path,
+        visible_paths: &[PathBuf],
+        toggle: bool,
+        shift: bool,
+    ) {
+        if shift && self.selection_anchor.is_some() {
+            self.range_select_to(path, visible_paths);
+        } else if toggle {
+            self.toggle_selection(path);
+        } else {
+            self.set_single_selection(path);
+        }
+    }
+
+    /// Retargets selection/anchor/cursor after a rename of `from`
+    /// to `to` (entries that mentioned the old path follow it).
+    fn retarget_selection_path(&mut self, from: &Path, to: &Path) {
+        if self.selection.remove(from) {
+            self.selection.insert(to.to_path_buf());
+        }
+        if self.selection_anchor.as_deref() == Some(from) {
+            self.selection_anchor = Some(to.to_path_buf());
+        }
+        if self.cursor.as_deref() == Some(from) {
+            self.cursor = Some(to.to_path_buf());
+        }
+    }
+
+    /// Paths of the whole selection in listing order (which is
+    /// the visible order whenever no search filter hides entries;
+    /// filtered-out selected paths are still included, so
+    /// delete/copy act on ALL selected). Falls back to set order
+    /// for paths no longer in the listing.
+    fn selected_paths_in_visible_order(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .map(|entry| entry.path.clone())
+            .filter(|path| self.selection.contains(path))
+            .collect();
+        if out.len() < self.selection.len() {
+            for path in &self.selection {
+                if !out.contains(path) {
+                    out.push(path.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Entries behind `paths`, looked up in the full listing.
+    fn entries_for_paths(&self, paths: &[PathBuf]) -> Vec<Entry> {
+        paths
+            .iter()
+            .filter_map(|path| {
+                self.entries
+                    .iter()
+                    .find(|entry| &entry.path == path)
+                    .cloned()
+            })
+            .collect()
+    }
+
+    /// Targets for an entry context-menu action: the whole
+    /// selection (visible order) when the clicked entry belongs to
+    /// a multi-selection, otherwise just the clicked entry.
+    fn context_target_paths(&self, entry: &Entry) -> Vec<PathBuf> {
+        if self.selection.len() > 1 && self.selection.contains(&entry.path) {
+            self.selected_paths_in_visible_order()
+        } else {
+            vec![entry.path.clone()]
+        }
+    }
+
+    fn visible_paths(&self) -> Vec<PathBuf> {
+        self.visible_entries()
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect()
     }
 
     /// Cancels any running global scan, drops its receiver (so no stale
@@ -2629,16 +2805,70 @@ impl FileManagerApp {
     }
 
     fn handle_keyboard(&mut self, ctx: &egui::Context, capture_active: bool) {
-        let (ctrl_l, ctrl_f, ctrl_h, backspace, delete) = ctx.input(|input| {
+        #[allow(clippy::type_complexity)]
+        let (
+            ctrl_l,
+            ctrl_f,
+            ctrl_h,
+            backspace,
+            delete,
+            key_up,
+            key_down,
+            key_left,
+            key_right,
+            key_home,
+            key_end,
+            key_page_up,
+            key_page_down,
+            key_enter,
+            key_space,
+            key_f2,
+            ctrl_a,
+            ctrl_c,
+            ctrl_x,
+            ctrl_v,
+            ctrl_shift_n,
+            shift_held,
+            text_events,
+        ) = ctx.input(|input| {
+            let m = input.modifiers;
+            let cmd = m.ctrl || m.command;
             (
-                input.modifiers.ctrl && input.key_pressed(egui::Key::L),
+                cmd && input.key_pressed(egui::Key::L),
                 // Plain Ctrl+F only: Ctrl+Shift+F is the Reader Text
                 // find bar's toggle (handled in the Text arm), and
                 // must not also trigger the main-window file search.
-                input.modifiers.ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::F),
-                input.modifiers.ctrl && input.key_pressed(egui::Key::H),
+                cmd && !m.shift && input.key_pressed(egui::Key::F),
+                cmd && input.key_pressed(egui::Key::H),
                 input.key_pressed(egui::Key::Backspace),
                 input.key_pressed(egui::Key::Delete),
+                input.key_pressed(egui::Key::ArrowUp),
+                input.key_pressed(egui::Key::ArrowDown),
+                input.key_pressed(egui::Key::ArrowLeft),
+                input.key_pressed(egui::Key::ArrowRight),
+                input.key_pressed(egui::Key::Home),
+                input.key_pressed(egui::Key::End),
+                input.key_pressed(egui::Key::PageUp),
+                input.key_pressed(egui::Key::PageDown),
+                input.key_pressed(egui::Key::Enter),
+                input.key_pressed(egui::Key::Space),
+                input.key_pressed(egui::Key::F2),
+                cmd && !m.shift && !m.alt && input.key_pressed(egui::Key::A),
+                cmd && !m.shift && !m.alt && input.key_pressed(egui::Key::C),
+                cmd && !m.shift && !m.alt && input.key_pressed(egui::Key::X),
+                cmd && !m.shift && !m.alt && input.key_pressed(egui::Key::V),
+                cmd && m.shift && input.key_pressed(egui::Key::N),
+                m.shift,
+                input
+                    .events
+                    .iter()
+                    .filter_map(|event| match event {
+                        egui::Event::Text(text) if !m.ctrl && !m.alt && !m.command => {
+                            Some(text.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<String>>(),
             )
         });
         let reader_focus = self.reader_has_focus
@@ -2714,7 +2944,7 @@ impl FileManagerApp {
             if self.navigator.current.parent().is_some() {
                 if self.navigator.go_up() {
                     self.exit_global_search();
-                    self.selected = None;
+                    self.clear_selection();
                     self.search_text.clear();
                     self.refresh();
                 }
@@ -2728,9 +2958,294 @@ impl FileManagerApp {
             && self.pending_op.is_none()
             && !self.global_results_active()
         {
-            if let Some(path) = self.selected.clone() {
-                self.trash_path(&path);
+            let targets = self.selected_paths_in_visible_order();
+            if !targets.is_empty() {
+                self.trash_paths(&targets);
             }
+        }
+        // Main-listing keyboard navigation + shortcuts. Active only
+        // when no text field is focused (previous-frame flags:
+        // path/search + the combined reader/run/shell/find/git/commit
+        // chain above), no dialog is pending, and global search
+        // results (single-select, out of scope) are not showing.
+        // Left/Right do nothing in list view (grid only); Backspace
+        // keeps its up-folder behavior above.
+        let list_keys_active = !self.path_has_focus
+            && !self.search_has_focus
+            && !reader_focus
+            && !run_input_focus
+            && self.pending_op.is_none()
+            && !self.global_results_active();
+        if list_keys_active {
+            if ctrl_shift_n {
+                self.name_prompt_error = None;
+                self.pending_op = Some(PendingOp::NamePrompt {
+                    mode: NamePromptMode::NewFolder {
+                        dest_dir: self.navigator.current.clone(),
+                    },
+                    text: String::new(),
+                });
+            } else if ctrl_a {
+                let visible = self.visible_paths();
+                if !visible.is_empty() {
+                    self.selection = visible.iter().cloned().collect();
+                    if self
+                        .selection_anchor
+                        .as_ref()
+                        .is_none_or(|anchor| !visible.contains(anchor))
+                    {
+                        self.selection_anchor = visible.first().cloned();
+                    }
+                    if self
+                        .cursor
+                        .as_ref()
+                        .is_none_or(|cursor| !visible.contains(cursor))
+                    {
+                        self.cursor = visible.first().cloned();
+                    }
+                }
+            } else if ctrl_c || ctrl_x {
+                let targets = self.clipboard_targets();
+                if !targets.is_empty() {
+                    self.set_clipboard(targets, ctrl_x);
+                }
+            } else if ctrl_v {
+                self.request_paste();
+            } else if key_f2 {
+                // Rename acts on the cursor item alone, even when
+                // several items are selected.
+                if let Some(entry) = self.cursor_entry().cloned() {
+                    self.name_prompt_error = None;
+                    self.pending_op = Some(PendingOp::NamePrompt {
+                        mode: NamePromptMode::Rename {
+                            from: entry.path.clone(),
+                        },
+                        text: entry.name.clone(),
+                    });
+                }
+            } else if key_enter {
+                self.open_selection(ctx);
+            } else if key_space {
+                if let Some(cursor) = self.cursor.clone() {
+                    if self.selection.contains(&cursor) {
+                        self.selection.remove(&cursor);
+                    } else {
+                        self.selection.insert(cursor.clone());
+                        self.selection_anchor = Some(cursor);
+                    }
+                }
+            } else if key_down {
+                self.move_cursor_by(1, shift_held);
+            } else if key_up {
+                self.move_cursor_by(-1, shift_held);
+            } else if key_left {
+                if self.view_mode == ViewMode::Grid {
+                    let step = self.grid_cols.max(1) as isize;
+                    self.move_cursor_by(-step, shift_held);
+                }
+            } else if key_right {
+                if self.view_mode == ViewMode::Grid {
+                    let step = self.grid_cols.max(1) as isize;
+                    self.move_cursor_by(step, shift_held);
+                }
+            } else if key_home {
+                self.move_cursor_to(0, shift_held);
+            } else if key_end {
+                let count = self.visible_paths().len();
+                if count > 0 {
+                    self.move_cursor_to(count - 1, shift_held);
+                }
+            } else if key_page_up {
+                let step = self.page_step() as isize;
+                self.move_cursor_by(-step, shift_held);
+            } else if key_page_down {
+                let step = self.page_step() as isize;
+                self.move_cursor_by(step, shift_held);
+            } else {
+                self.apply_typeahead(&text_events);
+            }
+        }
+    }
+
+    fn cursor_entry(&self) -> Option<&Entry> {
+        let cursor = self.cursor.as_ref()?;
+        self.entries.iter().find(|entry| &entry.path == cursor)
+    }
+
+    fn page_step(&self) -> usize {
+        let rows = self.page_rows.max(1);
+        if self.view_mode == ViewMode::Grid {
+            rows * self.grid_cols.max(1)
+        } else {
+            rows
+        }
+    }
+
+    /// Moves the cursor by `delta` in visible order (clamped, no
+    /// wrap). With `extend`, the selection becomes the range from
+    /// the anchor to the new cursor; otherwise it collapses to the
+    /// cursor. From no cursor: positive delta lands on the first
+    /// entry, negative on the last.
+    fn move_cursor_by(&mut self, delta: isize, extend: bool) {
+        let visible = self.visible_paths();
+        if visible.is_empty() {
+            return;
+        }
+        let current = self
+            .cursor
+            .as_ref()
+            .and_then(|cursor| visible.iter().position(|path| path == cursor));
+        let Some(next) = clamped_move_index(current, delta, visible.len()) else {
+            return;
+        };
+        self.move_cursor_to_index(next, &visible, extend, current);
+    }
+
+    fn move_cursor_to(&mut self, index: usize, extend: bool) {
+        let visible = self.visible_paths();
+        if index >= visible.len() {
+            return;
+        }
+        let current = self
+            .cursor
+            .as_ref()
+            .and_then(|cursor| visible.iter().position(|path| path == cursor));
+        self.move_cursor_to_index(index, &visible, extend, current);
+    }
+
+    fn move_cursor_to_index(
+        &mut self,
+        index: usize,
+        visible: &[PathBuf],
+        extend: bool,
+        current: Option<usize>,
+    ) {
+        let target = visible[index].clone();
+        if extend {
+            if self.selection_anchor.is_none() {
+                self.selection_anchor = current
+                    .map(|idx| visible[idx].clone())
+                    .or_else(|| self.cursor.clone())
+                    .or_else(|| Some(target.clone()));
+            }
+            self.range_select_to(&target, visible);
+        } else {
+            self.set_single_selection(&target);
+        }
+    }
+
+    /// Enter dispatch: a single target keeps the existing
+    /// `open_entry` behavior. For a multi-selection, files are
+    /// opened first (in visible order; Reader-supported files open
+    /// as tabs via `open_reader`, respecting the 20-session cap
+    /// with the existing Indonesian error dialog), then navigation
+    /// goes to the first directory in visible order.
+    fn open_selection(&mut self, ctx: &egui::Context) {
+        let targets = if self.selection.is_empty() {
+            self.cursor.clone().into_iter().collect()
+        } else {
+            self.selected_paths_in_visible_order()
+        };
+        if targets.len() == 1 {
+            if let Some(entry) = self
+                .entries
+                .iter()
+                .find(|entry| entry.path == targets[0])
+                .cloned()
+            {
+                self.open_entry(&entry);
+            }
+            return;
+        }
+        let entries = self.entries_for_paths(&targets);
+        let first_dir = entries
+            .iter()
+            .find(|entry| entry.is_dir)
+            .map(|e| e.path.clone());
+        for entry in &entries {
+            if !entry.is_dir {
+                self.open_file_multi(ctx, &entry.path);
+            }
+        }
+        if let Some(dir) = first_dir {
+            self.go_to(dir);
+        }
+    }
+
+    /// Multi-open for one file: Reader-supported kinds open as a
+    /// tab directly (each `open_reader` call is honored until the
+    /// session cap, which raises the existing error dialog);
+    /// unsupported kinds fall back to the OS opener like the
+    /// single-open path.
+    fn open_file_multi(&mut self, ctx: &egui::Context, path: &Path) {
+        if reader_kind_for_open(path) != ReaderKind::Unsupported {
+            self.open_reader(ctx, path.to_path_buf());
+        } else if let Err(err) = opener::open(path) {
+            self.error = Some(format!("tidak bisa membuka {}: {err}", path.display()));
+        }
+    }
+
+    /// Copy/cut targets: the whole selection, or the cursor item
+    /// when the selection is empty (cursor toggled off).
+    fn clipboard_targets(&self) -> Vec<PathBuf> {
+        let selected = self.selected_paths_in_visible_order();
+        if !selected.is_empty() {
+            selected
+        } else {
+            self.cursor.clone().into_iter().collect()
+        }
+    }
+
+    /// Sets the internal clipboard and mirrors it to the OS
+    /// clipboard (best effort, never blocks the UI).
+    fn set_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        self.clipboard = Some((paths.clone(), cut));
+        write_os_clipboard(&paths, cut);
+    }
+
+    /// Type-ahead: printable Text events (no ctrl/alt/command)
+    /// accumulate a prefix (reset after a 1s gap); the next match
+    /// after the current cursor (wrapping) becomes the single
+    /// selection. Whitespace-only text (the Space key's Text event)
+    /// is skipped so Space-toggle typing does not poison the prefix.
+    fn apply_typeahead(&mut self, text_events: &[String]) {
+        let now = Instant::now();
+        let mut prefix = match self.typeahead_last {
+            Some(last) if now.duration_since(last) <= Duration::from_secs(1) => {
+                self.typeahead_prefix.clone()
+            }
+            _ => String::new(),
+        };
+        let mut changed = false;
+        for text in text_events {
+            for ch in text.chars() {
+                if ch.is_control() || (ch.is_whitespace() && prefix.is_empty()) {
+                    continue;
+                }
+                if ch == ' ' && !prefix.is_empty() {
+                    continue;
+                }
+                prefix.push(ch);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        self.typeahead_last = Some(now);
+        self.typeahead_prefix = prefix.clone();
+        let visible = self.visible_entries();
+        if visible.is_empty() {
+            return;
+        }
+        let names: Vec<String> = visible.iter().map(|entry| entry.name.clone()).collect();
+        let after = self
+            .cursor
+            .as_ref()
+            .and_then(|cursor| visible.iter().position(|entry| &entry.path == cursor));
+        if let Some(idx) = typeahead_match(&names, &prefix.to_lowercase(), after) {
+            let path = visible[idx].path.clone();
+            self.set_single_selection(&path);
         }
     }
 
@@ -2772,7 +3287,7 @@ impl FileManagerApp {
                     if ui.button("Back").clicked() {
                         if self.navigator.go_back() {
                             self.exit_global_search();
-                            self.selected = None;
+                            self.clear_selection();
                             self.search_text.clear();
                             self.refresh();
                         }
@@ -2780,7 +3295,7 @@ impl FileManagerApp {
                     if ui.button("Forward").clicked() {
                         if self.navigator.go_forward() {
                             self.exit_global_search();
-                            self.selected = None;
+                            self.clear_selection();
                             self.search_text.clear();
                             self.refresh();
                         }
@@ -2788,7 +3303,7 @@ impl FileManagerApp {
                     if ui.button("Up").clicked() {
                         if self.navigator.go_up() {
                             self.exit_global_search();
-                            self.selected = None;
+                            self.clear_selection();
                             self.search_text.clear();
                             self.refresh();
                         }
@@ -3322,18 +3837,38 @@ impl FileManagerApp {
         ui.horizontal(|ui| {
             ui.label(format!("{visible_count} items"));
             ui.separator();
-            match self.selected_entry() {
-                Some(entry) => match entry.size {
-                    Some(size) => {
-                        ui.label(format!("{} ({})", entry.name, format_size(size)));
-                    }
+            if self.selection.is_empty() {
+                ui.label("No selection");
+            } else if self.selection.len() == 1 {
+                match self.selected_entry() {
+                    Some(entry) => match entry.size {
+                        Some(size) => {
+                            ui.label(format!("{} ({})", entry.name, format_size(size)));
+                        }
+                        None => {
+                            ui.label(&entry.name);
+                        }
+                    },
                     None => {
-                        ui.label(&entry.name);
+                        ui.label("No selection");
                     }
-                },
-                None => {
-                    ui.label("No selection");
                 }
+            } else {
+                let total: u64 = self
+                    .selection
+                    .iter()
+                    .filter_map(|path| {
+                        self.entries
+                            .iter()
+                            .find(|entry| &entry.path == path)
+                            .and_then(|entry| entry.size)
+                    })
+                    .sum();
+                ui.label(format!(
+                    "{} selected ({})",
+                    self.selection.len(),
+                    format_size(total)
+                ));
             }
             ui.separator();
             ui.label(self.navigator.current.display().to_string());
@@ -3581,9 +4116,10 @@ impl FileManagerApp {
         }
     }
 
+    /// The cursor entry (derived single "current" item).
     fn selected_entry(&self) -> Option<&Entry> {
-        let selected = self.selected.as_ref()?;
-        self.entries.iter().find(|entry| &entry.path == selected)
+        let cursor = self.cursor.as_ref()?;
+        self.entries.iter().find(|entry| &entry.path == cursor)
     }
 
     fn visible_entries(&self) -> Vec<Entry> {
@@ -3761,9 +4297,19 @@ impl FileManagerApp {
             }
         });
         ui.add_space(4.0);
+        // Page-step capture + click modifiers for this frame's rows.
+        let est_rows = (ui.available_height() / (row_h + 4.0)) as usize;
+        self.page_rows = if est_rows == 0 {
+            1
+        } else {
+            est_rows.min(visible.len().max(1))
+        };
+        let click_toggle = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+        let click_shift = ui.input(|input| input.modifiers.shift);
+        let visible_paths: Vec<PathBuf> = visible.iter().map(|entry| entry.path.clone()).collect();
 
         for (index, entry) in visible.iter().enumerate() {
-            let is_selected = self.selected.as_ref() == Some(&entry.path);
+            let is_selected = self.selection.contains(&entry.path);
             let (row_rect, _) = ui.allocate_exact_size(
                 egui::vec2(ui.available_width(), row_h),
                 egui::Sense::hover(),
@@ -3832,7 +4378,13 @@ impl FileManagerApp {
                 },
             );
             ui.add_space(4.0);
-            self.handle_entry_response(row_response, entry);
+            self.handle_entry_response(
+                row_response,
+                entry,
+                &visible_paths,
+                click_toggle,
+                click_shift,
+            );
         }
     }
 
@@ -3858,6 +4410,17 @@ impl FileManagerApp {
         let pad = 6.0; // `Frame::group` inner margin
         let inner_w = (cell_w - 2.0 * pad).max(1.0);
         let item_gap_y = ui.spacing().item_spacing.y;
+        self.grid_cols = columns;
+        let chunk_count = visible.len().div_ceil(columns).max(1);
+        let est_rows = (ui.available_height() / 92.0) as usize;
+        self.page_rows = if est_rows == 0 {
+            1
+        } else {
+            est_rows.min(chunk_count)
+        };
+        let click_toggle = ui.input(|input| input.modifiers.ctrl || input.modifiers.command);
+        let click_shift = ui.input(|input| input.modifiers.shift);
+        let visible_paths: Vec<PathBuf> = visible.iter().map(|entry| entry.path.clone()).collect();
         let mut pending_open: Option<Entry> = None;
         for chunk in visible.chunks(columns) {
             ui.horizontal(|ui| {
@@ -3866,7 +4429,7 @@ impl FileManagerApp {
                     if pos > 0 {
                         ui.add_space(spacing_x);
                     }
-                    let is_selected = self.selected.as_ref() == Some(&entry.path);
+                    let is_selected = self.selection.contains(&entry.path);
                     // Image cells show their thumbnail once ready
                     // (requested on first encounter); while loading
                     // or after a failure the usual extension badge
@@ -3935,11 +4498,17 @@ impl FileManagerApp {
                         ui.visuals().widgets.noninteractive.bg_stroke,
                         egui::StrokeKind::Inside,
                     );
-                    if card_response.clicked() {
-                        self.selected = Some(entry.path.clone());
-                    }
                     if card_response.double_clicked() {
+                        self.set_single_selection(&entry.path.clone());
                         pending_open = Some(entry.clone());
+                    } else if card_response.clicked() {
+                        let path = entry.path.clone();
+                        self.apply_click_selection(
+                            &path,
+                            &visible_paths,
+                            click_toggle,
+                            click_shift,
+                        );
                     }
                     self.show_context_menu_on(card_response, entry);
                 }
@@ -4014,12 +4583,20 @@ impl FileManagerApp {
     /// Handles click / double-click after a row is drawn, and attaches the
     /// right-click context menu. `entry` is an owned clone, so mutating
     /// `self` here cannot conflict with the cached listing.
-    fn handle_entry_response(&mut self, response: egui::Response, entry: &Entry) {
-        if response.clicked() {
-            self.selected = Some(entry.path.clone());
-        }
+    fn handle_entry_response(
+        &mut self,
+        response: egui::Response,
+        entry: &Entry,
+        visible_paths: &[PathBuf],
+        toggle: bool,
+        shift: bool,
+    ) {
         if response.double_clicked() {
+            self.set_single_selection(&entry.path);
             self.open_entry(entry);
+        } else if response.clicked() {
+            let path = entry.path.clone();
+            self.apply_click_selection(&path, visible_paths, toggle, shift);
         }
         self.show_context_menu_on(response, entry);
     }
@@ -4033,7 +4610,14 @@ impl FileManagerApp {
     fn show_context_menu(&mut self, ui: &mut egui::Ui, entry: &Entry) {
         if ui.button("Open").clicked() {
             ui.close();
-            self.open_entry(entry);
+            let targets = self.context_target_paths(entry);
+            if targets.len() > 1 {
+                // Multi-selection open: same dispatch as Enter.
+                let ctx = ui.ctx().clone();
+                self.open_selection(&ctx);
+            } else {
+                self.open_entry(entry);
+            }
         }
         if !entry.is_dir && classify(&entry.path) != ReaderKind::Unsupported {
             if ui.button("Open in Reader").clicked() {
@@ -4053,19 +4637,17 @@ impl FileManagerApp {
         }
         if ui.button("Copy").clicked() {
             ui.close();
-            self.clipboard = Some((vec![entry.path.clone()], false));
+            let targets = self.context_target_paths(entry);
+            self.set_clipboard(targets, false);
         }
         if ui.button("Cut").clicked() {
             ui.close();
-            self.clipboard = Some((vec![entry.path.clone()], true));
+            let targets = self.context_target_paths(entry);
+            self.set_clipboard(targets, true);
         }
-        let clipboard_ready = self.clipboard.is_some();
-        if ui
-            .add_enabled(clipboard_ready, egui::Button::new("Paste"))
-            .clicked()
-        {
+        if ui.button("Paste").clicked() {
             ui.close();
-            self.paste();
+            self.request_paste();
         }
         if ui.button("Copy Path").clicked() {
             ui.close();
@@ -4073,14 +4655,20 @@ impl FileManagerApp {
         }
         if ui.button("Properties").clicked() {
             ui.close();
-            self.pending_op = Some(PendingOp::Properties {
-                entry: entry.clone(),
-            });
+            let targets = self.context_target_paths(entry);
+            if targets.len() > 1 {
+                let entries = self.entries_for_paths(&targets);
+                self.pending_op = Some(PendingOp::PropertiesMulti { entries });
+            } else {
+                self.pending_op = Some(PendingOp::Properties {
+                    entry: entry.clone(),
+                });
+            }
         }
         if ui.button("Delete").clicked() {
             ui.close();
-            let path = entry.path.clone();
-            self.trash_path(&path);
+            let targets = self.context_target_paths(entry);
+            self.trash_paths(&targets);
         }
         ui.separator();
         if ui
@@ -4088,9 +4676,8 @@ impl FileManagerApp {
             .clicked()
         {
             ui.close();
-            self.pending_op = Some(PendingOp::ConfirmPermanentDelete {
-                targets: vec![entry.path.clone()],
-            });
+            let targets = self.context_target_paths(entry);
+            self.pending_op = Some(PendingOp::ConfirmPermanentDelete { targets });
         }
     }
 
@@ -4098,9 +4685,9 @@ impl FileManagerApp {
     /// folder too, where there is no entry to right-click). Paste reuses
     /// the normal `paste`/`execute_paste` collision routing.
     fn show_central_context_menu(&mut self, ui: &mut egui::Ui) {
-        if self.clipboard.is_some() && ui.button("Paste").clicked() {
+        if ui.button("Paste").clicked() {
             ui.close();
-            self.paste();
+            self.request_paste();
         }
         if ui.button("New Folder").clicked() {
             ui.close();
@@ -4129,6 +4716,110 @@ impl FileManagerApp {
         self.refresh();
         if let Err(err) = result {
             self.error = Some(format!("gagal memindahkan ke sampah: {err}"));
+        }
+    }
+
+    /// Trashes every target (one refresh at the end; first error
+    /// wins). Used by Delete key / context menu on a selection.
+    fn trash_paths(&mut self, paths: &[PathBuf]) {
+        let mut first_err: Option<String> = None;
+        for path in paths {
+            if let Err(err) = trash_entry(path) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        self.refresh();
+        if let Some(err) = first_err {
+            self.error = Some(format!("gagal memindahkan ke sampah: {err}"));
+        }
+    }
+
+    /// Unified paste entry: the internal clipboard takes
+    /// precedence; with none set, fetch the OS clipboard
+    /// asynchronously (`start_os_paste`/`poll_os_paste`).
+    fn request_paste(&mut self) {
+        if self.clipboard.is_some() {
+            self.paste();
+        } else {
+            self.start_os_paste();
+        }
+    }
+
+    /// Starts the OS-clipboard fetch worker (at most one in
+    /// flight). The worker always sends exactly one result.
+    fn start_os_paste(&mut self) {
+        if self.os_paste_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.os_paste_rx = Some(rx);
+        self.os_paste_deadline = Some(Instant::now() + Duration::from_millis(700));
+        let spawned = std::thread::Builder::new()
+            .name("folder-os-paste".to_string())
+            .spawn(move || {
+                let _ = tx.send(fetch_os_clipboard());
+            });
+        if let Err(err) = spawned {
+            // Thread could not start: resolve immediately so the
+            // poll never hangs waiting for a result that cannot come.
+            if let Some(rx) = self.os_paste_rx.take() {
+                let _ = rx;
+            }
+            self.os_paste_deadline = None;
+            let _ = err;
+        }
+    }
+
+    /// Drains the OS-clipboard fetch without blocking the UI:
+    /// `recv_timeout(0)` plus the 700ms deadline. On success the
+    /// surviving paths become the internal clipboard and the
+    /// existing paste path runs (overwrite confirms included); an
+    /// empty result raises the Indonesian error dialog, while
+    /// tool-missing/failure/timeout is a silent no-op.
+    fn poll_os_paste(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.os_paste_rx.as_ref() else {
+            return;
+        };
+        match rx.recv_timeout(Duration::ZERO) {
+            Ok(Ok((paths, cut))) => {
+                self.os_paste_rx = None;
+                self.os_paste_deadline = None;
+                if self.clipboard.is_some() {
+                    // Internal clipboard won the race; keep it.
+                    return;
+                }
+                let existing: Vec<PathBuf> = paths
+                    .into_iter()
+                    .filter(|path| std::fs::metadata(path).is_ok())
+                    .collect();
+                if existing.is_empty() {
+                    self.error = Some("Clipboard tidak berisi file.".to_string());
+                } else {
+                    self.clipboard = Some((existing, cut));
+                    self.paste();
+                }
+            }
+            Ok(Err(_)) => {
+                self.os_paste_rx = None;
+                self.os_paste_deadline = None;
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.os_paste_rx = None;
+                self.os_paste_deadline = None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if self
+                    .os_paste_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    self.os_paste_rx = None;
+                    self.os_paste_deadline = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
         }
     }
 
@@ -4237,7 +4928,7 @@ impl FileManagerApp {
             CreateKind::File => create_empty_file(&dest),
         };
         if result.is_ok() {
-            self.selected = Some(dest.clone());
+            self.set_single_selection(&dest);
         }
         self.refresh();
         if let Err(err) = result {
@@ -4268,9 +4959,7 @@ impl FileManagerApp {
         }
         let result = rename_entry(from, &to);
         if result.is_ok() {
-            if self.selected.as_deref() == Some(from) {
-                self.selected = Some(to.clone());
-            }
+            self.retarget_selection_path(from, &to);
             // Retarget every open session of the renamed file
             // (active or background), or a later save would recreate
             // the old path. Cached RunPlan: same-dir rename keeps
@@ -4312,14 +5001,12 @@ impl FileManagerApp {
         }
         if result.is_ok() {
             if let Some(from) = &from {
-                if self.selected.as_deref() == Some(from.as_path()) {
-                    self.selected = Some(to.clone());
-                }
+                self.retarget_selection_path(from, &to);
                 // Same rename retarget as `rename_named` (overwrite-
                 // confirmed rename of the open file, any tab).
                 retarget_sessions(&mut self.sessions, from, &to);
             } else {
-                self.selected = Some(to.clone());
+                self.set_single_selection(&to);
             }
         }
         self.refresh();
@@ -4363,6 +5050,7 @@ impl FileManagerApp {
                 self.show_confirm_permanent_delete(ctx, targets)
             }
             PendingOp::Properties { entry } => self.show_properties(ctx, entry),
+            PendingOp::PropertiesMulti { entries } => self.show_properties_multi(ctx, entries),
         }
     }
 
@@ -4628,6 +5316,50 @@ impl FileManagerApp {
             });
         if open && !close_clicked {
             self.pending_op = Some(PendingOp::Properties { entry });
+        }
+    }
+
+    /// Aggregate properties for a multi-selection: item count,
+    /// folder count, and total size of the selected files
+    /// (directories carry no size and are skipped).
+    fn show_properties_multi(&mut self, ctx: &egui::Context, entries: Vec<Entry>) {
+        let folder_count = entries.iter().filter(|entry| entry.is_dir).count();
+        let total_size: u64 = entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .filter_map(|entry| entry.size)
+            .sum();
+        let count = entries.len();
+        let mut open = true;
+        let mut close_clicked = false;
+        egui::Window::new("Properties")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("properties-multi")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label("Items");
+                        ui.label(format!("{count}"));
+                        ui.end_row();
+                        ui.label("Folders");
+                        ui.label(format!("{folder_count}"));
+                        ui.end_row();
+                        ui.label("Files");
+                        ui.label(format!("{}", count - folder_count));
+                        ui.end_row();
+                        ui.label("Total size");
+                        ui.label(format_size(total_size));
+                        ui.end_row();
+                    });
+                if ui.button("Close").clicked() {
+                    close_clicked = true;
+                }
+            });
+        if open && !close_clicked {
+            self.pending_op = Some(PendingOp::PropertiesMulti { entries });
         }
     }
 
@@ -8005,6 +8737,7 @@ impl eframe::App for FileManagerApp {
         let capture_active = self.terminal_capture.is_some();
         self.forward_terminal_capture(ctx);
         self.handle_keyboard(ctx, capture_active);
+        self.poll_os_paste(ctx);
         self.poll_search(ctx);
         self.poll_index_build();
 
@@ -11280,11 +12013,338 @@ fn save_all_dirty_sessions(sessions: &mut [ReaderState]) -> Result<(), String> {
     }
 }
 
-/// Writes exactly `text` to `path` (the only write path for Reader edit
-/// mode). Errors name the path plus the OS error; callers wrap them for
-/// display in relaxed Indonesian.
+/// temp-file counter for `save_text_file` (unique temp names).
+static TEXT_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes exactly `text` to `path` atomically (temp file in the same
+/// directory, `sync_all`, original permissions copied when the file
+/// exists, then rename over). On any failure only the temp this call
+/// created is deleted and the original is left intact. Errors name
+/// the target path plus the OS error; callers wrap them for display
+/// in relaxed Indonesian.
 fn save_text_file(path: &Path, text: &str) -> Result<(), String> {
-    std::fs::write(path, text).map_err(|err| format!("{}: {err}", path.display()))
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let (temp_path, mut file) = create_text_temp_file(parent, path)?;
+    let result = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|err| format!("{}: {err}", path.display()))
+        .and_then(|()| {
+            drop(file);
+            if let Ok(metadata) = std::fs::metadata(path) {
+                std::fs::set_permissions(&temp_path, metadata.permissions())
+                    .map_err(|err| format!("{}: {err}", path.display()))?;
+            }
+            std::fs::rename(&temp_path, path).map_err(|err| format!("{}: {err}", path.display()))
+        });
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result
+}
+
+/// Create a fresh temp file next to the target, retrying with the
+/// next counter value if the name collides with a stale temp from
+/// another run. Errors name the TARGET path, not the temp path.
+fn create_text_temp_file(parent: &Path, target: &Path) -> Result<(PathBuf, std::fs::File), String> {
+    let mut last_err: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let counter = TEXT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let stem = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "text".to_string());
+        let temp_path = parent.join(format!(".{stem}.tmp-{}-{counter}", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(format!("{}: {err}", target.display())),
+        }
+    }
+    Err(format!(
+        "{}: {}",
+        target.display(),
+        last_err.expect("at least one attempt ran")
+    ))
+}
+
+/// Inclusive range between `anchor` and `target` in `order`
+/// (visible order), as paths in that order. Empty when either
+/// path is absent from `order`.
+fn selection_range(order: &[PathBuf], anchor: &Path, target: &Path) -> Vec<PathBuf> {
+    let Some(anchor_idx) = order.iter().position(|path| path == anchor) else {
+        return Vec::new();
+    };
+    let Some(target_idx) = order.iter().position(|path| path == target) else {
+        return Vec::new();
+    };
+    let (lo, hi) = if anchor_idx <= target_idx {
+        (anchor_idx, target_idx)
+    } else {
+        (target_idx, anchor_idx)
+    };
+    order[lo..=hi].to_vec()
+}
+
+/// Drops selection/anchor/cursor paths no longer present (after a
+/// listing refresh); survivors are kept untouched.
+fn prune_selection_state(
+    selection: &mut HashSet<PathBuf>,
+    anchor: &mut Option<PathBuf>,
+    cursor: &mut Option<PathBuf>,
+    present: &HashSet<PathBuf>,
+) {
+    selection.retain(|path| present.contains(path));
+    if anchor.as_ref().is_some_and(|path| !present.contains(path)) {
+        *anchor = None;
+    }
+    if cursor.as_ref().is_some_and(|path| !present.contains(path)) {
+        *cursor = None;
+    }
+}
+
+/// Cursor index after applying `delta` (clamped to the list, no
+/// wrap). From no cursor, a non-negative delta lands on the first
+/// entry and a negative one on the last.
+fn clamped_move_index(current: Option<usize>, delta: isize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match current {
+        None => Some(if delta >= 0 { 0 } else { len - 1 }),
+        Some(idx) => {
+            let next = idx as isize + delta;
+            Some(next.clamp(0, len as isize - 1) as usize)
+        }
+    }
+}
+
+/// Next index (starting after `after`, wrapping) whose name in
+/// `names` starts with `prefix_lower` (already lowercased). Names
+/// are compared lowercased. `None` when nothing matches.
+fn typeahead_match(names: &[String], prefix_lower: &str, after: Option<usize>) -> Option<usize> {
+    if names.is_empty() || prefix_lower.is_empty() {
+        return None;
+    }
+    let start = after.map(|idx| idx + 1).unwrap_or(0);
+    for offset in 0..names.len() {
+        let idx = (start + offset) % names.len();
+        if names[idx].to_lowercase().starts_with(prefix_lower) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Percent-encodes every byte except unreserved characters
+/// (alphanumerics and `/._-~`), as uppercase `%XX`.
+fn percent_encode_path_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for &byte in bytes {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-' | b'~');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Percent-decodes `%XX` sequences; an invalid sequence (non-hex
+/// digits or truncated) keeps its `%` literally and never panics.
+fn percent_decode_bytes(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let decoded = if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            match (
+                (bytes[idx + 1] as char).to_digit(16),
+                (bytes[idx + 2] as char).to_digit(16),
+            ) {
+                (Some(hi), Some(lo)) => Some((hi * 16 + lo) as u8),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                idx += 3;
+            }
+            None => {
+                out.push(bytes[idx]);
+                idx += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Builds a `text/uri-list` payload: one `file://` URI per path
+/// (percent-encoded absolute path), CRLF-joined.
+fn file_uri_list_payload(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| {
+            let abs = absolutize(path);
+            format!(
+                "file://{}",
+                percent_encode_path_bytes(abs.to_string_lossy().as_bytes())
+            )
+        })
+        .collect::<Vec<String>>()
+        .join("\r\n")
+}
+
+/// Parses a `text/uri-list` payload back into paths: `file://`
+/// lines only, blank lines and `#` comments ignored, trailing
+/// `\r` stripped, percent-decoded.
+fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("file://") else {
+            continue;
+        };
+        // `file:///abs/path` -> rest starts with '/'; a host form
+        // `file://host/abs/path` drops the host segment.
+        let path_part = if rest.starts_with('/') {
+            rest.to_string()
+        } else if let Some(slash) = rest.find('/') {
+            rest[slash..].to_string()
+        } else {
+            continue;
+        };
+        let decoded = percent_decode_bytes(&path_part);
+        out.push(PathBuf::from(
+            String::from_utf8_lossy(&decoded).into_owned(),
+        ));
+    }
+    out
+}
+
+/// Whether an executable named `tool` is on PATH.
+fn tool_on_path(tool: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| {
+        let candidate = dir.join(tool);
+        candidate.is_file()
+            && std::fs::metadata(&candidate)
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    })
+}
+
+/// Spawns `tool` with `args`, feeds `payload` on stdin, and does
+/// not wait (the tool daemonizes/forks to hold the selection).
+/// The child handle is dropped without waiting; errors are
+/// silent by design (the internal clipboard still works).
+fn spawn_clipboard_writer(tool: &str, args: &[&str], payload: &[u8]) {
+    use std::io::Write;
+    let child = std::process::Command::new(tool)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(payload);
+        }
+        // Deliberately no wait(): wl-copy forks to background
+        // holding the selection; xclip daemonizes similarly.
+    }
+}
+
+/// Mirrors the internal clipboard to the OS clipboard:
+/// `wl-copy --type text/uri-list` first choice, `xclip` fallback,
+/// silent skip when neither exists. For CUT an additional
+/// best-effort `wl-copy` sets `application/x-kde-cutselection`
+/// to `1` (a second selection owner may replace the first on
+/// some compositors — best effort only).
+fn write_os_clipboard(paths: &[PathBuf], cut: bool) {
+    if paths.is_empty() {
+        return;
+    }
+    let payload = file_uri_list_payload(paths);
+    if tool_on_path("wl-copy") {
+        spawn_clipboard_writer("wl-copy", &["--type", "text/uri-list"], payload.as_bytes());
+        if cut {
+            spawn_clipboard_writer(
+                "wl-copy",
+                &["--type", "application/x-kde-cutselection"],
+                b"1",
+            );
+        }
+    } else if tool_on_path("xclip") {
+        spawn_clipboard_writer(
+            "xclip",
+            &["-selection", "clipboard", "-t", "text/uri-list"],
+            payload.as_bytes(),
+        );
+    }
+}
+
+/// Fetches the OS clipboard in the paste worker: `wl-paste`
+/// (with cut detection via `--list-types`) or the `xclip`
+/// fallback (cut undetectable there). Returns `(paths, cut)`.
+fn fetch_os_clipboard() -> Result<(Vec<PathBuf>, bool), String> {
+    if tool_on_path("wl-paste") {
+        let mut cut = false;
+        if let Ok(output) = std::process::Command::new("wl-paste")
+            .args(["--list-types"])
+            .output()
+        {
+            if output.status.success()
+                && String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.trim() == "application/x-kde-cutselection")
+            {
+                cut = true;
+            }
+        }
+        let output = std::process::Command::new("wl-paste")
+            .args(["--type", "text/uri-list"])
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            return Err(format!("wl-paste exited with {}", output.status));
+        }
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok((parse_uri_list(&text), cut))
+    } else if tool_on_path("xclip") {
+        let output = std::process::Command::new("xclip")
+            .args(["-selection", "clipboard", "-o", "-t", "text/uri-list"])
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            return Err(format!("xclip exited with {}", output.status));
+        }
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        Ok((parse_uri_list(&text), false))
+    } else {
+        Err("no wl-paste or xclip on PATH".to_string())
+    }
 }
 
 /// Byte range of every line in `text` (each range includes its
@@ -14616,6 +15676,157 @@ mod tests {
             egui::Color32::from_rgba_unmultiplied(10, 20, 30, 255)
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_uri_list_payload_encodes_spaces_hash_and_percent() {
+        let payload = file_uri_list_payload(&[PathBuf::from("/tmp/my folder/a#b%c.txt")]);
+        assert_eq!(payload, "file:///tmp/my%20folder/a%23b%25c.txt");
+    }
+
+    #[test]
+    fn uri_list_roundtrip_and_ignores_non_file_lines() {
+        let paths = vec![
+            PathBuf::from("/tmp/my folder/a#b%c.txt"),
+            PathBuf::from("/home/kastra/notes.txt"),
+        ];
+        let payload = file_uri_list_payload(&paths);
+        assert_eq!(parse_uri_list(&payload), paths);
+
+        let mixed = "# comment\r\nhttps://example.invalid/x\r\n\r\nfile:///tmp/a%20b.txt\r\n";
+        assert_eq!(parse_uri_list(mixed), vec![PathBuf::from("/tmp/a b.txt")]);
+    }
+
+    #[test]
+    fn parse_uri_list_invalid_percent_sequences_stay_literal() {
+        let parsed = parse_uri_list("file:///tmp/a%zz%2.txt\nfile:///tmp/b%\n");
+        assert_eq!(
+            parsed,
+            vec![PathBuf::from("/tmp/a%zz%2.txt"), PathBuf::from("/tmp/b%"),]
+        );
+    }
+
+    #[test]
+    fn selection_range_is_inclusive_in_either_direction() {
+        let order: Vec<PathBuf> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| PathBuf::from(format!("/{name}")))
+            .collect();
+        assert_eq!(
+            selection_range(&order, Path::new("/b"), Path::new("/d")),
+            vec![
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+                PathBuf::from("/d")
+            ]
+        );
+        assert_eq!(
+            selection_range(&order, Path::new("/d"), Path::new("/b")),
+            vec![
+                PathBuf::from("/b"),
+                PathBuf::from("/c"),
+                PathBuf::from("/d")
+            ]
+        );
+        assert!(selection_range(&order, Path::new("/missing"), Path::new("/b")).is_empty());
+    }
+
+    #[test]
+    fn prune_selection_state_drops_only_missing_paths() {
+        let mut selection: HashSet<PathBuf> = ["/a", "/gone"].iter().map(PathBuf::from).collect();
+        let mut anchor = Some(PathBuf::from("/gone"));
+        let mut cursor = Some(PathBuf::from("/a"));
+        let present: HashSet<PathBuf> = ["/a", "/b"].iter().map(PathBuf::from).collect();
+        prune_selection_state(&mut selection, &mut anchor, &mut cursor, &present);
+        assert_eq!(selection, HashSet::from([PathBuf::from("/a")]));
+        assert_eq!(anchor, None);
+        assert_eq!(cursor, Some(PathBuf::from("/a")));
+    }
+
+    #[test]
+    fn clamped_move_and_typeahead_match_wrap() {
+        assert_eq!(clamped_move_index(None, 1, 3), Some(0));
+        assert_eq!(clamped_move_index(None, -1, 3), Some(2));
+        assert_eq!(clamped_move_index(Some(0), -5, 3), Some(0));
+        assert_eq!(clamped_move_index(Some(2), 5, 3), Some(2));
+        assert_eq!(clamped_move_index(Some(0), 1, 0), None);
+
+        let names = vec![
+            "apple".to_string(),
+            "Notes".to_string(),
+            "notes-archive".to_string(),
+        ];
+        assert_eq!(typeahead_match(&names, "no", Some(0)), Some(1));
+        assert_eq!(typeahead_match(&names, "notes", Some(1)), Some(2));
+        assert_eq!(typeahead_match(&names, "ap", Some(2)), Some(0));
+        assert_eq!(typeahead_match(&names, "zz", None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_text_file_preserves_mode_and_leaves_no_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-save-mode-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("note.txt");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        save_text_file(&path, "new contents").expect("save should succeed");
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o640);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new contents");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(leftovers.len(), 1, "no temp files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_text_file_unwritable_dir_errs_and_keeps_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "folder-ui-save-ro-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time before epoch")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let path = dir.join("note.txt");
+        std::fs::write(&path, b"original").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = save_text_file(&path, "changed");
+        // Restore writability before any early return / assertion.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if result.is_ok() {
+            // chmod did not block (e.g. running as root): nothing to prove.
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let err = result.expect_err("unwritable parent must fail");
+        assert!(err.contains("note.txt"), "error names path: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name() != "note.txt")
+            .collect();
+        assert!(leftovers.is_empty(), "no temp files left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
