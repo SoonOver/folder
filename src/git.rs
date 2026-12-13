@@ -242,6 +242,132 @@ pub fn recent_commits(root: &Path, limit: usize) -> Result<Vec<String>, String> 
     Ok(out.lines().map(|l| l.to_string()).collect())
 }
 
+/// Validates a caller-supplied path for a write action: it must be a
+/// non-empty repo-relative path with no `..` component. Absolute paths
+/// are rejected even when they point inside `root` — the contract is
+/// relative paths only, and git is invoked with `-C root`, so a relative
+/// path that passed this guard cannot escape the repo via `..`.
+fn validate_rel_path(rel_path: &Path) -> Result<(), String> {
+    if rel_path.as_os_str().is_empty() {
+        return Err("path is empty".to_string());
+    }
+    if rel_path.is_absolute() {
+        return Err(format!(
+            "path must be relative to the repository root: {}",
+            rel_path.display()
+        ));
+    }
+    for component in rel_path.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(format!(
+                "path must not escape the repository root: {}",
+                rel_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Stages `rel_path` (repo-relative): `git -C <root> add -A -- <rel>`.
+/// `-A` is used uniformly (rather than plain `add --`) so that a path
+/// deleted from disk stages its deletion instead of erroring with
+/// "did not match any files"; for existing paths `-A -- <path>` stages
+/// creation/modification of exactly that path, same as plain `add`.
+/// Rejects absolute paths, empty paths, and `..` escapes before git runs.
+pub fn stage_file(root: &Path, rel_path: &Path) -> Result<(), String> {
+    validate_rel_path(rel_path)?;
+    run_git_os(
+        root,
+        &[
+            OsStr::new("add"),
+            OsStr::new("-A"),
+            OsStr::new("--"),
+            rel_path.as_os_str(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Unstages `rel_path` (repo-relative) via
+/// `git -C <root> reset HEAD -- <rel>`. `reset` fails on an unborn HEAD
+/// (fresh `git init`, no commits yet), so on failure this falls back to
+/// `git rm --cached --ignore-unmatch -- <rel>`, which unstages a
+/// newly-added file in exactly that case; `--ignore-unmatch` keeps the
+/// fallback a no-op (success) for paths not in the index. If both fail,
+/// the combined error is returned. Same path guard as [`stage_file`].
+pub fn unstage_file(root: &Path, rel_path: &Path) -> Result<(), String> {
+    validate_rel_path(rel_path)?;
+    match run_git_os(
+        root,
+        &[
+            OsStr::new("reset"),
+            OsStr::new("HEAD"),
+            OsStr::new("--"),
+            rel_path.as_os_str(),
+        ],
+    ) {
+        Ok(_) => Ok(()),
+        Err(reset_err) => run_git_os(
+            root,
+            &[
+                OsStr::new("rm"),
+                OsStr::new("--cached"),
+                OsStr::new("--ignore-unmatch"),
+                OsStr::new("--"),
+                rel_path.as_os_str(),
+            ],
+        )
+        .map(|_| ())
+        .map_err(|rm_err| {
+            format!("reset failed: {reset_err}; rm --cached fallback failed: {rm_err}")
+        }),
+    }
+}
+
+/// Number of paths with staged changes:
+/// `git -C <root> diff --cached --name-only -z`, counting non-empty
+/// NUL-separated entries. Works on an unborn HEAD too — modern git
+/// compares `--cached` against the empty tree pre-first-commit
+/// (verified by the unborn-repo test).
+pub fn staged_count(root: &Path) -> Result<usize, String> {
+    let raw = run_git_raw(
+        root,
+        &[
+            OsStr::new("diff"),
+            OsStr::new("--cached"),
+            OsStr::new("--name-only"),
+            OsStr::new("-z"),
+        ],
+    )
+    .map_err(|e| format!("staged diff failed: {e}"))?;
+    Ok(raw.split(|b| *b == 0).filter(|e| !e.is_empty()).count())
+}
+
+/// Commits whatever is currently staged: `git -C <root> commit -m <msg>`,
+/// with the message as a single argv element (no shell). Returns git's
+/// stdout trimmed (e.g. `[main abc1234] my change`). No `--allow-empty`,
+/// no hook bypass (`--no-verify`), no amend/sign-off/GPG flags — repo and
+/// user config (including hooks and commit identity) apply as-is, so a
+/// hook rejection or missing identity surfaces as `Err` with git's
+/// stderr (capped by the `run_git` helper).
+///
+/// Guards, both checked before git runs: a whitespace-only message →
+/// `Err("commit message is empty")`; nothing staged → `Err("nothing
+/// staged")`.
+pub fn commit_staged(root: &Path, message: &str) -> Result<String, String> {
+    if message.trim().is_empty() {
+        return Err("commit message is empty".to_string());
+    }
+    if staged_count(root)? == 0 {
+        return Err("nothing staged".to_string());
+    }
+    let out = run_git_os(
+        root,
+        &[OsStr::new("commit"), OsStr::new("-m"), OsStr::new(message)],
+    )?;
+    Ok(out.trim().to_string())
+}
+
 /// `.gitignore` matcher rooted at a repo root, wrapping the `ignore`
 /// crate's [`Gitignore`] plus the root used to relativize absolute paths.
 #[derive(Clone, Debug)]
@@ -580,5 +706,165 @@ mod tests {
         let dir = temp_dir("nonrepo");
         assert!(detect_repo(&dir).is_none());
         assert!(status_entries(&dir).is_err());
+    }
+
+    fn head(dir: &Path) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("run git rev-parse");
+        assert!(out.status.success(), "rev-parse HEAD failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn stage_unstage_cycle() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("stage-cycle");
+        init_repo(&dir);
+        write(&dir, "a.txt", "one\n");
+        commit_all(&dir, "initial");
+        write(&dir, "a.txt", "one\nchanged\n");
+
+        let entries = status_entries(&dir).expect("status");
+        let e = entry(&entries, "a.txt");
+        assert_eq!(e.status, 'M');
+        assert!(!e.staged);
+        assert_eq!(staged_count(&dir).expect("staged count"), 0);
+
+        stage_file(&dir, Path::new("a.txt")).expect("stage");
+        let entries = status_entries(&dir).expect("status after stage");
+        let e = entry(&entries, "a.txt");
+        assert_eq!(e.status, 'M');
+        assert!(e.staged);
+        assert_eq!(staged_count(&dir).expect("staged count"), 1);
+
+        unstage_file(&dir, Path::new("a.txt")).expect("unstage");
+        let entries = status_entries(&dir).expect("status after unstage");
+        let e = entry(&entries, "a.txt");
+        assert_eq!(e.status, 'M');
+        assert!(!e.staged);
+        assert_eq!(staged_count(&dir).expect("staged count"), 0);
+    }
+
+    #[test]
+    fn stage_deletion() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("stage-del");
+        init_repo(&dir);
+        write(&dir, "gone.txt", "bye\n");
+        commit_all(&dir, "initial");
+        fs::remove_file(dir.join("gone.txt")).unwrap();
+
+        stage_file(&dir, Path::new("gone.txt")).expect("stage deletion");
+        let entries = status_entries(&dir).expect("status");
+        let e = entry(&entries, "gone.txt");
+        assert_eq!(e.status, 'D');
+        assert!(e.staged);
+        assert_eq!(staged_count(&dir).expect("staged count"), 1);
+    }
+
+    #[test]
+    fn commit_flow_and_guards() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("commit");
+        init_repo(&dir);
+        write(&dir, "a.txt", "one\n");
+        write(&dir, "b.txt", "one\n");
+        commit_all(&dir, "initial");
+
+        // Nothing staged: Err before running git, HEAD unchanged.
+        let before = head(&dir);
+        let err = commit_staged(&dir, "should fail").expect_err("nothing staged");
+        assert!(err.contains("nothing staged"), "{err}");
+        assert_eq!(head(&dir), before);
+
+        write(&dir, "a.txt", "two\n");
+        write(&dir, "b.txt", "two\n");
+        stage_file(&dir, Path::new("a.txt")).unwrap();
+        stage_file(&dir, Path::new("b.txt")).unwrap();
+        assert_eq!(staged_count(&dir).expect("staged count"), 2);
+
+        // Empty message: Err before running git, HEAD unchanged.
+        let err = commit_staged(&dir, "  \n ").expect_err("empty message");
+        assert!(err.contains("commit message is empty"), "{err}");
+        assert_eq!(head(&dir), before);
+
+        let out = commit_staged(&dir, "my change").expect("commit");
+        assert!(out.contains("my change"), "{out}");
+        assert_ne!(head(&dir), before);
+
+        let log = recent_commits(&dir, 1).expect("log");
+        assert_eq!(log.len(), 1);
+        assert!(log[0].contains("my change"), "{log:?}");
+        assert!(status_entries(&dir).expect("status").is_empty());
+        assert_eq!(staged_count(&dir).expect("staged count"), 0);
+    }
+
+    #[test]
+    fn unborn_repo_stage_and_unstage() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("unborn");
+        init_repo(&dir);
+        write(&dir, "new.txt", "new\n");
+
+        stage_file(&dir, Path::new("new.txt")).expect("stage in unborn repo");
+        assert_eq!(staged_count(&dir).expect("staged count"), 1);
+        let entries = status_entries(&dir).expect("status");
+        let e = entry(&entries, "new.txt");
+        assert_eq!(e.status, 'A');
+        assert!(e.staged);
+
+        // reset HEAD fails with unborn HEAD; rm --cached fallback unstages.
+        unstage_file(&dir, Path::new("new.txt")).expect("unstage in unborn repo");
+        assert_eq!(staged_count(&dir).expect("staged count"), 0);
+        let entries = status_entries(&dir).expect("status after unstage");
+        let e = entry(&entries, "new.txt");
+        assert_eq!(e.status, '?');
+        assert!(!e.staged);
+    }
+
+    #[test]
+    fn rel_path_traversal_guard() {
+        if !git_available() {
+            return;
+        }
+        let dir = temp_dir("guard");
+        init_repo(&dir);
+        write(&dir, "inside.txt", "x\n");
+        commit_all(&dir, "initial");
+
+        for bad in [
+            Path::new("../outside.txt"),
+            Path::new("a/../../outside.txt"),
+            Path::new(""),
+        ] {
+            assert!(
+                stage_file(&dir, bad).is_err(),
+                "stage_file({bad:?}) must err"
+            );
+            assert!(
+                unstage_file(&dir, bad).is_err(),
+                "unstage_file({bad:?}) must err"
+            );
+        }
+        // Absolute paths are rejected even when they point inside root:
+        // the contract is repo-relative paths only.
+        let abs = dir.join("inside.txt");
+        assert!(abs.is_absolute());
+        assert!(stage_file(&dir, &abs).is_err());
+        assert!(unstage_file(&dir, &abs).is_err());
+        // Guard errors happen before git runs: nothing staged.
+        assert_eq!(staged_count(&dir).expect("staged count"), 0);
     }
 }
