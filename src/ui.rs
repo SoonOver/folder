@@ -65,6 +65,11 @@ const MAX_RENDERED_SEARCH_ROWS: usize = 500;
 /// a whole large buffer on every keystroke is the main edit-lag cost.
 const HIGHLIGHT_MAX_BYTES: usize = 256 * 1024;
 
+/// Text VIEW mode wraps the whole buffer as one label up to this
+/// many lines (egui's layout cache keeps it cheap); larger files
+/// keep the virtualized clipped rows plus a hint to use Edit.
+const TEXT_VIEW_WRAP_MAX_LINES: usize = 2_000;
+
 /// DOCX edit mode renders at most this many paragraph editors; the
 /// rest stay in the model untouched (and are preserved verbatim by
 /// the core save), so a huge document does not build thousands of
@@ -3393,6 +3398,20 @@ impl FileManagerApp {
             return;
         }
         let rendered = self.search_results.len().min(MAX_RENDERED_SEARCH_ROWS);
+        // Fixed column layout (mirrors `show_list` widths): badge
+        // 52px, name 360px (char-truncated to fit), then the path at
+        // a fixed offset on every row instead of drifting with the
+        // name length.
+        const SEARCH_BADGE_W: f32 = 52.0;
+        const SEARCH_NAME_W: f32 = 360.0;
+        const SEARCH_COL_GAP: f32 = 8.0;
+        let row_h = ui.text_style_height(&egui::TextStyle::Body);
+        let (char_w, _) = mono_char_size(ui);
+        let name_max_chars = if char_w > 0.0 {
+            ((SEARCH_NAME_W / char_w) as usize).max(1)
+        } else {
+            1
+        };
         let mut pending_open: Option<SearchHit> = None;
         let mut pending_select: Option<PathBuf> = None;
         for (index, hit) in self.search_results.iter().take(rendered).enumerate() {
@@ -3402,14 +3421,24 @@ impl FileManagerApp {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| hit.path.display().to_string());
+            let name = truncate_to_width(&name, name_max_chars);
             let path_text = hit.path.display().to_string();
-            // Full-row click area: the wrapped row's rect expanded
+            // Full-row click area: the row's rect expanded
             // to the full available width (inner labels are
             // non-interactive). Single click selects the hit (row
             // highlight), double-click opens it.
-            let row_inner = ui.horizontal_wrapped(|ui| {
-                ui.add(egui::Label::new(badge_text).selectable(false));
-                ui.add(egui::Label::new(name).selectable(false));
+            let row_inner = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_sized(
+                    [SEARCH_BADGE_W, row_h],
+                    egui::Label::new(badge_text).selectable(false),
+                );
+                ui.add_space(SEARCH_COL_GAP);
+                ui.add_sized(
+                    [SEARCH_NAME_W, row_h],
+                    egui::Label::new(name).selectable(false).truncate(),
+                );
+                ui.add_space(SEARCH_COL_GAP);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(path_text).color(egui::Color32::from_gray(145)),
@@ -5163,13 +5192,38 @@ impl FileManagerApp {
                             .show(ui, |ui| {
                                 ui.label("(file kosong)");
                             });
+                    } else if line_ranges.len() <= TEXT_VIEW_WRAP_MAX_LINES {
+                        // Wrapped view (normal-sized files): one
+                        // wrapped label of the full buffer, so long
+                        // lines wrap instead of clipping at the right
+                        // edge with an invisible horizontal scroll.
+                        egui::ScrollArea::vertical()
+                                .scroll_bar_visibility(
+                                    egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                                )
+                            .max_height(editor_max_height)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(buffer.as_str()).monospace(),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                            });
                     } else {
-                        // Virtualized view: only visible lines are
-                        // laid out, sliced from `buffer` via the ranges
-                        // computed at open / on returning to view. Long
-                        // lines do not wrap (`TextWrapMode::Extend` plus
-                        // horizontal scrolling), which reads sanely for
-                        // code/log files.
+                        // Virtualized view (large files): only visible
+                        // lines are laid out, sliced from `buffer` via
+                        // the ranges computed at open / on returning
+                        // to view. Long lines do not wrap
+                        // (`TextWrapMode::Extend` plus horizontal
+                        // scrolling), which reads sanely for code/log
+                        // files; the hint points at Edit's wrapping.
+                        ui.label(
+                            egui::RichText::new(
+                                "Baris panjang terpotong \u{2014} pakai Edit untuk wrap",
+                            )
+                            .weak(),
+                        );
                         let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
                         let total_rows = line_ranges.len();
                         egui::ScrollArea::both()
@@ -9510,18 +9564,29 @@ fn render_grid(
                             } else {
                                 resp.rect.center().y - galley.size().y / 2.0
                             };
+                            // Fallback colour for galley sections whose
+                            // RichText carries no explicit colour: a
+                            // plain RichText becomes `Color32::PLACEHOLDER`
+                            // (egui's neon-green sentinel) at layout, so
+                            // passing PLACEHOLDER here would paint data
+                            // cells green. Theme text colour instead
+                            // (strong colour on the bold header row);
+                            // explicit colours (light-fill dark text,
+                            // strong cells) still win over the fallback.
+                            let fallback_color = if bold_first_row && row == 0 {
+                                ui.visuals().strong_text_color()
+                            } else {
+                                ui.visuals().text_color()
+                            };
                             if visual.wrap {
                                 ui.painter().with_clip_rect(resp.rect).galley(
                                     egui::pos2(x, y),
                                     galley,
-                                    egui::Color32::PLACEHOLDER,
+                                    fallback_color,
                                 );
                             } else {
-                                ui.painter().galley(
-                                    egui::pos2(x, y),
-                                    galley,
-                                    egui::Color32::PLACEHOLDER,
-                                );
+                                ui.painter()
+                                    .galley(egui::pos2(x, y), galley, fallback_color);
                             }
                             if visual.fill.is_some() && selected {
                                 ui.painter().rect_stroke(
@@ -11708,6 +11773,10 @@ fn flush_md_segments(
             continue;
         }
         ui.horizontal_wrapped(|ui| {
+            // Zero horizontal item spacing: pulldown segment texts
+            // already carry their own spaces, so the default item
+            // spacing would add a gap before punctuation (", " etc.).
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
             for seg in row {
                 show_md_segment(ui, seg, size, force_strong, dim_block);
             }
@@ -11715,8 +11784,71 @@ fn flush_md_segments(
     }
 }
 
+/// Pure alias table: markdown fence info token (already lowercased
+/// by the caller match) -> syntect file extension. `None` for plain
+/// tokens (`text`/`txt`/empty) and for anything not listed (the
+/// caller then tries the raw token as a name/extension).
+fn md_info_token_extension(token: &str) -> Option<&'static str> {
+    Some(match token {
+        "rust" => "rs",
+        "python" => "py",
+        "javascript" | "js" => "js",
+        "typescript" | "ts" => "ts",
+        "c" => "c",
+        "cpp" | "c++" => "cpp",
+        "go" => "go",
+        "java" => "java",
+        "bash" | "sh" | "shell" => "sh",
+        "html" => "html",
+        "css" => "css",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "markdown" | "md" => "md",
+        _ => return None,
+    })
+}
+
+/// Resolve a fenced-code info string to a syntax: first token of
+/// `info`, matched case-insensitively by syntax NAME, then via the
+/// alias table (`md_info_token_extension`) by extension, then the
+/// raw token as an extension / syntect token. Plain tokens
+/// (`text`/`txt`/empty) and unknown tokens yield `None` (caller
+/// falls back to the plain-text syntax).
+fn syntax_for_info_token<'a>(
+    syntax_set: &'a syntect::parsing::SyntaxSet,
+    info: &str,
+) -> Option<&'a syntect::parsing::SyntaxReference> {
+    let token = info
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('.');
+    if token.is_empty() || token.eq_ignore_ascii_case("text") || token.eq_ignore_ascii_case("txt") {
+        return None;
+    }
+    // By name first (syntect names like "Rust", "Python").
+    if let Some(found) = syntax_set
+        .syntaxes()
+        .iter()
+        .find(|syntax| syntax.name.eq_ignore_ascii_case(token))
+    {
+        return Some(found);
+    }
+    // Alias table -> extension.
+    if let Some(ext) = md_info_token_extension(&token.to_ascii_lowercase()) {
+        if let Some(found) = syntax_set.find_syntax_by_extension(ext) {
+            return Some(found);
+        }
+    }
+    // Raw token as extension, then syntect's own token lookup.
+    syntax_set
+        .find_syntax_by_extension(token)
+        .or_else(|| syntax_set.find_syntax_by_token(token))
+}
+
 /// Highlighted layout job for a fenced code block, by info-string
-/// token (`find_syntax_by_token`, else the plain-text syntax). Same
+/// token (`syntax_for_info_token`, else the plain-text syntax). Same
 /// syntect theme/loop as the edit-mode highlighter, bounded by the
 /// caller (line-capped text).
 fn build_highlighted_job_for_token(
@@ -11739,13 +11871,8 @@ fn build_highlighted_job_for_token(
         append_plain_section(&mut job, text, font_id, fallback_color);
         return job;
     };
-    let syntax = if token.is_empty() {
-        syntax_set.find_syntax_plain_text()
-    } else {
-        syntax_set
-            .find_syntax_by_token(token)
-            .unwrap_or_else(|| syntax_set.find_syntax_plain_text())
-    };
+    let syntax = syntax_for_info_token(syntax_set, token)
+        .unwrap_or_else(|| syntax_set.find_syntax_plain_text());
     let mut highlighter = syntect::easy::HighlightLines::new(syntax, theme);
     for line in syntect::util::LinesWithEndings::from(text) {
         match highlighter.highlight_line(line, syntax_set) {
@@ -12450,6 +12577,10 @@ fn render_markdown_blocks(
                 for (idx, cells) in rows.iter().enumerate() {
                     let is_header = idx < *header_rows;
                     ui.horizontal_wrapped(|ui| {
+                        // Zero horizontal item spacing, as in
+                        // `flush_md_segments`: segment texts (and the
+                        // " · " separator below) carry their own spaces.
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 2.0);
                         for (cell_idx, cell_segs) in cells.iter().enumerate() {
                             if cell_idx > 0 {
                                 ui.label(egui::RichText::new(" \u{00b7} ").weak());
@@ -12668,6 +12799,44 @@ fn draw_arrowhead(
     ));
 }
 
+/// Midpoint of a polyline BY LENGTH: walk the segments
+/// accumulating length and interpolate the point (and its segment)
+/// at half the total length. For a 2-point straight edge that is
+/// the midpoint; for an elbow it lands mid-longest-segment instead
+/// of on a vertex. `None` for fewer than 2 points; a zero-length
+/// polyline yields its first point.
+fn polyline_midpoint(points: &[(f32, f32)]) -> Option<(f32, f32)> {
+    let first = *points.first()?;
+    if points.len() < 2 {
+        return None;
+    }
+    let mut total = 0.0f32;
+    for pair in points.windows(2) {
+        let (ax, ay) = pair[0];
+        let (bx, by) = pair[1];
+        total += ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+    }
+    if total <= 0.0 {
+        return Some(first);
+    }
+    let mut remaining = total / 2.0;
+    for pair in points.windows(2) {
+        let (ax, ay) = pair[0];
+        let (bx, by) = pair[1];
+        let seg_len = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        if remaining <= seg_len {
+            let t = if seg_len > 0.0 {
+                remaining / seg_len
+            } else {
+                0.0
+            };
+            return Some((ax + (bx - ax) * t, ay + (by - ay) * t));
+        }
+        remaining -= seg_len;
+    }
+    Some(*points.last().expect("at least two points"))
+}
+
 fn draw_flowchart(ui: &mut egui::Ui, g: &crate::mermaid::Flowchart) {
     use crate::mermaid::MermaidShape;
     let (placed, edges, (total_w, total_h)) =
@@ -12776,8 +12945,14 @@ fn draw_flowchart(ui: &mut egui::Ui, g: &crate::mermaid::Flowchart) {
     // before the nodes would let the node fill cover it.
     for edge in &edges {
         if let Some(label) = &edge.label {
-            if !label.is_empty() && !edge.points.is_empty() {
-                let (mx, my) = edge.points[edge.points.len() / 2];
+            if !label.is_empty() {
+                // Anchor by polyline length, not by vertex index: a
+                // middle vertex can sit on a node corner (diamond
+                // vertex) or behind a node, while the length
+                // midpoint lands mid-segment and stays visible.
+                let Some((mx, my)) = polyline_midpoint(&edge.points) else {
+                    continue;
+                };
                 let mid = sc.pt(mx, my);
                 let size = 11.0 * sc.scale;
                 let galley = diagram_galley(ui, label, size, MERMAID_TEXT_COLOR, None);
@@ -13436,6 +13611,26 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
 
 fn badge(entry: &Entry) -> String {
     badge_for_path(&entry.path, entry.is_dir)
+}
+
+/// Truncate `text` to at most `max_chars` chars (char-count based,
+/// never splitting a char): unchanged when it already fits, else
+/// the first `max_chars - 1` chars plus a single `\u{2026}` ellipsis
+/// (so the result is exactly `max_chars` chars when truncated).
+/// `max_chars == 0` yields empty; `1` yields just the ellipsis.
+fn truncate_to_width(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars == 1 {
+        return "\u{2026}".to_string();
+    }
+    let mut out: String = text.chars().take(max_chars - 1).collect();
+    out.push('\u{2026}');
+    out
 }
 
 fn badge_for_path(path: &Path, is_dir: bool) -> String {
@@ -15781,6 +15976,117 @@ mod tests {
         // grey 153 is exactly 0.6 -> theme text; 154 is just over.
         assert_eq!(fill_text_color(egui::Color32::from_gray(153)), None);
         assert_eq!(fill_text_color(egui::Color32::from_gray(154)), Some(dark));
+    }
+
+    #[test]
+    fn truncate_to_width_fits_and_ellipsizes_by_chars() {
+        assert_eq!(truncate_to_width("abc", 10), "abc");
+        assert_eq!(truncate_to_width("abcde", 5), "abcde");
+        assert_eq!(truncate_to_width("abcdef", 5), "abcd\u{2026}");
+        assert_eq!(truncate_to_width("abcdef", 5).chars().count(), 5);
+        assert_eq!(truncate_to_width("abcdef", 1), "\u{2026}");
+        assert_eq!(truncate_to_width("abcdef", 0), "");
+        assert_eq!(truncate_to_width("", 3), "");
+        // Multibyte chars count as one char and are never split.
+        let cut = truncate_to_width("\u{e9}\u{e9}\u{e9}\u{e9}", 3);
+        assert_eq!(cut, "\u{e9}\u{e9}\u{2026}");
+        assert_eq!(cut.chars().count(), 3);
+    }
+
+    #[test]
+    fn polyline_midpoint_by_length_straight_and_elbow() {
+        // Straight 2-point edge: plain midpoint.
+        assert_eq!(
+            polyline_midpoint(&[(0.0, 0.0), (10.0, 0.0)]),
+            Some((5.0, 0.0))
+        );
+        // Elbow with a long vertical leg: total 30 + 10 = 40, half
+        // (20) lands 20 down the vertical segment, not on the
+        // middle vertex (which is 30 along).
+        assert_eq!(
+            polyline_midpoint(&[(0.0, 0.0), (0.0, 30.0), (10.0, 30.0)]),
+            Some((0.0, 20.0))
+        );
+        // Degenerate inputs.
+        assert_eq!(polyline_midpoint(&[]), None);
+        assert_eq!(polyline_midpoint(&[(1.0, 2.0)]), None);
+        assert_eq!(
+            polyline_midpoint(&[(1.0, 2.0), (1.0, 2.0)]),
+            Some((1.0, 2.0))
+        );
+    }
+
+    #[test]
+    fn md_info_token_mapping_resolves_known_and_rejects_gibberish() {
+        // Pure alias table.
+        for (token, ext) in [
+            ("rust", "rs"),
+            ("python", "py"),
+            ("javascript", "js"),
+            ("js", "js"),
+            ("typescript", "ts"),
+            ("ts", "ts"),
+            ("c", "c"),
+            ("cpp", "cpp"),
+            ("c++", "cpp"),
+            ("go", "go"),
+            ("java", "java"),
+            ("bash", "sh"),
+            ("sh", "sh"),
+            ("shell", "sh"),
+            ("html", "html"),
+            ("css", "css"),
+            ("json", "json"),
+            ("toml", "toml"),
+            ("yaml", "yaml"),
+            ("yml", "yaml"),
+            ("markdown", "md"),
+            ("md", "md"),
+        ] {
+            assert_eq!(md_info_token_extension(token), Some(ext), "{token}");
+        }
+        for token in ["", "text", "txt", "gibberish", "rustacean"] {
+            assert_eq!(md_info_token_extension(token), None, "{token}");
+        }
+        // Wrapper against the real (static) syntax set: known fence
+        // tokens resolve (by name or extension), gibberish/plain do not.
+        let set = reader_syntax_set();
+        // ("ts"/"typescript" map to extension "ts" in the pure table
+        // above, but syntect's default set ships no TypeScript
+        // syntax, so the wrapper legitimately falls back to plain.)
+        for info in [
+            "rust",
+            "Rust",
+            "python",
+            "py",
+            "javascript",
+            "js",
+            "c++",
+            "bash        ",
+            "json",
+            "md",
+        ] {
+            assert!(syntax_for_info_token(set, info).is_some(), "{info}");
+        }
+        for info in ["", "text", "txt", "gibberish-not-a-lang"] {
+            assert!(
+                syntax_for_info_token(set, info).is_none(),
+                "{info} should stay plain"
+            );
+        }
+        // The resolved Rust fence is the Rust syntax, and its job
+        // carries more than one colour (i.e. really highlighted).
+        assert_eq!(
+            syntax_for_info_token(set, "rust").map(|s| s.name.as_str()),
+            Some("Rust")
+        );
+        let font = egui::FontId::monospace(14.0);
+        let code = "fn main() { let x: i32 = 42; println!(\"{x}\"); } // halo\n";
+        let job = build_highlighted_job_for_token(code, "rust", &font);
+        assert_eq!(job.text, code);
+        let mut colors: Vec<egui::Color32> = job.sections.iter().map(|s| s.format.color).collect();
+        colors.dedup();
+        assert!(colors.len() > 1, "rust fence should highlight: {colors:?}");
     }
 
     #[test]
