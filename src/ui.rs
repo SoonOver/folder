@@ -3202,11 +3202,12 @@ impl FileManagerApp {
             }
             GitTab::Changes => {
                 let avail = ui.available_size();
-                // Reserve the commit footer (separator + one row,
-                // incl. spacing) below the list/diff columns: the
-                // columns get only what remains, so the footer can
-                // never be pushed below the panel's bottom edge.
-                const GIT_FOOTER_H: f32 = 48.0;
+                // Reserve the commit footer (separator + spacings +
+                // one ~28px row ≈ 48-52px; 56 leaves slack) below the
+                // list/diff columns: the columns get only what
+                // remains, so the footer can never be pushed below
+                // the panel's bottom edge.
+                const GIT_FOOTER_H: f32 = 56.0;
                 let body_h = (avail.y - GIT_FOOTER_H).max(0.0);
                 let left_width = (avail.x * 0.35).clamp(avail.x.min(120.0), avail.x.max(0.0));
                 let mut clicked: Option<GitEntry> = None;
@@ -4498,6 +4499,7 @@ impl FileManagerApp {
                 cache_order,
                 pending,
                 failed_page,
+                page_jump_draft,
                 ..
             } => {
                 // Drain the single worker into the app buffer, then
@@ -4567,6 +4569,10 @@ impl FileManagerApp {
                             if result_page == *page {
                                 if let Some(shown) = *displayed_page {
                                     *page = shown;
+                                    // Reseed the jump field too, so it
+                                    // matches the restored Page label
+                                    // (same formatting as Prev/Next).
+                                    *page_jump_draft = shown.to_string();
                                 }
                                 *failed_page = Some(result_page);
                                 self.reader_page_error =
@@ -6946,17 +6952,26 @@ impl FileManagerApp {
                             // viewport both axes, centered
                             // horizontally, inside a vertical scroll
                             // area as a safety net for non-finite
-                            // available sizes. The fit is computed
-                            // from the outer (window) ui — inside the
-                            // scroll area the height is unbounded.
-                            let fitted =
-                                pdf_page_fit_size(texture.size_vec2(), ui.available_size());
+                            // available sizes. The fit HEIGHT comes
+                            // from the outer (window) ui (inside the
+                            // scroll area the height is unbounded),
+                            // but the fit WIDTH is measured inside
+                            // the scroll closure, where the available
+                            // width already excludes the AlwaysVisible
+                            // scrollbar gutter — fitting against the
+                            // outer width would let a width-driven
+                            // page run under the scrollbar.
+                            let outer_height = ui.available_size().y;
                             egui::ScrollArea::vertical()
                                 .scroll_bar_visibility(
                                     egui::containers::scroll_area::ScrollBarVisibility::AlwaysVisible,
                                 )
                                 .id_salt("pdf-page")
                                 .show(ui, |ui| {
+                                    let fitted = pdf_page_fit_size(
+                                        texture.size_vec2(),
+                                        egui::vec2(ui.available_width(), outer_height),
+                                    );
                                     ui.horizontal(|ui| {
                                         let offset =
                                             ((ui.available_width() - fitted.x) / 2.0).max(0.0);
@@ -13288,8 +13303,11 @@ fn reader_window_size(screen: egui::Vec2, wide: bool) -> egui::Vec2 {
             600.0
         },
     );
-    let max_w = (screen.x - 48.0).max(280.0);
-    let max_h = (screen.y - 48.0).max(280.0);
+    // 160px floor: on tiny screens the 24px margins win over a large
+    // minimum window (the clamp() ranges above stay constant-ordered,
+    // so they cannot panic; the margin cap is applied via .min()).
+    let max_w = (screen.x - 48.0).max(160.0);
+    let max_h = (screen.y - 48.0).max(160.0);
     egui::vec2(
         if wide {
             (screen.x * 0.88).min(1180.0)
@@ -13338,7 +13356,10 @@ fn reader_window_pos(screen: egui::Vec2, size: egui::Vec2) -> egui::Pos2 {
 /// pages. Non-finite/non-positive available axes (an unbounded
 /// scroll viewport) fall back to the page's own size on that axis,
 /// so the other axis alone drives the scale instead of producing
-/// an infinite size.
+/// an infinite size. Callers pass the content viewport size (for a
+/// page inside a ScrollArea: the inner width, which excludes the
+/// reserved scrollbar gutter), so a width-driven page fits exactly
+/// instead of running under the scrollbar.
 fn pdf_page_fit_size(page: egui::Vec2, available: egui::Vec2) -> egui::Vec2 {
     if page.x <= 0.0 || page.y <= 0.0 || !page.x.is_finite() || !page.y.is_finite() {
         return egui::Vec2::ZERO;
@@ -16123,6 +16144,10 @@ mod tests {
         assert_eq!(size.y, 600.0 * 0.78);
         let size = reader_window_size(egui::vec2(640.0, 480.0), false);
         assert!(size.x <= 640.0 - 48.0 && size.y <= 480.0 - 48.0);
+        // Tiny screen: the 24px margins win over the minimum sizes.
+        let size = reader_window_size(egui::vec2(320.0, 240.0), false);
+        assert_eq!(size, egui::vec2(320.0 - 48.0, 240.0 - 48.0));
+        assert!(size.x <= 320.0 - 48.0 && size.y <= 240.0 - 48.0);
         // Centered position: pos + size/2 == screen center.
         let pos = reader_window_pos(egui::vec2(640.0, 480.0), size);
         assert_eq!(pos.x + size.x / 2.0, 320.0);
@@ -16169,6 +16194,17 @@ mod tests {
             pdf_page_fit_size(egui::Vec2::ZERO, egui::vec2(700.0, 400.0)),
             egui::Vec2::ZERO
         );
+        // Width-driven (landscape page, narrow window): the fitted
+        // page fills the available width exactly and never exceeds
+        // it — callers pass the scrollbar-gutter-excluded inner
+        // width, so the page cannot run under the scrollbar.
+        let landscape = egui::vec2(842.0, 595.0);
+        let fitted = pdf_page_fit_size(landscape, egui::vec2(700.0, 2_000.0));
+        assert!((fitted.x - 700.0).abs() < 0.01);
+        assert!(fitted.x <= 700.0 && fitted.y <= 2_000.0);
+        let fitted = pdf_page_fit_size(page, egui::vec2(300.0, 1_000.0));
+        assert!((fitted.x - 300.0).abs() < 0.01);
+        assert!(fitted.x <= 300.0 + 0.01 && fitted.y <= 1_000.0 + 0.01);
     }
 
     #[test]
