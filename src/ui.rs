@@ -48,6 +48,12 @@ const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 /// falls back to a live walk plus a background rebuild.
 const INDEX_CACHE_MAX_AGE_SECS: u64 = 7 * 24 * 3600;
 
+/// Startup refresh threshold: a cache older than this (or missing)
+/// gets a background rebuild on the first frame, so the day's first
+/// search can already use it. The 7-day window above still decides
+/// whether a search is served from the cache at all.
+const STARTUP_INDEX_MAX_AGE_SECS: u64 = 24 * 3600;
+
 /// How many global-result rows are built per frame. Hits themselves
 /// stay capped at `MAX_RESULTS` in the core; only rendering is
 /// bounded (rows wrap to variable heights, so uniform-height
@@ -711,6 +717,15 @@ pub enum ReaderState {
         /// suppression while typing).
         font_name_focused: bool,
         font_size_focused: bool,
+        /// Bumped at every paragraph-model mutation site (ribbon
+        /// applies; edit-mode text edits bump on the Edit->View
+        /// transition — see the render arm). Load init is 0; save
+        /// does not bump (the model is unchanged by saving).
+        version: u64,
+        /// Memoized view-mode layout jobs, keyed by
+        /// (version, width bucket, base font, colors). Rebuilt only
+        /// on a key miss; labels clone the cached jobs per frame.
+        view_jobs_cache: Option<(DocxViewJobsKey, Vec<egui::text::LayoutJob>)>,
     },
     Csv {
         path: PathBuf,
@@ -771,6 +786,56 @@ pub enum ReaderState {
     },
 }
 
+/// Cache key for memoized DOCX view layout jobs: the paragraph
+/// model `version`, the wrap-width bucket the jobs were built with
+/// (`build_docx_layout_jobs` sets `TextWrapping.max_width` from the
+/// available width, so width IS a real builder input), plus the
+/// other builder inputs (base font and text colors) so a theme /
+/// font change cannot serve stale-colored jobs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DocxViewJobsKey {
+    version: u64,
+    width_bucket: u32,
+    base_font: egui::FontId,
+    color: egui::Color32,
+    strong_color: egui::Color32,
+}
+
+impl DocxViewJobsKey {
+    fn new(
+        version: u64,
+        available_width: f32,
+        base_font: &egui::FontId,
+        color: egui::Color32,
+        strong_color: egui::Color32,
+    ) -> Self {
+        Self {
+            version,
+            width_bucket: docx_width_bucket(available_width),
+            base_font: base_font.clone(),
+            color,
+            strong_color,
+        }
+    }
+}
+
+/// 8px width bucket for the DOCX view cache key: sub-bucket width
+/// differences only shift the jobs' `max_width` by <8px (egui wraps
+/// at render inside that), while a bucket crossing rebuilds.
+fn docx_width_bucket(available_width: f32) -> u32 {
+    if available_width.is_finite() && available_width > 0.0 {
+        (available_width / 8.0) as u32
+    } else {
+        0
+    }
+}
+
+/// Max row length over `rows` (0 for no rows / all-empty rows).
+/// Pure helper behind the cached grid column count.
+fn compute_col_count<T>(rows: &[Vec<T>]) -> usize {
+    rows.iter().map(Vec::len).max().unwrap_or(0)
+}
+
 /// Shared spreadsheet-grid interaction state (CSV and XLSX). The editing
 /// draft lives here, copied out of the model when editing starts and
 /// copied back only on commit (Enter/Tab), so Esc and Ctrl+S never
@@ -799,6 +864,12 @@ pub(crate) struct GridState {
     /// the commit funnel uses it to grow columns. `0.0` = unmeasured
     /// (fallback 7.0).
     char_w: f32,
+    /// Cached max row length of the active model, so per-frame
+    /// rendering never rescans every row. Maintained at: reader
+    /// open, XLSX sheet switch/add/delete, `apply_grid_op`
+    /// (recomputed once per op), and `commit_grid_draft` (grows to
+    /// `col + 1` when a commit pads a row further).
+    col_count: usize,
 }
 
 impl GridState {
@@ -928,6 +999,11 @@ pub struct FileManagerApp {
     /// Receiver of the running index build, drained/discarded per
     /// frame by `poll_index_build` until its `Done`/disconnect.
     index_build_rx: Option<mpsc::Receiver<SearchBatch>>,
+    /// One-shot guard for the startup index refresh (first `update`
+    /// frame): at most one check (and thus at most one background
+    /// build) per app session, deduped against a search-time build
+    /// via `index_build`.
+    startup_index_checked: bool,
     /// Whether the current global search was served from the cached
     /// filename index (`true`) or a live walk (`false`); drives the
     /// status-bar suffix.
@@ -1049,6 +1125,7 @@ impl Default for FileManagerApp {
             search_generation: 0,
             index_build: None,
             index_build_rx: None,
+            startup_index_checked: false,
             search_used_index: false,
             run_state: None,
             use_pty: true,
@@ -1715,15 +1792,7 @@ impl FileManagerApp {
                 include_filter,
             ));
             self.search_used_index = false;
-            if self.index_build.is_none() {
-                let build_cancel = Arc::new(AtomicBool::new(false));
-                self.index_build_rx = Some(build_index(
-                    &cache_path,
-                    Path::new("/"),
-                    build_cancel.clone(),
-                ));
-                self.index_build = Some(build_cancel);
-            }
+            self.start_index_build(&cache_path);
         }
         self.search_cancel = Some(cancel);
         self.search_scanning = true;
@@ -1816,6 +1885,49 @@ impl FileManagerApp {
         if finished {
             self.index_build = None;
             self.index_build_rx = None;
+        }
+    }
+
+    /// Spawn the background filename-index build unless one is
+    /// already running (shared by the search-time stale-cache path
+    /// and the startup refresh, so the token/`index_build` dedupe
+    /// holds across both).
+    fn start_index_build(&mut self, cache_path: &Path) {
+        if self.index_build.is_some() {
+            return;
+        }
+        let build_cancel = Arc::new(AtomicBool::new(false));
+        self.index_build_rx = Some(build_index(
+            cache_path,
+            Path::new("/"),
+            build_cancel.clone(),
+        ));
+        self.index_build = Some(build_cancel);
+    }
+
+    /// Startup index refresh, run once on the first `update` frame
+    /// (lazy flag, never in `Default` — tests construct the app
+    /// heavily and must not spawn a full-disk walk): when the cache
+    /// is missing or older than [`STARTUP_INDEX_MAX_AGE_SECS`], kick
+    /// off the same background build a stale-cache search would
+    /// start, so the first search of the day finds a fresh index
+    /// instead of waiting for a stale search to trigger the build.
+    /// Cost: at most one background full walk per app session (the
+    /// `index_build` token dedupes against search-time builds);
+    /// search results are unaffected — a search started while the
+    /// build runs still live-walks (7-day policy) until the cache
+    /// lands. `poll_index_build` drains it per frame as usual.
+    fn maybe_startup_index_refresh(&mut self) {
+        if self.startup_index_checked {
+            return;
+        }
+        self.startup_index_checked = true;
+        if self.index_build.is_some() {
+            return;
+        }
+        let cache_path = index_cache_path();
+        if !cache_path.exists() || index_is_stale(&cache_path, STARTUP_INDEX_MAX_AGE_SECS) {
+            self.start_index_build(&cache_path);
         }
     }
 
@@ -4420,6 +4532,8 @@ impl FileManagerApp {
                     font_drafts_for,
                     font_name_focused,
                     font_size_focused,
+                    version,
+                    view_jobs_cache,
                 } => {
                     let dirty = docx_dirty(paragraphs, original);
                     // Toolbar mirrors Text mode: Edit/View only switches
@@ -4454,6 +4568,11 @@ impl FileManagerApp {
                                 ui.add_enabled(dirty, egui::Button::new("Save")).clicked();
                             if ui.button("View").clicked() {
                                 *editing = false;
+                                // Edit-mode TextEdits bind `para.text`
+                                // directly (no explicit commit site);
+                                // bump here so the view cache built
+                                // from pre-edit texts is never served.
+                                *version = version.wrapping_add(1);
                             }
                             if save_clicked {
                                 docx_save(path, paragraphs, original, save_error);
@@ -4615,6 +4734,16 @@ impl FileManagerApp {
                             }
                         });
                         if has_sel {
+                            // Captured before `new_style` moves below:
+                            // any requested ribbon apply (toggle /
+                            // style / alignment / font commits) bumps
+                            // the model version so the view-jobs cache
+                            // rebuilds, even for a same-value apply.
+                            let ribbon_changed = toggle.is_some()
+                                || new_style.is_some()
+                                || new_alignment.is_some()
+                                || commit_font_name
+                                || commit_font_size;
                             if let Some(para) = selected_para.and_then(|i| paragraphs.get_mut(i)) {
                                 match toggle {
                                     Some(DocxToggle::Bold) => para.bold = !para.bold,
@@ -4646,6 +4775,9 @@ impl FileManagerApp {
                                         }
                                     }
                                 }
+                            }
+                            if ribbon_changed {
+                                *version = version.wrapping_add(1);
                             }
                         }
                     }
@@ -4709,13 +4841,34 @@ impl FileManagerApp {
                                     .unwrap_or_else(|| egui::FontId::monospace(14.0));
                                 let color = ui.visuals().text_color();
                                 let strong_color = ui.visuals().strong_text_color();
-                                let jobs = build_docx_layout_jobs(
-                                    paragraphs,
+                                // Memoized on (model version, wrap
+                                // width bucket, font, colors): hits
+                                // skip rebuilding grouped jobs over
+                                // every paragraph; labels below clone
+                                // the cached job per frame.
+                                let key = DocxViewJobsKey::new(
+                                    *version,
+                                    ui.available_width(),
                                     &mono_font,
                                     color,
                                     strong_color,
-                                    ui.available_width(),
                                 );
+                                let cache_hit =
+                                    matches!(view_jobs_cache, Some((k, _)) if *k == key);
+                                if !cache_hit {
+                                    let jobs = build_docx_layout_jobs(
+                                        paragraphs,
+                                        &mono_font,
+                                        color,
+                                        strong_color,
+                                        ui.available_width(),
+                                    );
+                                    *view_jobs_cache = Some((key, jobs));
+                                }
+                                let jobs = &view_jobs_cache
+                                    .as_ref()
+                                    .expect("view jobs cache just populated")
+                                    .1;
                                 // Segment (consecutive same-alignment run)
                                 // starts, parallel to `jobs`: clicking a
                                 // view block selects its first paragraph
@@ -4726,8 +4879,8 @@ impl FileManagerApp {
                                         segment_starts.push(idx);
                                     }
                                 }
-                                for (job_idx, job) in jobs.into_iter().enumerate() {
-                                    let resp = ui.label(job);
+                                for (job_idx, job) in jobs.iter().enumerate() {
+                                    let resp = ui.label(job.clone());
                                     if resp.clicked() {
                                         if let Some(&start) = segment_starts.get(job_idx) {
                                             *selected_para = Some(start);
@@ -5031,6 +5184,7 @@ impl FileManagerApp {
                                 },
                                 grid.char_w,
                             );
+                            grid.col_count = compute_col_count(&doc.sheets[idx].rows);
                             reset_grid_editing(grid);
                             clear_selection_on_sheet_change(grid);
                             *formula_bar_for = None;
@@ -5079,6 +5233,8 @@ impl FileManagerApp {
                             },
                             grid.char_w,
                         );
+                        grid.col_count =
+                            compute_col_count(&doc.sheets[*active_sheet].rows);
                         reset_grid_editing(grid);
                         clear_selection_on_sheet_change(grid);
                         *formula_bar_for = None;
@@ -5122,6 +5278,8 @@ impl FileManagerApp {
                             },
                             grid.char_w,
                         );
+                        grid.col_count =
+                            compute_col_count(&doc.sheets[*active_sheet].rows);
                         reset_grid_editing(grid);
                         clear_selection_on_sheet_change(grid);
                         *formula_bar_for = None;
@@ -5162,12 +5320,7 @@ impl FileManagerApp {
                     // editors never hold competing drafts.
                     {
                         let row_count = doc.sheets[*active_sheet].rows.len();
-                        let col_count = doc.sheets[*active_sheet]
-                            .rows
-                            .iter()
-                            .map(Vec::len)
-                            .max()
-                            .unwrap_or(0);
+                        let col_count = grid.col_count;
                         let sel = grid.selected;
                         let for_valid = match *formula_bar_for {
                             None => sel.is_none(),
@@ -6472,6 +6625,7 @@ impl FileManagerApp {
 
 impl eframe::App for FileManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.maybe_startup_index_refresh();
         self.handle_app_close_request(ctx);
         self.handle_keyboard(ctx);
         self.poll_search(ctx);
@@ -6709,7 +6863,7 @@ impl GridModel for CsvGridAdapter<'_> {
         self.doc.rows.len()
     }
     fn col_count(&self) -> usize {
-        self.doc.rows.iter().map(Vec::len).max().unwrap_or(0)
+        compute_col_count(&self.doc.rows)
     }
     fn cell_display(&self, row: usize, col: usize) -> String {
         self.doc
@@ -6764,7 +6918,7 @@ impl GridModel for XlsxGridAdapter<'_> {
         self.sheet.rows.len()
     }
     fn col_count(&self) -> usize {
-        self.sheet.rows.iter().map(Vec::len).max().unwrap_or(0)
+        compute_col_count(&self.sheet.rows)
     }
     fn cell_display(&self, row: usize, col: usize) -> String {
         self.sheet
@@ -6928,6 +7082,9 @@ fn commit_grid_draft(grid: &mut GridState, model: &mut dyn GridModel, dirty: &mu
         let draft = std::mem::take(&mut grid.draft);
         if draft != model.cell_edit_text(row, col) {
             model.set_cell(row, col, draft);
+            // `set_cell` pads the row to `col`, so the cached count
+            // can only grow to `col + 1` here (no rescan).
+            grid.col_count = grid.col_count.max(col + 1);
             *dirty = true;
             // Grow-on-edit (view-only, never dirty): widen the
             // column if the committed display text no longer fits.
@@ -7125,9 +7282,12 @@ fn apply_grid_op(op: GridOp, grid: &mut GridState, model: &mut dyn GridModel, di
             }
         }
     }
+    // Refresh the cached column count once per op (user-paced, not
+    // per frame); the clamp below reads the cache.
+    grid.col_count = model.col_count();
     // Keep the selection inside the (possibly shrunk) model; an
     // empty axis (no rows or no columns) clears it entirely.
-    if model.row_count() == 0 || model.col_count() == 0 {
+    if model.row_count() == 0 || grid.col_count == 0 {
         grid.selected = None;
         grid.anchor = None;
         grid.range_active = false;
@@ -7135,7 +7295,7 @@ fn apply_grid_op(op: GridOp, grid: &mut GridState, model: &mut dyn GridModel, di
         let clamp = |cell: (usize, usize)| {
             (
                 cell.0.min(model.row_count() - 1),
-                cell.1.min(model.col_count() - 1),
+                cell.1.min(grid.col_count - 1),
             )
         };
         if let Some(selected) = grid.selected {
@@ -7999,7 +8159,10 @@ fn render_grid(
     keys_suppressed: bool,
 ) -> bool {
     let row_count = model.row_count();
-    let col_count = model.col_count();
+    // Cached column count (maintained at open / sheet switch /
+    // grid ops / commits): per-frame rendering must not rescan
+    // every row for the max length.
+    let mut col_count = grid.col_count;
     // Measure once per render: the commit funnel below (and any
     // other funnel call this frame) grows columns from it.
     grid.char_w = measure_char_w(ui);
@@ -8031,6 +8194,8 @@ fn render_grid(
                 edit_key_consumed = true;
             } else if enter || tab {
                 commit_grid_draft(grid, model, dirty);
+                // The commit may have padded a row further.
+                col_count = grid.col_count;
                 edit_key_consumed = true;
                 if row_count > 0 && col_count > 0 {
                     let new_selection = if enter {
@@ -9063,6 +9228,8 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                 font_drafts_for: None,
                 font_name_focused: false,
                 font_size_focused: false,
+                version: 0,
+                view_jobs_cache: None,
             },
             Err(err) => ReaderState::Error {
                 message: wrap_reader_error(ReaderKind::Docx, &err),
@@ -9073,6 +9240,7 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
             Ok(doc) => {
                 let char_w = measure_char_w_ctx(ctx);
                 let col_widths = sampled_csv_widths(&doc, char_w);
+                let col_count = compute_col_count(&doc.rows);
                 ReaderState::Csv {
                     path,
                     doc,
@@ -9082,6 +9250,7 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     grid: GridState {
                         col_widths,
                         char_w,
+                        col_count,
                         ..Default::default()
                     },
                 }
@@ -9098,6 +9267,10 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     Some(sheet) => sampled_xlsx_widths(sheet, char_w),
                     None => Vec::new(),
                 };
+                let col_count = match doc.sheets.first() {
+                    Some(sheet) => compute_col_count(&sheet.rows),
+                    None => 0,
+                };
                 ReaderState::Xlsx {
                     path,
                     doc,
@@ -9108,6 +9281,7 @@ fn build_reader_state(ctx: &egui::Context, path: PathBuf) -> ReaderState {
                     grid: GridState {
                         col_widths,
                         char_w,
+                        col_count,
                         ..Default::default()
                     },
                     renaming_sheet: None,
@@ -12623,6 +12797,8 @@ mod tests {
             font_drafts_for: None,
             font_name_focused: false,
             font_size_focused: false,
+            version: 0,
+            view_jobs_cache: None,
         };
         // Docx: any paragraph text differing from load-time texts is dirty.
         assert!(reader_is_dirty(&docx_state(&["edited"], &["orig"])));
@@ -12769,6 +12945,7 @@ mod tests {
                 range_active: false,
                 col_widths: Vec::new(),
                 char_w: 0.0,
+                col_count: 0,
             },
         };
         assert!(!reader_is_dirty(&csv));
@@ -12813,6 +12990,7 @@ mod tests {
                 range_active: false,
                 col_widths: Vec::new(),
                 char_w: 0.0,
+                col_count: 0,
             },
             renaming_sheet: None,
             rename_draft: String::new(),
@@ -12917,6 +13095,7 @@ mod tests {
             range_active: false,
             col_widths: Vec::new(),
             char_w: 0.0,
+            col_count: 0,
         };
         let mut renaming_sheet = Some(1);
         let mut rename_draft = "Survivor Renamed".to_string();
@@ -12949,6 +13128,7 @@ mod tests {
             range_active: true,
             col_widths: Vec::new(),
             char_w: 0.0,
+            col_count: 0,
         };
         clear_selection_on_sheet_change(&mut grid);
         assert_eq!(grid.selected, None);
@@ -13038,6 +13218,7 @@ mod tests {
             range_active: false,
             col_widths: Vec::new(),
             char_w: 0.0,
+            col_count: 0,
         };
         let mut dirty = false;
         apply_grid_op(
@@ -13064,6 +13245,7 @@ mod tests {
             range_active: false,
             col_widths: Vec::new(),
             char_w: 0.0,
+            col_count: 0,
         };
         let mut dirty = false;
         apply_grid_op(
@@ -13096,6 +13278,7 @@ mod tests {
             range_active: false,
             col_widths: Vec::new(),
             char_w: 0.0,
+            col_count: 0,
         };
         apply_grid_op(
             GridOp::DeleteRow,
@@ -13242,6 +13425,45 @@ mod tests {
     }
 
     #[test]
+    fn compute_col_count_empty_and_ragged() {
+        assert_eq!(compute_col_count::<String>(&[]), 0);
+        assert_eq!(compute_col_count::<String>(&[vec![], vec![]]), 0);
+        assert_eq!(
+            compute_col_count(&[
+                vec!["a".to_string()],
+                vec![],
+                vec!["a".into(), "b".into(), "c".into()]
+            ]),
+            3
+        );
+        // Element-type generic (XLSX cells ride the same helper).
+        let rows = vec![vec![XlsxCell::default(); 2]];
+        assert_eq!(compute_col_count(&rows), 2);
+    }
+
+    #[test]
+    fn docx_view_jobs_key_buckets_width_and_version() {
+        let font = egui::FontId::monospace(14.0);
+        let key = |version, width| {
+            DocxViewJobsKey::new(
+                version,
+                width,
+                &font,
+                egui::Color32::WHITE,
+                egui::Color32::LIGHT_GRAY,
+            )
+        };
+        // Same 8px bucket (100/8=12, 103/8=12) hits; next bucket misses.
+        assert_eq!(key(1, 100.0), key(1, 103.0));
+        assert_ne!(key(1, 100.0), key(1, 112.0));
+        // A model-version bump always misses.
+        assert_ne!(key(1, 100.0), key(2, 100.0));
+        assert_eq!(docx_width_bucket(0.0), 0);
+        assert_eq!(docx_width_bucket(-5.0), 0);
+        assert_eq!(docx_width_bucket(f32::NAN), 0);
+    }
+
+    #[test]
     fn visible_range_var_finds_intersecting_columns() {
         // Widths 50/30/70/60 -> offsets below, total 210.
         let offsets = vec![0.0, 50.0, 80.0, 150.0];
@@ -13322,6 +13544,7 @@ mod tests {
                 range_active: false,
                 col_widths: Vec::new(),
                 char_w: 0.0,
+                col_count: 0,
             },
         };
         commit_reader_draft(&mut csv);
@@ -13355,6 +13578,7 @@ mod tests {
                 range_active: false,
                 col_widths: Vec::new(),
                 char_w: 0.0,
+                col_count: 0,
             },
             renaming_sheet: None,
             rename_draft: String::new(),
