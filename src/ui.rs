@@ -1122,6 +1122,36 @@ const GRID_COL_W_MAX: f32 = 420.0;
 /// Row-number gutter width in front of column 0.
 const GRID_GUTTER_W: f32 = 36.0;
 
+/// Opacity of the central-panel blackhole background (≈32% white tint).
+/// Tunable: raise for a stronger backdrop, lower to fade it out.
+const BG_TINT_ALPHA: u8 = 82;
+
+/// Cover-fit `img_size` inside `container`: scale the image by the larger
+/// of the width/height ratios so it covers the container (overflowing in
+/// one dimension, clipped by the painter), centered on the container.
+/// A degenerate (zero/negative) image size returns the container rect.
+fn cover_rect(container: egui::Rect, img_size: egui::Vec2) -> egui::Rect {
+    if img_size.x <= 0.0 || img_size.y <= 0.0 {
+        return container;
+    }
+    let scale = (container.width() / img_size.x).max(container.height() / img_size.y);
+    egui::Rect::from_center_size(container.center(), img_size * scale)
+}
+
+/// Decode the embedded wide blackhole art into a texture. Returns `None`
+/// on any decode failure; the caller records that permanently and never
+/// retries (see `FileManagerApp::bg_texture`).
+fn load_blackhole_bg(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(include_bytes!("../assets/blackhole-bg.png")).ok()?;
+    let img = img.to_rgba8();
+    let (width, height) = img.dimensions();
+    Some(ctx.load_texture(
+        "blackhole-bg",
+        egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], img.as_raw()),
+        egui::TextureOptions::LINEAR,
+    ))
+}
+
 pub struct FileManagerApp {
     navigator: Navigator,
     entries: Vec<Entry>,
@@ -1342,6 +1372,10 @@ pub struct FileManagerApp {
     /// Trailing-edge debounce flag: events arrived inside the
     /// cooldown and are owed one refresh once it elapses.
     watch_pending: bool,
+    /// Central-panel blackhole background texture, loaded lazily once:
+    /// `None` = not attempted yet, `Some(None)` = load failed
+    /// permanently (never retried), `Some(Some(tex))` = ready to draw.
+    bg_texture: Option<Option<egui::TextureHandle>>,
 }
 
 impl Default for FileManagerApp {
@@ -1432,6 +1466,7 @@ impl Default for FileManagerApp {
                 .checked_sub(Duration::from_millis(301))
                 .unwrap_or_else(Instant::now),
             watch_pending: false,
+            bg_texture: None,
         };
         app.refresh();
         app
@@ -1447,6 +1482,26 @@ fn home_dir() -> PathBuf {
 }
 
 impl FileManagerApp {
+    /// Draws the subtle blackhole background across the central panel.
+    /// Painter-only (no widget/interaction): called as the first thing
+    /// in the CentralPanel closure so content drawn afterwards stays on
+    /// top. The texture is decoded once, on the first frame; a decode
+    /// failure is recorded (`Some(None)`) and never retried.
+    fn show_central_background(&mut self, ui: &egui::Ui) {
+        if self.bg_texture.is_none() {
+            self.bg_texture = Some(load_blackhole_bg(ui.ctx()));
+        }
+        if let Some(Some(texture)) = &self.bg_texture {
+            let rect = cover_rect(ui.available_rect_before_wrap(), texture.size_vec2());
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::ONE),
+                egui::Color32::from_white_alpha(BG_TINT_ALPHA),
+            );
+        }
+    }
+
     /// Recomputes `repo_info` when `navigator.current` changed since the
     /// last sync (memoized on the path, so this never spawns `git` per
     /// frame). Returns `true` when detection re-ran. Per-repo panel
@@ -8055,6 +8110,9 @@ impl eframe::App for FileManagerApp {
             });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            // Painter-only background first, so all content below it
+            // (including the context-menu interact) draws on top.
+            self.show_central_background(ui);
             // Registered before the content below, so entry widgets drawn
             // afterwards stay on top for their own right-clicks, while
             // right-clicks on empty panel area get this menu. The empty
@@ -14000,6 +14058,44 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cover_rect_wide_container_scales_by_width() {
+        // Container aspect (4:1) is wider than the image (2:1), so the
+        // width ratio drives the scale and height overflows both sides.
+        let container = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0));
+        let rect = cover_rect(container, egui::vec2(200.0, 100.0));
+        assert_eq!(
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, -50.0), egui::pos2(400.0, 150.0))
+        );
+    }
+
+    #[test]
+    fn cover_rect_tall_container_scales_by_height() {
+        // Container aspect (1:4) is taller than the image (2:1), so the
+        // height ratio drives the scale and width overflows.
+        let container = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 400.0));
+        let rect = cover_rect(container, egui::vec2(200.0, 100.0));
+        assert_eq!(
+            rect,
+            egui::Rect::from_min_max(egui::pos2(-350.0, 0.0), egui::pos2(450.0, 400.0))
+        );
+    }
+
+    #[test]
+    fn cover_rect_exact_aspect_matches_container() {
+        let container = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(800.0, 400.0));
+        let rect = cover_rect(container, egui::vec2(1600.0, 800.0));
+        assert_eq!(rect, container);
+    }
+
+    #[test]
+    fn cover_rect_zero_image_size_returns_container() {
+        let container = egui::Rect::from_min_size(egui::pos2(5.0, 5.0), egui::vec2(300.0, 200.0));
+        assert_eq!(cover_rect(container, egui::Vec2::ZERO), container);
+        assert_eq!(cover_rect(container, egui::vec2(0.0, 100.0)), container);
+    }
 
     #[test]
     fn md_blocks_builder_sample_document() {
