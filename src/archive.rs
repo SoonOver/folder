@@ -468,13 +468,77 @@ pub fn planned_entry_names(sources: &[PathBuf]) -> Result<Vec<(PathBuf, String)>
     Ok(planned)
 }
 
+/// Civil (year, month, day, hour, minute, second) UTC components for
+/// a unix timestamp, via Howard Hinnant's days→y/m/d algorithm on
+/// `div_euclid`/`rem_euclid` (total for negative timestamps too).
+/// Pure; no chrono.
+fn civil_from_unix(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400);
+    let hour = (secs_of_day / 3_600) as u32;
+    let minute = ((secs_of_day % 3_600) / 60) as u32;
+    let second = (secs_of_day % 60) as u32;
+    // CIVIL_FROM_DAYS: shift epoch to 0000-03-01, then decompose.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097); // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month, day, hour, minute, second)
+}
+
+/// Zip `DateTime` for a unix timestamp: in-range (1980..=2107)
+/// timestamps convert exactly; anything else (pre-1980 incl.
+/// pre-epoch/negative, post-2107, i64-overflow seconds) falls back
+/// to the zip default 1980-01-01. Total — never panics.
+fn zip_datetime_from_unix(secs: i64) -> zip::DateTime {
+    let (year, month, day, hour, minute, second) = civil_from_unix(secs);
+    let Ok(year) = u16::try_from(year) else {
+        return zip::DateTime::DEFAULT;
+    };
+    zip::DateTime::from_date_and_time(
+        year,
+        month as u8,
+        day as u8,
+        hour as u8,
+        minute as u8,
+        second as u8,
+    )
+    .unwrap_or(zip::DateTime::DEFAULT)
+}
+
+/// Zip `DateTime` for a source mtime: `modified()` errors / pre-epoch
+/// times / out-of-range years all fall back to the zip default.
+fn zip_datetime_for_modified(modified: Option<std::time::SystemTime>) -> zip::DateTime {
+    let Some(time) = modified else {
+        return zip::DateTime::DEFAULT;
+    };
+    match time.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => match i64::try_from(duration.as_secs()) {
+            Ok(secs) => zip_datetime_from_unix(secs),
+            Err(_) => zip::DateTime::DEFAULT,
+        },
+        // Pre-epoch is always pre-1980, hence out of zip range.
+        Err(_) => zip::DateTime::DEFAULT,
+    }
+}
+
 /// One walked node destined for the zip: source path, zip entry name
-/// (unix `/` separators, dirs end with `/`), kind, unix mode.
+/// (unix `/` separators, dirs end with `/`), kind, unix mode, and the
+/// preserved mtime as a zip datetime.
 struct CompressItem {
     path: PathBuf,
     entry_name: String,
     is_dir: bool,
     mode: u32,
+    modified: zip::DateTime,
 }
 
 fn collect_compress_items(
@@ -495,12 +559,14 @@ fn collect_compress_items(
     let mode = metadata.permissions().mode();
     #[cfg(not(unix))]
     let mode = 0o644;
+    let modified = zip_datetime_for_modified(metadata.modified().ok());
     if file_type.is_dir() {
         out.push(CompressItem {
             path: path.to_path_buf(),
             entry_name: format!("{entry_name}/"),
             is_dir: true,
             mode,
+            modified,
         });
         // Deterministic order: sort children by file name.
         let mut children: Vec<PathBuf> = Vec::new();
@@ -529,6 +595,7 @@ fn collect_compress_items(
             entry_name: entry_name.to_string(),
             is_dir: false,
             mode,
+            modified,
         });
         Ok(())
     } else {
@@ -545,7 +612,9 @@ fn collect_compress_items(
 /// checked up front, before any walking). Entry names come from
 /// [`planned_entry_names`]; dirs recurse in sorted order and are
 /// stored as entries (empty dirs preserved) with unix permissions
-/// from the source metadata. A symlink anywhere (source itself or a
+/// and mtimes from the source metadata (out-of-zip-range mtimes
+/// clamp to the 1980-01-01 zip default; see `zip_datetime_from_unix`).
+/// A symlink anywhere (source itself or a
 /// member) aborts with an `Err` naming the path. The zip is written
 /// to a fresh temp file next to `dest` and renamed into place only
 /// on success; on any error the temp is deleted and `dest` is left
@@ -617,6 +686,7 @@ pub fn compress_to_zip(sources: &[PathBuf], dest: &Path) -> Result<(), String> {
         for item in &items {
             let options = zip::write::SimpleFileOptions::default()
                 .unix_permissions(item.mode)
+                .last_modified_time(item.modified)
                 .compression_method(zip::CompressionMethod::Deflated);
             if item.is_dir {
                 zip.add_directory(&item.entry_name, options)
@@ -1118,5 +1188,91 @@ mod tests {
         assert!(result.is_err(), "traversal entry must fail the op");
         assert!(!dir.join("evil.txt").exists(), "evil must not escape dest");
         assert!(!dest2.join("../evil.txt").exists());
+    }
+
+    #[test]
+    fn zip_datetime_conversion_components_and_fallbacks() {
+        // Known timestamp: 2023-11-14 22:13:20 UTC.
+        assert_eq!(civil_from_unix(1_700_000_000), (2023, 11, 14, 22, 13, 20));
+        let dt = zip_datetime_from_unix(1_700_000_000);
+        assert_eq!(
+            (
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            ),
+            (2023, 11, 14, 22, 13, 20)
+        );
+        // Epoch 0 is 1970 — pre-1980, so the zip default fallback.
+        assert_eq!(civil_from_unix(0).0, 1970);
+        assert_eq!(zip_datetime_from_unix(0), zip::DateTime::DEFAULT);
+        // Negative (pre-epoch) also falls back, never panics.
+        assert_eq!(zip_datetime_from_unix(-1), zip::DateTime::DEFAULT);
+        // Far future (>2107) falls back.
+        assert_eq!(
+            zip_datetime_from_unix(4_500_000_000),
+            zip::DateTime::DEFAULT
+        );
+        // Leap day: 2024-02-29 00:00:00 UTC = 1709164800.
+        assert_eq!(civil_from_unix(1_709_164_800), (2024, 2, 29, 0, 0, 0));
+        assert_eq!(zip_datetime_from_unix(1_709_164_800).day(), 29);
+        // Missing mtime → default.
+        assert_eq!(zip_datetime_for_modified(None), zip::DateTime::DEFAULT);
+    }
+
+    #[test]
+    fn compress_preserves_file_and_dir_mtimes() {
+        let dir = temp_dir("mtimes");
+        let src = dir.join("mydir");
+        fs::create_dir_all(&src).unwrap();
+        let file = src.join("note.txt");
+        fs::write(&file, b"hello").unwrap();
+        let known = chrono_free_unix(1_700_000_000);
+        let other = chrono_free_unix(1_600_000_000);
+        fs::File::open(&file).unwrap().set_modified(known).unwrap();
+        // Dir mtime set after creating its contents (read-only handle:
+        // opening a dir O_WRONLY would fail with EISDIR).
+        fs::File::open(&src).unwrap().set_modified(other).unwrap();
+
+        let dest = dir.join("out.zip");
+        compress_to_zip(&[src], &dest).unwrap();
+
+        let archive_file = fs::File::open(&dest).unwrap();
+        let mut zip = zip::ZipArchive::new(archive_file).unwrap();
+        let file_entry = zip.by_name("mydir/note.txt").unwrap();
+        let dt = file_entry.last_modified().expect("mtime present");
+        assert_eq!(
+            (
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            ),
+            (2023, 11, 14, 22, 13, 20)
+        );
+        drop(file_entry);
+        let dir_entry = zip.by_name("mydir/").unwrap();
+        let dt = dir_entry.last_modified().expect("dir mtime present");
+        // 1600000000 = 2020-09-13 12:26:40 UTC.
+        assert_eq!(
+            (
+                dt.year(),
+                dt.month(),
+                dt.day(),
+                dt.hour(),
+                dt.minute(),
+                dt.second()
+            ),
+            (2020, 9, 13, 12, 26, 40)
+        );
+    }
+
+    fn chrono_free_unix(secs: u64) -> SystemTime {
+        UNIX_EPOCH + std::time::Duration::from_secs(secs)
     }
 }

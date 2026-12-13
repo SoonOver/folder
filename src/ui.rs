@@ -5768,7 +5768,7 @@ impl FileManagerApp {
                         }
                     }
                 });
-                let resolved = expand_tilde(PathBuf::from(text.trim()));
+                let resolved = resolve_dest_input(&text, &self.navigator.current);
                 if resolved.is_dir() {
                     let subs = subdir_names(&resolved);
                     if !subs.is_empty() {
@@ -5792,7 +5792,7 @@ impl FileManagerApp {
             });
         match outcome {
             Outcome::Confirm => {
-                let dest = expand_tilde(PathBuf::from(text.trim()));
+                let dest = resolve_dest_input(&text, &self.navigator.current);
                 if dest.is_dir() {
                     // Direct action, not a paste: never consumes the
                     // internal clipboard (see `execute_paste_to`).
@@ -5873,29 +5873,37 @@ impl FileManagerApp {
         }
     }
 
-    /// Spawns an external terminal in `dir` (detached, no shell).
-    /// Candidates: `$TERMINAL` first, then the built-in list; the
-    /// first found on PATH wins. None found → error dialog pointing
-    /// at the integrated Terminal panel.
+    /// Spawns an external terminal in `dir` (detached, no shell),
+    /// trying each present candidate in order (`$TERMINAL` first,
+    /// then the built-in list) until one spawns. None present → the
+    /// not-found dialog; all spawns fail → dialog with the last error.
     fn open_terminal_here(&mut self, dir: &Path) {
         let path_var = std::env::var("PATH").unwrap_or_default();
         let terminal_env = std::env::var("TERMINAL")
             .ok()
             .filter(|v| !v.trim().is_empty());
-        let Some(program) = find_terminal(terminal_env.as_deref(), &path_var) else {
+        let programs = present_terminal_programs(terminal_env.as_deref(), &path_var);
+        if programs.is_empty() {
             self.error = Some(
                 "Terminal eksternal tidak ditemukan. Pakai panel Terminal terintegrasi di bawah, ya."
                     .to_string(),
             );
             return;
-        };
-        let spawned = std::process::Command::new(&program)
-            .current_dir(dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
-        if let Err(err) = spawned {
+        }
+        let mut last_err: Option<std::io::Error> = None;
+        for program in &programs {
+            let spawned = std::process::Command::new(program)
+                .current_dir(dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            match spawned {
+                Ok(_) => return,
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if let Some(err) = last_err {
             self.error = Some(format!(
                 "gagal membuka terminal di {}: {err}",
                 dir.display()
@@ -5932,6 +5940,9 @@ impl FileManagerApp {
                 self.status_notice = Some(format!("{count} item diekstrak"));
             }
             Err(err) => {
+                // Partial extraction stays on disk (core semantics);
+                // refresh so those files become visible too.
+                self.refresh();
                 self.error = Some(format!("gagal mengekstrak: {err}"));
             }
         }
@@ -13739,39 +13750,55 @@ fn exec_tokenize(exec: &str) -> Vec<String> {
     tokens
 }
 
-/// Builds the launch argv from a desktop `Exec` template: standalone
-/// field codes `%f`/`%F` become the target path and `%u`/`%U` its
-/// `file://` URI (first occurrence only; later ones are dropped),
-/// `%i`/`%c`/`%k` and any other standalone `%x` token is removed,
-/// and `%%` becomes a literal `%`. (`%c` removal is deliberate per
-/// spec here, not expanded to the app name; `name` is kept in the
-/// signature for that context.) Embedded codes inside a larger
-/// token are left alone except `%%` → `%`.
-fn exec_argv(exec: &str, target: &Path, _name: &str) -> Vec<String> {
+/// Builds the launch argv from a desktop `Exec` template with
+/// substring field-code semantics (desktop-entry spec): codes are
+/// replaced INSIDE tokens, scanning left-to-right in a single pass
+/// (output is never rescanned, so `%%` is placeholder-safe: `%%f`
+/// yields the literal text `%f`). `%f`/`%F` → target path,
+/// `%u`/`%U` → `file://` URI, `%c` → app name, `%i`/`%k` and any
+/// other `%<char>` → removed, `%%` → literal `%`, a trailing lone
+/// `%` stays literal. Only the FIRST `%f`/`%F`/`%u`/`%U` code
+/// across the whole argv substitutes (the spec allows one target);
+/// later such codes are removed. A token left empty by removal
+/// (it was purely field codes) is dropped; a token that merely
+/// becomes empty from an originally-empty quoted arg is kept.
+fn exec_argv(exec: &str, target: &Path, name: &str) -> Vec<String> {
     let abs = absolutize(target);
     let target_text = abs.display().to_string();
     let uri = file_uri_list_payload(std::slice::from_ref(&abs));
-    let mut used_file = false;
-    let mut used_uri = false;
+    let mut used_target = false;
     let mut argv: Vec<String> = Vec::new();
     for token in exec_tokenize(exec) {
-        match token.as_str() {
-            "%f" | "%F" => {
-                if !used_file {
-                    argv.push(target_text.clone());
-                    used_file = true;
-                }
+        let mut out = String::with_capacity(token.len());
+        let mut chars = token.chars();
+        while let Some(ch) = chars.next() {
+            if ch != '%' {
+                out.push(ch);
+                continue;
             }
-            "%u" | "%U" => {
-                if !used_uri {
-                    argv.push(uri.clone());
-                    used_uri = true;
+            match chars.next() {
+                Some('%') => out.push('%'),
+                Some('f' | 'F') => {
+                    if !used_target {
+                        out.push_str(&target_text);
+                        used_target = true;
+                    }
                 }
+                Some('u' | 'U') => {
+                    if !used_target {
+                        out.push_str(&uri);
+                        used_target = true;
+                    }
+                }
+                Some('c') => out.push_str(name),
+                Some(_) => {}
+                None => out.push('%'),
             }
-            "%%" => argv.push("%".to_string()),
-            token if token.len() == 2 && token.starts_with('%') => {}
-            token => argv.push(token.replace("%%", "%")),
         }
+        if out.is_empty() && !token.is_empty() {
+            continue;
+        }
+        argv.push(out);
     }
     argv
 }
@@ -13846,20 +13873,43 @@ const TERMINAL_CANDIDATES: [&str; 9] = [
     "xterm",
 ];
 
-/// First available terminal: `$TERMINAL` (when set) first, then
-/// `TERMINAL_CANDIDATES`, each resolved against `path_var`.
-fn find_terminal(terminal_env: Option<&str>, path_var: &str) -> Option<PathBuf> {
+/// Candidate terminal names in preference order: `$TERMINAL`
+/// (trimmed, when set and non-empty) first, then the built-in list.
+fn terminal_candidates_in_order(terminal_env: Option<&str>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
     if let Some(env_value) = terminal_env {
         let program = env_value.trim();
         if !program.is_empty() {
-            if let Some(found) = which_in_path(program, path_var) {
-                return Some(found);
-            }
+            names.push(program.to_string());
         }
     }
-    TERMINAL_CANDIDATES
+    for name in TERMINAL_CANDIDATES {
+        if !names.iter().any(|existing| existing == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// The subsequence of `candidates` for which `present` holds, in
+/// order. Pure over the injected predicate (spawn-loop test seam).
+fn present_terminals(candidates: &[&str], present: &dyn Fn(&str) -> bool) -> Vec<String> {
+    candidates
         .iter()
-        .find_map(|name| which_in_path(name, path_var))
+        .filter(|name| present(name))
+        .map(|name| name.to_string())
+        .collect()
+}
+
+/// All present terminal programs in preference order, resolved
+/// against `path_var` (try-next spawn loop iterates these).
+fn present_terminal_programs(terminal_env: Option<&str>, path_var: &str) -> Vec<PathBuf> {
+    let names = terminal_candidates_in_order(terminal_env);
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    present_terminals(&refs, &|name| which_in_path(name, path_var).is_some())
+        .iter()
+        .filter_map(|name| which_in_path(name, path_var))
+        .collect()
 }
 
 /// Wallpaper tools we actually verified: only `swww` (argv
@@ -13886,24 +13936,31 @@ fn wallpaper_argv(path: &Path, tool: WallpaperTool) -> Vec<String> {
 }
 
 /// Default archive name for the Compress prompt: a single source
-/// becomes `<stem>.zip` (file stem, falling back to the file name);
-/// multiple sources become `Archive.zip`.
+/// becomes `<full file name>.zip` (`a.txt` → `a.txt.zip`,
+/// `my.dir` → `my.dir.zip`); multiple sources become `Archive.zip`.
 fn compress_default_name(sources: &[PathBuf]) -> String {
     if sources.len() == 1 {
         let source = &sources[0];
-        let stem = source
-            .file_stem()
+        let name = source
+            .file_name()
             .map(|value| value.to_string_lossy().into_owned())
             .filter(|value| !value.is_empty())
-            .or_else(|| {
-                source
-                    .file_name()
-                    .map(|value| value.to_string_lossy().into_owned())
-            })
             .unwrap_or_else(|| "Archive".to_string());
-        format!("{stem}.zip")
+        format!("{name}.zip")
     } else {
         "Archive.zip".to_string()
+    }
+}
+
+/// Resolves a Copy/Move-to destination input: tilde-expands (`~`,
+/// `~/x` become absolute via `expand_tilde`), then joins relative
+/// results onto `current` lexically. Absolute inputs pass through.
+fn resolve_dest_input(input: &str, current: &Path) -> PathBuf {
+    let expanded = expand_tilde(PathBuf::from(input.trim()));
+    if expanded.is_absolute() {
+        expanded
+    } else {
+        current.join(expanded)
     }
 }
 
@@ -20994,13 +21051,34 @@ mod tests {
         );
         assert_eq!(
             exec_argv("app %c %i %k %u", target, "App"),
-            ["app", "file:///tmp/some%20file.txt"]
+            ["app", "App", "file:///tmp/some%20file.txt"]
         );
         assert_eq!(exec_argv("app %%", target, "App"), ["app", "%"]);
         assert_eq!(
             exec_argv("app \"say \\\"hi\\\"\" %f", target, "App"),
             ["app", "say \"hi\"", "/tmp/some file.txt"]
         );
+        // Embedded (substring) field codes.
+        assert_eq!(
+            exec_argv("app --file=%f", target, "App"),
+            ["app", "--file=/tmp/some file.txt"]
+        );
+        assert_eq!(exec_argv("app %c", target, "App"), ["app", "App"]);
+        // Second target-family code in the same token is removed.
+        assert_eq!(
+            exec_argv("app %f%f", target, "App"),
+            ["app", "/tmp/some file.txt"]
+        );
+        assert_eq!(exec_argv("app a%ib", target, "App"), ["app", "ab"]);
+        // %% is placeholder-safe: %%f is literal "%f", no substitution.
+        assert_eq!(exec_argv("app %%f", target, "App"), ["app", "%f"]);
+        // Pure-code token that empties out is dropped entirely.
+        assert_eq!(
+            exec_argv("app %i %f", target, "App"),
+            ["app", "/tmp/some file.txt"]
+        );
+        // Unknown %<char> removed inside a token.
+        assert_eq!(exec_argv("app x%zy", target, "App"), ["app", "xy"]);
     }
 
     #[test]
@@ -21072,15 +21150,22 @@ mod tests {
         let path_var = format!("{}:/usr/bin", bin.display());
         assert_eq!(which_in_path("kitty", &path_var), Some(kitty.clone()));
         assert_eq!(which_in_path("no-such-term", &path_var), None);
-        // Candidate order: alacritty before kitty in the built-in list.
-        assert_eq!(find_terminal(None, &path_var), Some(bin.join("alacritty")));
-        // $TERMINAL wins when set and found; unknown falls through.
-        assert_eq!(find_terminal(Some("kitty"), &path_var), Some(kitty));
+        // Try-next order: ALL present candidates, $TERMINAL first
+        // when found, built-in list order otherwise.
         assert_eq!(
-            find_terminal(Some("no-such-term-xyz"), &path_var),
-            Some(bin.join("alacritty"))
+            present_terminal_programs(None, &path_var),
+            [bin.join("alacritty"), kitty.clone()]
         );
-        assert_eq!(find_terminal(None, "/nonexistent-dir-xyz"), None);
+        assert_eq!(
+            present_terminal_programs(Some("kitty"), &path_var),
+            [kitty.clone(), bin.join("alacritty")]
+        );
+        // Unknown $TERMINAL falls through to the built-in present set.
+        assert_eq!(
+            present_terminal_programs(Some("no-such-term-xyz"), &path_var),
+            [bin.join("alacritty"), kitty.clone()]
+        );
+        assert!(present_terminal_programs(None, "/nonexistent-dir-xyz").is_empty());
         // A non-executable file does not count.
         let not_exec = bin.join("notexec");
         std::fs::write(&not_exec, b"x").unwrap();
@@ -21125,7 +21210,11 @@ mod tests {
         );
         assert_eq!(
             compress_default_name(&[PathBuf::from("/tmp/a.txt")]),
-            "a.zip"
+            "a.txt.zip"
+        );
+        assert_eq!(
+            compress_default_name(&[PathBuf::from("/tmp/my.dir")]),
+            "my.dir.zip"
         );
         assert_eq!(
             compress_default_name(&[PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]),
@@ -21185,5 +21274,56 @@ mod tests {
             "application/octet-stream"
         );
         assert_eq!(mime_of_target(Path::new("/tmp"), true), "inode/directory");
+    }
+
+    #[test]
+    fn present_terminals_filters_injected_presence_in_order() {
+        let candidates = ["myterm", "alacritty", "kitty", "xterm"];
+        let present = present_terminals(&candidates, &|name| name == "kitty" || name == "xterm");
+        assert_eq!(present, ["kitty", "xterm"]);
+        assert!(present_terminals(&candidates, &|_| false).is_empty());
+        assert_eq!(
+            present_terminals(&candidates, &|_| true),
+            ["myterm", "alacritty", "kitty", "xterm"]
+        );
+        // Candidates-in-order: $TERMINAL first, then the built-ins.
+        let ordered = terminal_candidates_in_order(Some("  kitty "));
+        assert_eq!(ordered[0], "kitty");
+        // env program deduped against the built-in list (kitty once).
+        assert_eq!(ordered.iter().filter(|n| n.as_str() == "kitty").count(), 1);
+        assert_eq!(ordered.len(), TERMINAL_CANDIDATES.len());
+        let ordered_custom = terminal_candidates_in_order(Some("myterm"));
+        assert_eq!(ordered_custom.len(), TERMINAL_CANDIDATES.len() + 1);
+        assert_eq!(
+            terminal_candidates_in_order(Some("   ")).len(),
+            TERMINAL_CANDIDATES.len()
+        );
+        assert_eq!(
+            terminal_candidates_in_order(None).len(),
+            TERMINAL_CANDIDATES.len()
+        );
+    }
+
+    #[test]
+    fn resolve_dest_input_absolute_relative_and_tilde() {
+        let current = Path::new("/home/user/project");
+        // Absolute passes through unchanged.
+        assert_eq!(
+            resolve_dest_input("/srv/data", current),
+            PathBuf::from("/srv/data")
+        );
+        // Relative joins onto current lexically.
+        assert_eq!(
+            resolve_dest_input("sub/dir", current),
+            PathBuf::from("/home/user/project/sub/dir")
+        );
+        assert_eq!(
+            resolve_dest_input("  sub  ", current),
+            PathBuf::from("/home/user/project/sub")
+        );
+        // ~/x and ~ expand to absolute home paths (no join).
+        assert_eq!(resolve_dest_input("~", current), home_dir());
+        assert_eq!(resolve_dest_input("~/x", current), home_dir().join("x"));
+        assert!(resolve_dest_input("~/x", current).is_absolute());
     }
 }
