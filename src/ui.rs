@@ -7558,9 +7558,10 @@ fn format_number_trim(value: f64) -> String {
 }
 
 /// `(sum, average, numeric_count)` over the inclusive rect: cells
-/// whose stored value parses as f64 contribute (formula cells use
-/// their cached value); text and missing cells are ignored. The
-/// rect is clamped to the sheet by the iteration itself.
+/// whose stored value parses as a finite f64 contribute (formula
+/// cells use their cached value; non-finite parses such as
+/// `"inf"`/`"NaN"` are skipped); text and missing cells are ignored.
+/// The rect is clamped to the sheet by the iteration itself.
 fn range_aggregates(sheet: &XlsxSheet, rect: (usize, usize, usize, usize)) -> (f64, f64, usize) {
     let (r1, c1, r2, c2) = rect;
     let mut sum = 0.0;
@@ -7568,8 +7569,12 @@ fn range_aggregates(sheet: &XlsxSheet, rect: (usize, usize, usize, usize)) -> (f
     for row in sheet.rows.iter().skip(r1).take(r2 - r1 + 1) {
         for cell in row.iter().skip(c1).take(c2 - c1 + 1) {
             if let Ok(value) = cell.value.trim().parse::<f64>() {
-                sum += value;
-                count += 1;
+                // Non-finite parses ("inf"/"NaN"/...) never enter the
+                // aggregates: one would poison Sum/Average for the range.
+                if value.is_finite() {
+                    sum += value;
+                    count += 1;
+                }
             }
         }
     }
@@ -11911,8 +11916,9 @@ fn badge_for_path(path: &Path, is_dir: bool) -> String {
         .unwrap_or_else(|| "FILE".to_string())
 }
 
-/// Formats a timestamp as `YYYY-MM-DD HH:MM` (UTC; no date crate available).
-/// Missing timestamps render as an empty cell.
+/// Formats a timestamp as `YYYY-MM-DD HH:MM UTC` (no date crate
+/// available; the `UTC` suffix labels the zone explicitly). Missing
+/// timestamps render as an empty cell.
 fn format_modified(modified: Option<SystemTime>) -> String {
     let Some(modified) = modified else {
         return String::new();
@@ -11926,7 +11932,7 @@ fn format_modified(modified: Option<SystemTime>) -> String {
     let hour = time_of_day / 3_600;
     let minute = (time_of_day % 3_600) / 60;
     let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
 }
 
 /// Days since 1970-01-01 -> (year, month, day); Howard Hinnant's algorithm.
@@ -14181,6 +14187,36 @@ mod tests {
         );
         assert_eq!(range_status_text(&sheet, Some((1, 1, 1, 1))), "Count: 0");
         assert_eq!(range_status_text(&sheet, None), "");
+    }
+
+    #[test]
+    fn range_aggregates_skips_non_finite_values() {
+        let cell = |value: &str| XlsxCell {
+            value: value.to_string(),
+            ..Default::default()
+        };
+        let sheet = XlsxSheet {
+            name: "S".to_string(),
+            rows: vec![
+                vec![cell("inf"), cell("NaN"), cell("-Infinity")],
+                vec![cell("2"), cell("1e999"), cell("text")],
+            ],
+        };
+        assert_eq!(range_aggregates(&sheet, (0, 0, 1, 2)), (2.0, 2.0, 1));
+        assert_eq!(range_aggregates(&sheet, (0, 0, 0, 2)), (0.0, 0.0, 0));
+        assert_eq!(
+            range_status_text(&sheet, Some((0, 0, 1, 2))),
+            "Sum: 2 \u{00B7} Average: 2 \u{00B7} Count: 1"
+        );
+    }
+
+    #[test]
+    fn format_modified_suffixes_utc() {
+        assert_eq!(format_modified(None), "");
+        assert_eq!(format_modified(Some(UNIX_EPOCH)), "1970-01-01 00:00 UTC");
+        // 2026-01-15 12:30:00 UTC
+        let stamp = UNIX_EPOCH + Duration::from_secs(1_768_480_200);
+        assert_eq!(format_modified(Some(stamp)), "2026-01-15 12:30 UTC");
     }
 
     #[test]

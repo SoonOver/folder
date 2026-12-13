@@ -152,6 +152,38 @@ fn validate_sheet_name(path: &Path, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A1-style reference for a 0-based `(row, col)` cell, e.g. `(0, 0)` →
+/// `"A1"`, `(0, 27)` → `"AB1"`.
+fn cell_ref(row: usize, col: usize) -> String {
+    let mut n = col + 1;
+    let mut letters = String::new();
+    while n > 0 {
+        let rem = (n - 1) % 26;
+        letters.push((b'A' + rem as u8) as char);
+        n = (n - 1) / 26;
+    }
+    let letters: String = letters.chars().rev().collect();
+    format!("{letters}{}", row + 1)
+}
+
+/// Whether an edited cell's literal `value` parses as a non-finite
+/// f64 (`inf`/`infinity`/`nan`, case-insensitive per Rust's parser,
+/// trimmed first). Such literals must never reach the file: umya's
+/// `set_value` would type-guess them as numbers and write a
+/// non-finite numeric cell. Formula cells are exempt — their
+/// `value` is a cached result, not a typed literal — as are values
+/// starting with `=` (formula strings, not values).
+fn cell_value_is_non_finite(cell: &XlsxCell) -> bool {
+    if cell.formula.is_some() {
+        return false;
+    }
+    let trimmed = cell.value.trim();
+    if trimmed.starts_with('=') {
+        return false;
+    }
+    matches!(trimmed.parse::<f64>(), Ok(value) if !value.is_finite())
+}
+
 /// Save `doc` back to `path` *in place*.
 ///
 /// The workbook is reloaded from `path` as the baseline; only cells whose
@@ -195,9 +227,10 @@ fn validate_sheet_name(path: &Path, name: &str) -> Result<(), String> {
 /// defined names and formula references to the old sheet name are not
 /// rewritten by the library's retitle — a renamed sheet referenced by
 /// other sheets' formulas can break those references. An empty `doc`, an invalid or
-/// case-insensitively duplicate sheet name (see `validate_sheet_name`), or
-/// a missing/corrupt `path` file is an `Err` before anything is written —
-/// validation happens before any file access.
+/// case-insensitively duplicate sheet name (see `validate_sheet_name`), a
+/// non-formula cell value that parses as a non-finite f64 (see
+/// `cell_value_is_non_finite`), or a missing/corrupt `path` file is an `Err`
+/// before anything is written — validation happens before any file access.
 ///
 /// If nothing differs from the on-disk baseline (no sheets added, removed
 /// or renamed and no cell changed), the save is a no-op: it returns `Ok(())` without
@@ -232,10 +265,20 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
         doc_names.insert(sheet.name.as_str());
     }
     // Fill colours must be "#RRGGBB" (the library's colour parser would
-    // otherwise panic inside the mutation phase on a malformed value).
+    // otherwise panic inside the mutation phase on a malformed value),
+    // and a non-formula cell value must not parse as a non-finite f64.
     for sheet in &doc.sheets {
-        for row in &sheet.rows {
-            for cell in row {
+        for (row_idx, row) in sheet.rows.iter().enumerate() {
+            for (col_idx, cell) in row.iter().enumerate() {
+                if cell_value_is_non_finite(cell) {
+                    return Err(format!(
+                        "failed to save xlsx workbook {}: non-finite numeric value {:?} in sheet {:?} cell {}",
+                        path.display(),
+                        cell.value,
+                        sheet.name,
+                        cell_ref(row_idx, col_idx)
+                    ));
+                }
                 if let Some(color) = &cell.fill_color {
                     let valid = color.len() == 7
                         && color.starts_with('#')
@@ -883,6 +926,51 @@ mod tests {
             fs::read(&path).expect("re-read sample bytes"),
             original_bytes
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_finite_literal_detection_and_formula_exemption() {
+        let cell = |value: &str, formula: Option<&str>| XlsxCell {
+            value: value.to_string(),
+            formula: formula.map(str::to_string),
+            ..Default::default()
+        };
+        for bad in ["inf", "Infinity", "-INFINITY", "NaN", "+inf", " inf "] {
+            assert!(cell_value_is_non_finite(&cell(bad, None)), "{bad:?}");
+        }
+        for ok in ["", "1.5", "-4", "1e3", "hello", "TRUE"] {
+            assert!(!cell_value_is_non_finite(&cell(ok, None)), "{ok:?}");
+        }
+        // Formula cells are exempt: `value` is a cached result there.
+        assert!(!cell_value_is_non_finite(&cell("inf", Some("=SUM(A1:A2)"))));
+        // Formula strings starting '=' are exempt too.
+        assert!(!cell_value_is_non_finite(&cell("=inf", None)));
+        assert_eq!(cell_ref(0, 0), "A1");
+        assert_eq!(cell_ref(0, 1), "B1");
+        assert_eq!(cell_ref(2, 27), "AB3");
+    }
+
+    #[test]
+    fn save_rejects_non_finite_cell_value_and_leaves_file_unchanged() {
+        let dir = temp_dir("nonfinite");
+        let path = dir.join("sample.xlsx");
+        build_sample(&path);
+        let original_bytes = fs::read(&path).expect("read sample bytes");
+
+        for bad in ["inf", "NaN", "-Infinity"] {
+            let mut doc = load_xlsx(&path).expect("load_xlsx");
+            doc.sheets[0].rows[0][1].value = bad.to_string();
+            let err = save_xlsx(&path, &doc).expect_err("non-finite value must be rejected");
+            assert!(err.contains("Sheet1"), "{err}");
+            assert!(err.contains("B1"), "{err}");
+            assert_eq!(
+                fs::read(&path).expect("re-read sample bytes"),
+                original_bytes,
+                "file must be unchanged after rejecting {bad:?}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
