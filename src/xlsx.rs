@@ -54,6 +54,29 @@ use umya_spreadsheet::{
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum XLSX file size accepted on load (256 MiB), checked via
+/// metadata before umya parses anything, so a huge or sparse file is
+/// rejected without loading the whole workbook into memory. Generous
+/// enough for real workbooks while bounding the parse. Note this caps
+/// the on-disk file size only: a small-but-dense zip whose inflated
+/// sheets are huge can still expand well past this under umya.
+pub(crate) const MAX_XLSX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reject `path` when its metadata length exceeds `max` bytes. A
+/// metadata failure falls through (`Ok`) so the existing read produces
+/// the proper cannot-read error instead of a misleading size error for
+/// a file that vanished between dialog and load.
+fn check_file_size(path: &Path, max: u64, kind: &str) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > max => Err(format!(
+            "{}: file too large for {kind} editor ({} bytes > {max} byte limit)",
+            path.display(),
+            metadata.len()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Horizontal alignment of a cell's text (see module docs for how the
 /// library's other horizontal values collapse to `General`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -404,6 +427,12 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
 }
 
 fn load_workbook(path: &Path) -> Result<Workbook, String> {
+    // Choke point for both `load_xlsx` and the `save_xlsx` baseline
+    // reload: capping here bounds every whole-workbook parse. The
+    // save-baseline re-read is the same file the user loaded (under
+    // this cap), so no reachable edited document is affected; saving
+    // itself has no separate size gate.
+    check_file_size(path, MAX_XLSX_BYTES, "XLSX")?;
     let owned = path.to_path_buf();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         umya_spreadsheet::reader::xlsx::read(&owned)
@@ -816,6 +845,28 @@ mod tests {
         assert_eq!(s2.rows.len(), 1);
         assert_eq!(s2.rows[0][0].value, "other sheet");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_oversized_sparse_file_rejected_by_size() {
+        let dir = temp_dir("toobigbytes");
+        let path = dir.join("big.xlsx");
+        let file = fs::File::create(&path).expect("create sparse xlsx");
+        file.set_len(MAX_XLSX_BYTES + 1).expect("set sparse len");
+        drop(file);
+        let err = load_xlsx(&path).expect_err("oversized xlsx must fail");
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(
+            err.contains(&MAX_XLSX_BYTES.to_string()),
+            "error should name the byte limit: {err}"
+        );
+        // A missing file still gets the cannot-read error, not a size one.
+        let missing = load_xlsx(&dir.join("nope.xlsx")).expect_err("missing xlsx must fail");
+        assert!(
+            !missing.contains("too large"),
+            "unexpected error: {missing}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

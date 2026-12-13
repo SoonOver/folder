@@ -20,6 +20,36 @@ pub struct CsvDocument {
 /// Delimiter candidates in tie-break priority order.
 const CANDIDATES: &[u8] = b",;\t|";
 
+/// Maximum CSV/TSV file size accepted by [`load_csv`] (256 MiB), checked
+/// via metadata before any bytes are read, so a huge or sparse file is
+/// rejected without being read into memory. Generous enough for real
+/// spreadsheet exports while bounding the `fs::read` + UTF-8 validation
+/// materialization that follows.
+pub(crate) const MAX_CSV_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Maximum total cell count accepted by [`load_csv`], counted
+/// incrementally while parsing records stream in (not after the full
+/// model is built). 25M cells admits e.g. 100k rows x 200 cols (20M) —
+/// this app aims to stay responsive on files like that — while still
+/// bounding the fully materialized `Vec<Vec<String>>` model (and its
+/// padding to a rectangle, which is checked against the same cap).
+pub(crate) const MAX_CSV_CELLS: usize = 25_000_000;
+
+/// Reject `path` when its metadata length exceeds `max` bytes. A
+/// metadata failure falls through (`Ok`) so the caller's existing read
+/// produces the proper cannot-read error instead of a misleading
+/// size error for a file that vanished between dialog and load.
+fn check_file_size(path: &Path, max: u64, kind: &str) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > max => Err(format!(
+            "{}: file too large for {kind} editor ({} bytes > {max} byte limit)",
+            path.display(),
+            metadata.len()
+        )),
+        _ => Ok(()),
+    }
+}
+
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Pick a delimiter by counting `,`, `;`, `\t`, `|` outside double quotes on
@@ -94,8 +124,26 @@ fn strip_cr(line: &[u8]) -> &[u8] {
 /// A UTF-8 BOM is stripped. Invalid UTF-8 is an error (never lossy
 /// conversion), as is any parse error anywhere in the file. An empty file
 /// yields `rows: vec![]` with delimiter `b','`. Shorter rows are padded
-/// with empty strings up to the widest row.
+/// with empty strings up to the widest row. Files over
+/// [`MAX_CSV_BYTES`] bytes or [`MAX_CSV_CELLS`] cells are rejected with a
+/// "too large" error before/independently of reading the oversized
+/// model into memory.
 pub fn load_csv(path: &Path) -> Result<CsvDocument, String> {
+    load_csv_with_limits(path, MAX_CSV_BYTES, MAX_CSV_CELLS)
+}
+
+/// [`load_csv`] with explicit caps, so tests can exercise the rejection
+/// paths with tiny limits instead of 256 MiB fixtures. The byte cap is
+/// checked via metadata before reading; the cell cap is counted as
+/// records stream in and errors as soon as it is exceeded, before the
+/// oversized model (or its rectangular padding) is built. Saving is
+/// deliberately not size-gated here.
+fn load_csv_with_limits(
+    path: &Path,
+    max_bytes: u64,
+    max_cells: usize,
+) -> Result<CsvDocument, String> {
+    check_file_size(path, max_bytes, "CSV")?;
     let bytes =
         std::fs::read(path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     let bytes = strip_bom(&bytes);
@@ -110,12 +158,30 @@ pub fn load_csv(path: &Path) -> Result<CsvDocument, String> {
         .from_reader(text.as_bytes());
 
     let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut total_cells: usize = 0;
     for record in reader.records() {
         let record = record.map_err(|err| format!("{}: parse CSV gagal: {err}", path.display()))?;
+        total_cells = total_cells.saturating_add(record.len());
+        if total_cells > max_cells {
+            return Err(format!(
+                "{}: file too large for CSV editor: cell count {total_cells} exceeds {max_cells} cell limit",
+                path.display()
+            ));
+        }
         rows.push(record.iter().map(str::to_string).collect());
     }
 
     let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    // Padding ragged rows to the widest row can multiply the cell count
+    // far past the raw total (one wide row, many short rows); hold the
+    // padded model to the same cap before materializing it.
+    let padded_cells = rows.len().saturating_mul(width);
+    if padded_cells > max_cells {
+        return Err(format!(
+            "{}: file too large for CSV editor: cell count {padded_cells} exceeds {max_cells} cell limit",
+            path.display()
+        ));
+    }
     for row in &mut rows {
         row.resize(width, String::new());
     }
@@ -521,6 +587,56 @@ mod tests {
     fn load_missing_file_is_err() {
         let dir = temp_dir("missing");
         assert!(load_csv(&dir.join("nope.csv")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_oversized_sparse_file_rejected_by_size() {
+        let dir = temp_dir("toobigbytes");
+        let path = dir.join("big.csv");
+        let file = fs::File::create(&path).expect("create sparse csv");
+        file.set_len(MAX_CSV_BYTES + 1).expect("set sparse len");
+        drop(file);
+        let err = load_csv(&path).expect_err("oversized csv must fail");
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(
+            err.contains(&MAX_CSV_BYTES.to_string()),
+            "error should name the byte limit: {err}"
+        );
+        assert!(
+            !err.contains("UTF-8"),
+            "size error must not be masked as a UTF-8 error: {err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_with_tiny_cell_limit_rejected_and_at_limit_ok() {
+        let dir = temp_dir("tinycells");
+        let path = write_file(&dir, "in.csv", b"a,b,c,d\ne,f,g,h\ni,j,k,l\nm,n,o,p\n");
+        // 16 cells > 10: rejected while streaming, not after building.
+        let err = load_csv_with_limits(&path, MAX_CSV_BYTES, 10)
+            .expect_err("cell count over tiny limit must fail");
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(err.contains("10"), "error should name the limit: {err}");
+        // Exactly at the limit still loads.
+        let loaded = load_csv_with_limits(&path, MAX_CSV_BYTES, 16).expect("at-limit load");
+        assert_eq!(loaded.rows.len(), 4);
+        assert_eq!(loaded.rows[0].len(), 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_with_tiny_byte_limit_rejected() {
+        let dir = temp_dir("tinybytes");
+        let path = write_file(&dir, "in.csv", b"a,b,c\n");
+        let err =
+            load_csv_with_limits(&path, 4, MAX_CSV_CELLS).expect_err("tiny byte cap must fail");
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(
+            err.contains("4 byte limit"),
+            "error should name the byte limit: {err}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

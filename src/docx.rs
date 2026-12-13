@@ -116,8 +116,36 @@ pub struct DocxDocument {
 
 const DOCUMENT_ENTRY: &str = "word/document.xml";
 
+/// Maximum DOCX file size accepted by [`load_docx`] (256 MiB), checked
+/// via metadata before the zip is opened, so a huge or sparse file is
+/// rejected without parsing anything. Generous enough for real
+/// documents while bounding the parse. Note this caps the on-disk file
+/// size only: a small-but-dense zip whose inflated `document.xml` is
+/// huge can still expand well past this when read.
+pub(crate) const MAX_DOCX_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reject `path` when its metadata length exceeds `max` bytes. A
+/// metadata failure falls through (`Ok`) so the existing read produces
+/// the proper cannot-read error instead of a misleading size error for
+/// a file that vanished between dialog and load.
+fn check_file_size(path: &Path, max: u64, kind: &str) -> Result<(), String> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > max => Err(format!(
+            "{}: file too large for {kind} editor ({} bytes > {max} byte limit)",
+            path.display(),
+            metadata.len()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Load every outermost paragraph in document order.
+///
+/// Files over [`MAX_DOCX_BYTES`] are rejected with a "too large" error
+/// before the package is opened. The save path is deliberately not
+/// gated here: `save_docx` re-reads via `read_document_xml` directly.
 pub fn load_docx(path: &Path) -> Result<DocxDocument, String> {
+    check_file_size(path, MAX_DOCX_BYTES, "DOCX")?;
     let xml = read_document_xml(path)?;
     let paragraphs = parse_document_xml(&xml, path)?;
     Ok(DocxDocument { paragraphs })
@@ -2301,6 +2329,30 @@ mod tests {
         let err = save_docx(&path, &doc.paragraphs).unwrap_err();
         assert!(err.contains("paragraph"), "unexpected error: {err}");
         assert_eq!(std::fs::read(&path).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_oversized_sparse_file_rejected_by_size() {
+        let dir = temp_dir("toobigbytes");
+        let path = dir.join("big.docx");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_DOCX_BYTES + 1).unwrap();
+        drop(file);
+        let err = load_docx(&path).err().expect("oversized docx must fail");
+        assert!(err.contains("too large"), "unexpected error: {err}");
+        assert!(
+            err.contains(&MAX_DOCX_BYTES.to_string()),
+            "error should name the byte limit: {err}"
+        );
+        // A missing file still gets the cannot-open error, not a size one.
+        let missing = load_docx(&dir.join("nope.docx"))
+            .err()
+            .expect("missing docx must fail");
+        assert!(
+            !missing.contains("too large"),
+            "unexpected error: {missing}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
