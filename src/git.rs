@@ -212,7 +212,12 @@ fn parse_porcelain_z(raw: &[u8]) -> Vec<GitEntry> {
 pub fn diff_for_file(root: &Path, rel_path: &Path) -> Result<String, String> {
     let mut diff = run_git_os(
         root,
-        &[OsStr::new("diff"), OsStr::new("HEAD"), OsStr::new("--"), rel_path.as_os_str()],
+        &[
+            OsStr::new("diff"),
+            OsStr::new("HEAD"),
+            OsStr::new("--"),
+            rel_path.as_os_str(),
+        ],
     )?;
     const CAP: usize = 200_000;
     if diff.len() > CAP {
@@ -437,7 +442,8 @@ mod tests {
                 effective_status(x, y),
                 'M',
                 "unmerged {}{} must map to 'M'",
-                x as char, y as char
+                x as char,
+                y as char
             );
         }
         // Common non-conflict combinations.
@@ -453,12 +459,7 @@ mod tests {
             (b' ', b'A', 'A'),
         ];
         for (x, y, want) in common {
-            assert_eq!(
-                effective_status(x, y),
-                want,
-                "{}{}",
-                x as char, y as char
-            );
+            assert_eq!(effective_status(x, y), want, "{}{}", x as char, y as char);
         }
     }
 
@@ -495,7 +496,10 @@ mod tests {
         let entries = status_entries(&dir).expect("status");
         let clash = entry(&entries, "clash.txt");
         assert_eq!(clash.status, 'M', "AA conflict must map to 'M': {clash:?}");
-        assert!(clash.staged, "AA keeps staged=true per staged formula: {clash:?}");
+        assert!(
+            clash.staged,
+            "AA keeps staged=true per staged formula: {clash:?}"
+        );
     }
 
     #[test]
