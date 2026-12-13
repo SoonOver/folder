@@ -173,18 +173,29 @@ fn validate_sheet_name(path: &Path, name: &str) -> Result<(), String> {
 /// (leading `=` stripped, as the library expects) and a changed `value`
 /// becomes its cached result.
 ///
-/// Sheets are matched by name — never renamed. A sheet in `doc` that is not
-/// on disk is created (appended at the end, in `doc` order, with umya
-/// defaults); a sheet on disk missing from `doc` is removed. Consequently
-/// "renaming" a sheet in the model is expressed as remove + add: the new
-/// sheet carries the edited cell contents but not the old sheet's styles.
-/// Existing sheets are never reordered. An empty `doc`, an invalid or
+/// Sheets are matched by name, with one exception: a genuine rename is
+/// applied in place (via umya's `Workbook::set_sheet_name`, which retitles
+/// the existing `Worksheet` object), so the renamed sheet keeps its
+/// position, styles, charts and everything else the library preserves.
+/// Rename detection is positional: with baseline (on-disk) names `B[]` and
+/// edited names `E[]`, position `i` is a rename `B[i] → E[i]` when the
+/// names differ, `B[i]` no longer exists in `E` and `E[i]` is not on disk.
+/// Renames are applied before the cell diffs, against a baseline model
+/// whose sheet names have been renamed to match, so diffs then match
+/// sheets by their new names. Any removed/added names that do not pair up
+/// positionally (including when the counts differ) fall back to the
+/// previous behaviour: removed sheets are deleted, added sheets are
+/// created (appended at the end, in `doc` order, with umya defaults).
+/// Note a delete + add at the same position is indistinguishable from a
+/// rename by this rule; that is acceptable — indeed preferable — because
+/// the sheet's contents and unmodelled aspects then move with it instead
+/// of being dropped. Existing sheets are never reordered. An empty `doc`, an invalid or
 /// case-insensitively duplicate sheet name (see `validate_sheet_name`), or
 /// a missing/corrupt `path` file is an `Err` before anything is written —
 /// validation happens before any file access.
 ///
-/// If nothing differs from the on-disk baseline (no sheets added/removed
-/// and no cell changed), the save is a no-op: it returns `Ok(())` without
+/// If nothing differs from the on-disk baseline (no sheets added, removed
+/// or renamed and no cell changed), the save is a no-op: it returns `Ok(())` without
 /// rewriting the file, so the original bytes are untouched.
 ///
 /// Output goes to a temp file in the same directory, renamed over the
@@ -248,11 +259,39 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
         }
     };
 
-    // Sheets on disk but missing from the document are removed.
+    // Positional rename detection: position i renames B[i] -> E[i] when
+    // the names differ, B[i] was removed (not in the edited doc) and E[i]
+    // was added (not on disk). The pairing is deterministic by index; a
+    // delete + add at the same position is indistinguishable from a rename
+    // (and renaming in place is the better outcome there too). Renames
+    // target names absent from the baseline, so sequential
+    // `set_sheet_name` calls can never collide with a not-yet-renamed
+    // sheet. Unpaired removed/added names fall back to remove + add.
+    let baseline_names: HashSet<&str> = baseline.sheets.iter().map(|s| s.name.as_str()).collect();
+    let mut renames: Vec<(usize, String)> = Vec::new(); // (baseline index, new name)
+    let mut renamed_old: HashSet<&str> = HashSet::new();
+    for i in 0..baseline.sheets.len().min(doc.sheets.len()) {
+        let old = baseline.sheets[i].name.as_str();
+        let new = doc.sheets[i].name.as_str();
+        if old != new && !doc_names.contains(old) && !baseline_names.contains(new) {
+            renames.push((i, new.to_string()));
+            renamed_old.insert(old);
+        }
+    }
+    // Baseline model for the cell diffs, with renamed sheets carrying
+    // their new names so diffs match by the new name and the style/value
+    // comparisons align with the renamed worksheet objects.
+    let mut effective_baseline = baseline.clone();
+    for (i, new) in &renames {
+        effective_baseline.sheets[*i].name.clone_from(new);
+    }
+
+    // Sheets on disk but missing from the document (and not renamed away
+    // positionally) are removed.
     let to_remove: Vec<String> = baseline
         .sheets
         .iter()
-        .filter(|s| !doc_names.contains(s.name.as_str()))
+        .filter(|s| !doc_names.contains(s.name.as_str()) && !renamed_old.contains(s.name.as_str()))
         .map(|s| s.name.clone())
         .collect();
 
@@ -263,13 +302,23 @@ pub fn save_xlsx(path: &Path, doc: &XlsxDocument) -> Result<(), String> {
     let mutation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let ctx =
             |e: umya_spreadsheet::XlsxError| format!("failed to save xlsx workbook {display}: {e}");
-        let mut changed = !to_remove.is_empty();
+        let mut changed = !to_remove.is_empty() || !renames.is_empty();
+        // Renames first, while sheet indices still match the baseline
+        // order: `set_sheet_name` retitles the existing worksheet object
+        // in place, preserving its styles/charts/position.
+        for (index, new_name) in &renames {
+            book.set_sheet_name(*index, new_name.clone()).map_err(ctx)?;
+        }
         for name in &to_remove {
             book.remove_sheet_by_name(name).map_err(ctx)?;
         }
         // Apply cell diffs to common sheets; create sheets missing on disk.
         for edited in &doc.sheets {
-            match baseline.sheets.iter().find(|s| s.name == edited.name) {
+            match effective_baseline
+                .sheets
+                .iter()
+                .find(|s| s.name == edited.name)
+            {
                 Some(base) => {
                     let worksheet = book.sheet_by_name_mut(&edited.name).map_err(ctx)?;
                     changed |= apply_sheet_diff(worksheet, edited, base);
@@ -974,6 +1023,105 @@ mod tests {
         assert!(other.bold);
         assert_eq!(other.font_name.as_deref(), Some("Calibri"));
         assert_eq!(other.font_size_pt, Some(11.0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_sheet_in_place_preserves_styles_and_position() {
+        let dir = temp_dir("rename");
+        let path = dir.join("styled.xlsx");
+        build_styled_sample(&path);
+
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        doc.sheets[0].name = "Data".to_string();
+        // Edit a different (unstyled) cell on the renamed sheet.
+        doc.sheets[0].rows[0][1].value = "edited".to_string();
+        save_xlsx(&path, &doc).expect("save_xlsx");
+
+        let reloaded = load_xlsx(&path).expect("reload");
+        let names: Vec<&str> = reloaded.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Data", "Second"]);
+        let a1 = &reloaded.sheets[0].rows[0][0];
+        assert!(a1.bold);
+        assert_eq!(a1.fill_color.as_deref(), Some("#FFFF00"));
+        assert_eq!(a1.value, "2.5");
+        assert_eq!(reloaded.sheets[0].rows[0][1].value, "edited");
+        assert_eq!(reloaded.sheets[1].rows[0][0].value, "other");
+        assert!(reloaded.sheets[1].rows[0][0].bold);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_only_counts_as_changed() {
+        let dir = temp_dir("renameonly");
+        let path = dir.join("styled.xlsx");
+        build_styled_sample(&path);
+        let before = fs::read(&path).expect("read styled bytes");
+
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        doc.sheets[0].name = "Data".to_string();
+        save_xlsx(&path, &doc).expect("save_xlsx");
+
+        assert_ne!(
+            fs::read(&path).expect("re-read styled bytes"),
+            before,
+            "rename alone must rewrite the file"
+        );
+        let reloaded = load_xlsx(&path).expect("reload");
+        let names: Vec<&str> = reloaded.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Data", "Second"]);
+        let a1 = &reloaded.sheets[0].rows[0][0];
+        assert!(a1.bold);
+        assert_eq!(a1.fill_color.as_deref(), Some("#FFFF00"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_middle_add_at_end_no_positional_pairing() {
+        // Baseline [Sheet1, Sheet2, Third]; edited removes the middle
+        // Sheet2 and appends NewSheet at the end. No index pairs a removed
+        // name with an added name (index 1: Third is not added; index 2:
+        // Third is not removed), so current remove+add semantics apply.
+        let dir = temp_dir("deladd");
+        let path = dir.join("three.xlsx");
+        {
+            let mut book = umya_spreadsheet::new_file();
+            book.sheet_by_name_mut("Sheet1")
+                .unwrap()
+                .cell_mut("A1")
+                .set_value("one");
+            book.new_sheet("Sheet2").unwrap();
+            book.sheet_by_name_mut("Sheet2")
+                .unwrap()
+                .cell_mut("A1")
+                .set_value("two");
+            book.new_sheet("Third").unwrap();
+            book.sheet_by_name_mut("Third")
+                .unwrap()
+                .cell_mut("A1")
+                .set_value("three");
+            umya_spreadsheet::writer::xlsx::write(&book, &path).expect("write three-sheet xlsx");
+        }
+
+        let mut doc = load_xlsx(&path).expect("load_xlsx");
+        doc.sheets.retain(|s| s.name != "Sheet2");
+        doc.sheets.push(XlsxSheet {
+            name: "NewSheet".to_string(),
+            rows: vec![vec![XlsxCell {
+                value: "new".to_string(),
+                ..Default::default()
+            }]],
+        });
+        save_xlsx(&path, &doc).expect("save_xlsx");
+
+        let reloaded = load_xlsx(&path).expect("reload");
+        let names: Vec<&str> = reloaded.sheets.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["Sheet1", "Third", "NewSheet"]);
+        assert_eq!(reloaded.sheets[2].rows[0][0].value, "new");
+        assert_eq!(reloaded.sheets[1].rows[0][0].value, "three");
 
         let _ = fs::remove_dir_all(&dir);
     }
