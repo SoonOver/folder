@@ -28,8 +28,12 @@
 //! wrong side of an existing break. `\n`/`\t`/`\r` in inserted text are
 //! segmented into `w:br`/`w:tab` elements. A format-only edit
 //! (`new == old`) keeps every run verbatim. An empty original text
-//! keeps the historical synthesized-run/append behavior, as does text
-//! living outside any run (unmappable spans). Limitation: inside a
+//! keeps the historical synthesized-run/append behavior. Text living
+//! outside any run (unmappable spans) takes the collapse fallback:
+//! the first run is rebuilt with the full new text, other runs are
+//! emptied, and text-bearing events outside runs (bare `w:t` text,
+//! `w:br`/`w:cr`/`w:tab`) are neutralized so reload yields exactly
+//! the new text. Limitation: inside a
 //! *rebuilt* (overlapped) run the content is re-emitted as
 //! head/new-middle/tail text and non-`w:rPr` non-text children are
 //! dropped (the historical collapse convention), so an overlapped
@@ -1733,9 +1737,21 @@ fn rebuild_run_with_text(run_evs: &[Ev], text: &str) -> Vec<Ev> {
 /// splice the segmented insertion between text-bearing elements.
 fn apply_insert_into_run(inner: &mut Vec<Ev>, span: (usize, usize), offset: usize, inserted: &str) {
     let ts = find_ts_in_run(inner, span);
+    // Offsets are in run-text coordinates: each w:br/w:cr/w:tab between
+    // w:t elements counts as 1 char (mirroring run_text / the fallback
+    // splice loop below), as does each w:t's text.
     let mut off = 0usize;
+    let mut prev_end = span.0;
     let mut infos: Vec<(usize, usize, bool, usize, String)> = Vec::new();
     for &(ts_start, ts_end, ts_empty) in &ts {
+        for ev in &inner[prev_end + 1..ts_start] {
+            if matches!(ev.kind, EvKind::Start | EvKind::Empty)
+                && matches!(ev.name.as_str(), "w:br" | "w:cr" | "w:tab")
+            {
+                off += 1;
+            }
+        }
+        prev_end = ts_end;
         let content = if ts_empty {
             String::new()
         } else {
@@ -1836,16 +1852,67 @@ fn apply_localized_edit(inner: &mut Vec<Ev>, old_text: &str, new_text: &str) {
         v
     };
 
+    // Collapse fallback: rebuild runs (first carries the full new
+    // text, others emptied) AND neutralize text-bearing events
+    // OUTSIDE run spans — bare w:t (text emptied) and w:br/w:cr/w:tab
+    // (dropped) — because the loader counts those too, leaving them
+    // would duplicate outside-run text on reload.
     let collapse_all = |inner: &mut Vec<Ev>| {
-        for (idx, &(s, e)) in spans.iter().enumerate().rev() {
-            let rebuilt =
-                rebuild_run_with_text(&inner[s..=e], if idx == 0 { new_text } else { "" });
-            inner.splice(s..=e, rebuilt);
+        let mut in_run = vec![false; inner.len()];
+        for &(s, e) in &spans {
+            for slot in &mut in_run[s..=e] {
+                *slot = true;
+            }
         }
+        let span_starts: std::collections::HashMap<usize, usize> = spans
+            .iter()
+            .enumerate()
+            .map(|(idx, &(s, _))| (s, idx))
+            .collect();
+        let mut out: Vec<Ev> = Vec::with_capacity(inner.len());
+        let mut i = 0;
+        while i < inner.len() {
+            if in_run[i] {
+                if let Some(&idx) = span_starts.get(&i) {
+                    let e = spans[idx].1;
+                    out.extend(rebuild_run_with_text(
+                        &inner[i..=e],
+                        if idx == 0 { new_text } else { "" },
+                    ));
+                    i = e + 1;
+                    continue;
+                }
+                i += 1; // unreachable: run interiors consumed above
+                continue;
+            }
+            let ev = &inner[i];
+            if ev.name == "w:t" && ev.kind == EvKind::Start {
+                let end = span_end(inner, i);
+                out.push(ev.clone());
+                out.push(gen_end("w:t"));
+                i = end + 1;
+            } else if ev.name == "w:t" && ev.kind == EvKind::Empty {
+                out.push(ev.clone());
+                i += 1;
+            } else if matches!(ev.name.as_str(), "w:br" | "w:cr" | "w:tab")
+                && matches!(ev.kind, EvKind::Start | EvKind::Empty)
+            {
+                // Drop the break/tab (whole element if Start-form).
+                i = if ev.kind == EvKind::Start {
+                    span_end(inner, i) + 1
+                } else {
+                    i + 1
+                };
+            } else {
+                out.push(ev.clone());
+                i += 1;
+            }
+        }
+        *inner = out;
     };
 
     // Text living outside any run (or decoding drift) cannot be mapped
-    // run-by-run: keep the historical whole-paragraph collapse.
+    // run-by-run: collapse to the first run (see collapse_all).
     if starts[spans.len() - 1] + texts[texts.len() - 1].chars().count() != old_chars.len() {
         collapse_all(inner);
         return;
@@ -2909,6 +2976,112 @@ mod tests {
         );
         let reloaded = load_docx(&path).unwrap();
         assert_eq!(reloaded.paragraphs[0].text, "Hello bold big\nFolder tail");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const BREAK_MID_RUN_DOC: &str = concat!(
+        "<w:document xmlns:w=\"urn:x\"><w:body>",
+        "<w:p><w:r><w:t>ab</w:t><w:br/><w:t>cd</w:t></w:r></w:p>",
+        "</w:body></w:document>",
+    );
+
+    const TAB_MID_RUN_DOC: &str = concat!(
+        "<w:document xmlns:w=\"urn:x\"><w:body>",
+        "<w:p><w:r><w:t>ab</w:t><w:tab/><w:t>cd</w:t></w:r></w:p>",
+        "</w:body></w:document>",
+    );
+
+    #[test]
+    fn save_insert_after_break_in_run_lands_in_following_wt() {
+        let dir = temp_dir("insertbr");
+        let path = dir.join("insertbr.docx");
+        write_zip(&path, Some(BREAK_MID_RUN_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "ab\ncd");
+        // Insert "X" at char offset 3 (just after the break).
+        doc.paragraphs[0].text = "ab\nXcd".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:t>ab</w:t><w:br/><w:t>Xcd</w:t>"),
+            "X not inside second w:t before cd: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "ab\nXcd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_insert_after_tab_in_run_lands_in_following_wt() {
+        let dir = temp_dir("inserttab");
+        let path = dir.join("inserttab.docx");
+        write_zip(&path, Some(TAB_MID_RUN_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "ab\tcd");
+        // Insert "X" at char offset 3 (just after the tab).
+        doc.paragraphs[0].text = "ab\tXcd".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:t>ab</w:t><w:tab/><w:t>Xcd</w:t>"),
+            "X not inside second w:t before cd: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "ab\tXcd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_insert_before_break_in_run_joins_first_wt() {
+        let dir = temp_dir("insertbeforebr");
+        let path = dir.join("insertbeforebr.docx");
+        write_zip(&path, Some(BREAK_MID_RUN_DOC));
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "ab\ncd");
+        // Insert "X" at char offset 2 (just before the break).
+        doc.paragraphs[0].text = "abX\ncd".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            xml.contains("<w:t>abX</w:t><w:br/><w:t>cd</w:t>"),
+            "X not joined into first w:t: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "abX\ncd");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_bare_text_outside_runs_neutralized_on_collapse_fallback() {
+        let dir = temp_dir("bareoutside");
+        let path = dir.join("bareoutside.docx");
+        // Exotic structure: bare w:t / w:br outside any w:r. The loader
+        // counts them ("HelloXYZ\n"), so the localized mapping cannot
+        // map them to runs and takes the collapse fallback; the
+        // fallback must neutralize them so reload == new text exactly.
+        write_zip(
+            &path,
+            Some(concat!(
+                "<w:document xmlns:w=\"urn:x\"><w:body>",
+                "<w:p><w:r><w:t>Hello</w:t></w:r><w:t>XYZ</w:t><w:br/></w:p>",
+                "</w:body></w:document>",
+            )),
+        );
+        let mut doc = load_docx(&path).unwrap();
+        assert_eq!(doc.paragraphs[0].text, "HelloXYZ\n");
+        doc.paragraphs[0].text = "Changed".to_string();
+        save_docx(&path, &doc.paragraphs).unwrap();
+
+        let xml = String::from_utf8(read_entry(&path, "word/document.xml")).unwrap();
+        assert!(
+            !xml.contains("XYZ"),
+            "outside-run bare w:t text not neutralized: {xml}"
+        );
+        let reloaded = load_docx(&path).unwrap();
+        assert_eq!(reloaded.paragraphs[0].text, "Changed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
