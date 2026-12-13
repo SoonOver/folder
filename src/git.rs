@@ -394,7 +394,13 @@ fn require_repo_root(root: &Path) -> Result<(), String> {
 /// Whether the current branch has a resolvable upstream ref, via
 /// `git -C <root> rev-parse --abbrev-ref --symbolic-full-name @{u}`.
 /// Any failure (no upstream configured, no remote-tracking ref yet,
-/// detached HEAD) counts as "no upstream".
+/// detached HEAD) counts as "no upstream". The probe needs the
+/// remote-tracking ref to exist locally: a branch whose upstream is
+/// configured (`branch.<name>.remote`/`merge`) but was never fetched
+/// yet also has no resolvable `@{u}` revision and reads as
+/// unresolvable here — a safe-direction false negative (plain
+/// `git push` might succeed in that case, but we never push without a
+/// resolvable upstream).
 fn has_upstream(root: &Path) -> bool {
     match run_git(
         root,
@@ -414,21 +420,24 @@ fn has_upstream(root: &Path) -> bool {
 ///
 /// Before pushing, the upstream is probed with
 /// `rev-parse --abbrev-ref --symbolic-full-name @{u}`; if it does not
-/// resolve, this returns `Err("no upstream configured for this
-/// branch")` without running `push`, so a bare `git push` can never
-/// fall back to a default remote/refspec the user did not configure.
-/// Detached HEAD takes the same error path (`@{u}` does not resolve
-/// without a branch). Note the probe needs the remote-tracking ref to
-/// exist locally (e.g. after a first `git push -u` or a fetch): a
-/// branch whose upstream is configured but never fetched/pushed yet
-/// also reports as unconfigured. Non-fast-forward, auth, network, and
+/// resolve, this returns
+/// `Err("no resolvable upstream for current HEAD")` without running
+/// `push`, so a bare `git push` can never fall back to a default
+/// remote/refspec the user did not configure. Detached HEAD takes the
+/// same error path (`@{u}` does not resolve without a branch). The
+/// wording stays neutral ("resolvable", not "configured") because the
+/// probe needs the remote-tracking ref to exist locally (e.g. after a
+/// first `git push -u` or a fetch): a branch whose upstream is
+/// configured but never fetched/pushed yet has no resolvable `@{u}`
+/// and also takes this error path (safe-direction false negative; see
+/// [`has_upstream`]). Non-fast-forward, auth, network, and
 /// hook failures surface as `Err` with git's stderr (capped at 500
 /// chars by the `run_git` helper); credentials are whatever the
 /// user's git credential helpers provide — nothing is added here.
 pub fn push_current(root: &Path) -> Result<String, String> {
     require_repo_root(root)?;
     if !has_upstream(root) {
-        return Err("no upstream configured for this branch".to_string());
+        return Err("no resolvable upstream for current HEAD".to_string());
     }
     let out = run_git(root, &["push"])?;
     Ok(out
@@ -1046,6 +1055,43 @@ mod tests {
         let err = push_current(&dir).expect_err("push without upstream must err");
         assert!(err.contains("upstream"), "{err}");
         assert_eq!(upstream_status(&dir).expect("upstream status"), None);
+    }
+
+    #[test]
+    fn remote_without_upstream_push_errs_and_status_is_none() {
+        if !git_available() {
+            return;
+        }
+        // A bare remote exists and is configured as `origin`, but the
+        // local branch was never pushed and has no upstream tracking
+        // configured (`branch.<name>.remote`/`merge` unset, no
+        // remote-tracking ref): push must still refuse, and status
+        // must report no upstream.
+        let base = temp_dir("pushremotewoup");
+        git_ok(
+            &base,
+            &["init", "-q", "--bare", "-b", "testbranch", "remote.git"],
+        );
+        let bare = base.join("remote.git");
+        let work = base.join("work");
+        fs::create_dir_all(&work).expect("create work dir");
+        init_repo(&work);
+        write(&work, "a.txt", "one\n");
+        commit_all(&work, "first");
+        git_ok(
+            &work,
+            &[
+                "remote",
+                "add",
+                "origin",
+                bare.to_str().expect("bare path is utf8 in tests"),
+            ],
+        );
+
+        let err = push_current(&work).expect_err("push without upstream must err");
+        assert!(err.contains("upstream"), "{err}");
+        assert_eq!(err, "no resolvable upstream for current HEAD");
+        assert_eq!(upstream_status(&work).expect("upstream status"), None);
     }
 
     #[test]
