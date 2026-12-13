@@ -351,13 +351,39 @@ pub(crate) struct HighlightCache {
     job: egui::text::LayoutJob,
 }
 
-/// One PDF render worker result: RGBA bytes + dimensions AFTER
-/// downscale to `PDF_MAX_DIMENSION`, or the render/decode error text.
-pub(crate) struct PdfResult {
-    path: PathBuf,
-    page: u32,
-    tag: u64,
-    result: Result<(Vec<u8>, u32, u32), String>,
+/// One message from the PDF worker: a finished page render (RGBA
+/// bytes + dimensions AFTER downscale to `PDF_MAX_DIMENSION`, or
+/// the render/decode error text), or a `Dropped` notice for a
+/// queued request the latest-wins collapse superseded before
+/// rendering. Every enqueued request eventually produces exactly
+/// one of the two, so UI in-flight/pending bookkeeping always
+/// converges (no leaked "Rendering…" entries).
+pub(crate) enum PdfResult {
+    Rendered {
+        path: PathBuf,
+        page: u32,
+        tag: u64,
+        result: Result<(Vec<u8>, u32, u32), String>,
+    },
+    Dropped {
+        path: PathBuf,
+        page: u32,
+        tag: u64,
+    },
+}
+
+impl PdfResult {
+    fn path(&self) -> &Path {
+        match self {
+            PdfResult::Rendered { path, .. } | PdfResult::Dropped { path, .. } => path,
+        }
+    }
+
+    fn page(&self) -> u32 {
+        match self {
+            PdfResult::Rendered { page, .. } | PdfResult::Dropped { page, .. } => *page,
+        }
+    }
 }
 
 /// One render job for the single PDF worker thread. `tag` is a
@@ -370,48 +396,72 @@ pub(crate) struct PdfRequest {
     tag: u64,
 }
 
-/// Collapse drained requests to the latest per path (highest tag),
-/// ordered by tag. Pure reduction, unit-tested.
-fn collapse_pdf_requests(requests: Vec<PdfRequest>) -> Vec<PdfRequest> {
+/// Collapse drained requests to the latest per path (highest tag).
+/// Returns `(survivors, dropped)`, both ordered by tag; every input
+/// request lands in exactly one of the two. The worker sends a
+/// `Dropped` notice for each dropped request (before rendering the
+/// survivors) so the UI can clear its in-flight/pending marks.
+/// Pure reduction, unit-tested.
+fn collapse_requests(requests: Vec<PdfRequest>) -> (Vec<PdfRequest>, Vec<PdfRequest>) {
     let mut latest: HashMap<PathBuf, PdfRequest> = HashMap::new();
+    let mut dropped: Vec<PdfRequest> = Vec::new();
     for req in requests {
         match latest.get(&req.path) {
-            Some(existing) if existing.tag > req.tag => {}
+            Some(existing) if existing.tag > req.tag => dropped.push(req),
             _ => {
-                latest.insert(req.path.clone(), req);
+                if let Some(superseded) = latest.insert(req.path.clone(), req) {
+                    dropped.push(superseded);
+                }
             }
         }
     }
-    let mut out: Vec<PdfRequest> = latest.into_values().collect();
-    out.sort_by_key(|req| req.tag);
-    out
+    let mut survivors: Vec<PdfRequest> = latest.into_values().collect();
+    survivors.sort_by_key(|req| req.tag);
+    dropped.sort_by_key(|req| req.tag);
+    (survivors, dropped)
 }
 
-/// The one app-level PDF worker: unbounded request channel (the
-/// worker's drain-collapse makes backlog harmless — stale queued
-/// pages are dropped before rendering), a results channel, and the
-/// set of `(path, page)` pairs enqueued but not yet drained by the
-/// UI. Only the app state owns the sender, so dropping the app
+/// The single app-level PDF worker: a BOUNDED request queue
+/// (`sync_channel` cap 8, `try_send` on the UI side — a full queue
+/// means "not enqueued", never silently lost: in-flight marking
+/// happens only after a successful enqueue, and the poll-arm ensure
+/// retries next frame), a results channel, and the set of
+/// `(path, page)` pairs enqueued but not yet drained by the UI.
+/// Only the app state owns the sender, so dropping the app
 /// disconnects the worker thread after its current render.
 struct PdfWorker {
-    tx: mpsc::Sender<PdfRequest>,
+    tx: mpsc::SyncSender<PdfRequest>,
     rx: mpsc::Receiver<PdfResult>,
     in_flight: HashSet<(PathBuf, u32)>,
 }
 
 /// Worker thread loop: block on the first request, drain everything
-/// already queued non-blockingly, collapse to latest-per-path, then
-/// render each survivor. Requests arriving mid-render wait in the
-/// channel and collapse on the next drain. A panicking render is
+/// already queued non-blockingly, collapse to latest-per-path, send
+/// a `Dropped` notice for every superseded request, then render
+/// each survivor. Requests arriving mid-render wait in the bounded
+/// queue and collapse on the next drain. A panicking render is
 /// reported as the usual `Err` result (catch_unwind), so the UI's
-/// `pending` bookkeeping always completes.
+/// pending bookkeeping always completes.
 fn pdf_worker_loop(rx: mpsc::Receiver<PdfRequest>, tx: mpsc::Sender<PdfResult>) {
     while let Ok(first) = rx.recv() {
         let mut drained = vec![first];
         while let Ok(more) = rx.try_recv() {
             drained.push(more);
         }
-        for req in collapse_pdf_requests(drained) {
+        let (survivors, dropped) = collapse_requests(drained);
+        for req in dropped {
+            if tx
+                .send(PdfResult::Dropped {
+                    path: req.path,
+                    page: req.page,
+                    tag: req.tag,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        for req in survivors {
             let path = req.path.clone();
             let page = req.page;
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -421,7 +471,7 @@ fn pdf_worker_loop(rx: mpsc::Receiver<PdfRequest>, tx: mpsc::Sender<PdfResult>) 
                 Err(_) => Err("halamannya gagal ditampilkan (render error)".to_string()),
             };
             if tx
-                .send(PdfResult {
+                .send(PdfResult::Rendered {
                     path,
                     page,
                     tag: req.tag,
@@ -1169,7 +1219,7 @@ impl FileManagerApp {
         if self.pdf_worker.is_some() {
             return;
         }
-        let (req_tx, req_rx) = mpsc::channel::<PdfRequest>();
+        let (req_tx, req_rx) = mpsc::sync_channel::<PdfRequest>(8);
         let (res_tx, res_rx) = mpsc::channel::<PdfResult>();
         std::thread::spawn(move || pdf_worker_loop(req_rx, res_tx));
         self.pdf_worker = Some(PdfWorker {
@@ -1185,37 +1235,61 @@ impl FileManagerApp {
             .is_some_and(|worker| worker.in_flight.contains(&(path.to_path_buf(), page)))
     }
 
-    /// Enqueue a page render on the single worker. Returns `false`
-    /// only when a prefetch is skipped by the in-flight cap or the
-    /// send fails; `true` when enqueued or already in flight. Target
-    /// requests always enqueue (the worker's latest-wins collapse
-    /// makes rapid page flips cheap); prefetches stop at 2 in flight.
+    /// Enqueue a page render on the single worker. Returns `true`
+    /// when enqueued or already in flight (a live in-flight request
+    /// always eventually yields a `Rendered` or `Dropped` message,
+    /// which clears the mark). Returns `false` when a prefetch is
+    /// skipped by the in-flight cap, when the bounded queue
+    /// (cap 8) is full, or when the send fails — in those cases
+    /// nothing is marked in-flight, so the caller's pending entry
+    /// (if any) is simply retried by the poll-arm ensure next frame.
+    /// Target requests are never cap-skipped client-side; only the
+    /// bounded queue can defer them, and the ensure converges.
     fn request_pdf_page(&mut self, path: &Path, page: u32, prefetch: bool) -> bool {
         self.ensure_pdf_worker();
-        self.pdf_tag_counter = self.pdf_tag_counter.wrapping_add(1);
-        let tag = self.pdf_tag_counter;
         let key = (path.to_path_buf(), page);
-        let Some(worker) = self.pdf_worker.as_mut() else {
-            return false;
+        // Scope the worker borrow so a disconnected worker can be
+        // dropped (and lazily recreated) below.
+        enum Outcome {
+            Sent,
+            AlreadyInFlight,
+            Skipped,
+            Disconnected,
+        }
+        let outcome = {
+            let Some(worker) = self.pdf_worker.as_mut() else {
+                return false;
+            };
+            if worker.in_flight.contains(&key) {
+                Outcome::AlreadyInFlight
+            } else if prefetch && worker.in_flight.len() >= 2 {
+                Outcome::Skipped
+            } else {
+                self.pdf_tag_counter = self.pdf_tag_counter.wrapping_add(1);
+                let tag = self.pdf_tag_counter;
+                match worker.tx.try_send(PdfRequest {
+                    path: path.to_path_buf(),
+                    page,
+                    dpi: 150,
+                    tag,
+                }) {
+                    Ok(()) => {
+                        worker.in_flight.insert(key.clone());
+                        Outcome::Sent
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => Outcome::Skipped,
+                    Err(mpsc::TrySendError::Disconnected(_)) => Outcome::Disconnected,
+                }
+            }
         };
-        if worker.in_flight.contains(&key) {
-            return true;
+        match outcome {
+            Outcome::Sent | Outcome::AlreadyInFlight => true,
+            Outcome::Skipped => false,
+            Outcome::Disconnected => {
+                self.pdf_worker = None;
+                false
+            }
         }
-        if prefetch && worker.in_flight.len() >= 2 {
-            return false;
-        }
-        worker.in_flight.insert(key.clone());
-        let sent = worker.tx.send(PdfRequest {
-            path: path.to_path_buf(),
-            page,
-            dpi: 150,
-            tag,
-        });
-        if sent.is_err() {
-            worker.in_flight.remove(&key);
-            return false;
-        }
-        true
     }
 
     /// Drain finished worker results into the app-level buffer
@@ -1226,7 +1300,9 @@ impl FileManagerApp {
         let mut incoming: Vec<PdfResult> = Vec::new();
         if let Some(worker) = self.pdf_worker.as_mut() {
             while let Ok(result) = worker.rx.try_recv() {
-                let key = (result.path.clone(), result.page);
+                // Rendered AND Dropped both clear the in-flight mark,
+                // for every path (including closed tabs').
+                let key = (result.path().to_path_buf(), result.page());
                 worker.in_flight.remove(&key);
                 incoming.push(result);
             }
@@ -3415,64 +3491,63 @@ impl FileManagerApp {
                 let mut results: Vec<PdfResult> = Vec::new();
                 let mut remaining: VecDeque<PdfResult> = VecDeque::new();
                 while let Some(result) = self.pdf_pending_results.pop_front() {
-                    if result.path == *pdf_path {
+                    if result.path() == *pdf_path {
                         results.push(result);
                     } else {
                         remaining.push_back(result);
                     }
                 }
                 self.pdf_pending_results = remaining;
-                // Ensure the current page is actually queued: covers
-                // the initial page-1 request (pending from open) and
-                // requests the worker collapse dropped while queued.
-                // A just-extracted result (success or failure) means
-                // this frame neither needs nor retries a new request;
-                // after a failure `pending` no longer holds the page,
-                // so the Retry button owns re-enqueueing.
-                if pending.contains(page)
-                    && !cache.contains_key(page)
-                    && !results.iter().any(|r| r.page == *page)
-                    && !self.pdf_inflight_contains(pdf_path, *page)
-                {
-                    self.request_pdf_page(pdf_path, *page, false);
-                }
                 for result in results {
-                    pending.remove(&result.page);
-                    match result.result {
-                        Ok((rgba, w, h)) => {
+                    let result_page = result.page();
+                    pending.remove(&result_page);
+                    match result {
+                        // Superseded while queued: clear pending, no
+                        // banner, no cache entry. The ensure below
+                        // re-enqueues if this was the current target.
+                        PdfResult::Dropped { .. } => {}
+                        PdfResult::Rendered {
+                            page: result_page,
+                            result: Ok((rgba, w, h)),
+                            ..
+                        } => {
                             let texture = ctx.load_texture(
-                                format!("pdf-{}", result.page),
+                                format!("pdf-{}", result_page),
                                 egui::ColorImage::from_rgba_unmultiplied(
                                     [w as usize, h as usize],
                                     &rgba,
                                 ),
                                 egui::TextureOptions::default(),
                             );
-                            let is_current = result.page == *page;
+                            let is_current = result_page == *page;
                             pdf_cache_insert(
                                 cache,
                                 cache_order,
-                                result.page,
+                                result_page,
                                 texture,
                                 [Some(*page), *displayed_page],
                             );
                             if is_current {
-                                *displayed_page = Some(result.page);
+                                *displayed_page = Some(result_page);
                                 self.reader_page_error = None;
                                 self.pdf_prefetch_neighbors(
                                     pdf_path,
                                     *pages,
-                                    result.page,
+                                    result_page,
                                     cache,
                                     pending,
                                 );
                             }
                         }
-                        Err(err) => {
+                        PdfResult::Rendered {
+                            page: result_page,
+                            result: Err(err),
+                            ..
+                        } => {
                             // Only a failure of the requested page uses
                             // the banner (and keeps the previous page on
                             // screen); prefetch failures stay silent.
-                            if result.page == *page {
+                            if result_page == *page {
                                 if let Some(shown) = *displayed_page {
                                     *page = shown;
                                 }
@@ -3481,6 +3556,20 @@ impl FileManagerApp {
                             }
                         }
                     }
+                }
+                // Ensure the current page is actually queued: covers
+                // the initial page-1 request, requests the worker
+                // collapse dropped (Dropped notice above), lost
+                // buffer entries, and bounded-queue `Full` deferrals.
+                // Runs after result processing, so a failure landing
+                // this frame sets the banner and blocks the ensure —
+                // the Retry button owns re-enqueueing after failures.
+                if !cache.contains_key(page)
+                    && !self.pdf_inflight_contains(pdf_path, *page)
+                    && self.reader_page_error.is_none()
+                {
+                    pending.insert(*page);
+                    self.request_pdf_page(pdf_path, *page, false);
                 }
                 if !pending.is_empty() {
                     ctx.request_repaint_after(Duration::from_millis(50));
@@ -11827,20 +11916,28 @@ mod tests {
             dpi: 150,
             tag,
         };
-        let out = collapse_pdf_requests(vec![
+        let tags = |reqs: &[PdfRequest]| reqs.iter().map(|r| r.tag).collect::<Vec<_>>();
+        // Same path, tags 1,2,3: survivor is tag 3, dropped are 1 and 2.
+        let (survivors, dropped) = collapse_requests(vec![
+            req("/a.pdf", 1, 1),
+            req("/a.pdf", 2, 2),
+            req("/a.pdf", 3, 3),
+        ]);
+        assert_eq!(tags(&survivors), [3]);
+        assert_eq!(tags(&dropped), [1, 2]);
+        // Two paths interleaved: latest per path survives, rest dropped.
+        let (survivors, dropped) = collapse_requests(vec![
             req("/a.pdf", 1, 1),
             req("/a.pdf", 5, 3),
             req("/b.pdf", 2, 2),
             req("/a.pdf", 3, 2),
         ]);
-        assert_eq!(out.len(), 2);
-        // Ordered by tag: /b.pdf (tag 2) then the latest /a.pdf (tag 3).
-        assert_eq!(out[0].path, PathBuf::from("/b.pdf"));
-        assert_eq!(out[0].page, 2);
-        assert_eq!(out[1].path, PathBuf::from("/a.pdf"));
-        assert_eq!(out[1].page, 5);
-        assert_eq!(out[1].tag, 3);
-        assert!(collapse_pdf_requests(Vec::new()).is_empty());
+        assert_eq!(tags(&survivors), [2, 3]);
+        assert_eq!(survivors[0].path, PathBuf::from("/b.pdf"));
+        assert_eq!(survivors[1].page, 5);
+        assert_eq!(tags(&dropped), [1, 2]);
+        let (survivors, dropped) = collapse_requests(Vec::new());
+        assert!(survivors.is_empty() && dropped.is_empty());
     }
 
     #[test]
