@@ -109,6 +109,27 @@ fn haystack_matches(
     }
 }
 
+/// Single-sourced match predicate shared by live search, the pure
+/// in-memory [`search_paths_with_include`], and the streaming cache
+/// scan: a query containing `/` matches the full path, otherwise the
+/// file name. `query_lower` is the once-per-search trimmed/lowercased
+/// needle and `needle_non_ascii` its non-ASCII flag (see
+/// [`haystack_matches`]). Allocation-free on the ASCII fast path:
+/// matching works on raw bytes borrowed from `path`.
+fn path_matches_query(
+    path: &Path,
+    query_lower: &str,
+    query_has_slash: bool,
+    needle_non_ascii: bool,
+) -> bool {
+    if query_has_slash {
+        haystack_matches(path.as_os_str(), query_lower, needle_non_ascii)
+    } else {
+        path.file_name()
+            .is_some_and(|name| haystack_matches(name, query_lower, needle_non_ascii))
+    }
+}
+
 /// Starts a whole-tree filename search on a background thread.
 ///
 /// Matching is case-insensitive: a query containing `/` is matched
@@ -163,8 +184,13 @@ pub fn start_search_filtered(
             .skip_hidden(false)
             .follow_links(false)
             .process_read_dir(move |_depth, _path, _state, children| {
+                // `is_pruned` is false for every non-"/" root, so only
+                // build `dir_entry.path()` (a fresh PathBuf) when the
+                // root is "/", avoiding one allocation per entry here.
                 children.retain(|entry| match entry {
-                    Ok(dir_entry) => !is_pruned(&prune_root, &dir_entry.path()),
+                    Ok(dir_entry) => {
+                        prune_root != Path::new("/") || !is_pruned(&prune_root, &dir_entry.path())
+                    }
                     Err(_) => false,
                 });
             });
@@ -184,15 +210,23 @@ pub fn start_search_filtered(
                 break;
             }
 
-            let path = entry.path();
+            // Filename matching borrows `entry.file_name()` directly, so
+            // the common non-slash case builds no PathBuf (and no String)
+            // per entry; `entry.path()` is built only for slash queries
+            // (whose haystack is the full path) and for actual hits.
+            let mut owned_path: Option<PathBuf> = None;
             let matched = if match_full_path {
-                haystack_matches(path.as_os_str(), &needle, needle_has_non_ascii)
+                let path = entry.path();
+                let matched = haystack_matches(path.as_os_str(), &needle, needle_has_non_ascii);
+                owned_path = Some(path);
+                matched
             } else {
                 haystack_matches(entry.file_name(), &needle, needle_has_non_ascii)
             };
             if !matched {
                 continue;
             }
+            let path = owned_path.unwrap_or_else(|| entry.path());
 
             let is_dir = entry.file_type().is_dir() || (entry.path_is_symlink() && path.is_dir());
             if let Some(include) = &include_filter {
@@ -361,12 +395,7 @@ fn search_paths_with_include(
         if checked.is_multiple_of(CANCEL_CHECK_EVERY) && cancel.load(Ordering::Relaxed) {
             return (hits, false);
         }
-        let matched = if match_full_path {
-            haystack_matches(path.as_os_str(), &needle, needle_has_non_ascii)
-        } else {
-            path.file_name()
-                .is_some_and(|name| haystack_matches(name, &needle, needle_has_non_ascii))
-        };
+        let matched = path_matches_query(path, &needle, match_full_path, needle_has_non_ascii);
         if !matched {
             continue;
         }
@@ -395,26 +424,159 @@ fn search_paths_with_include(
     (hits, false)
 }
 
-/// Stream-read the index cache: one path per line. Returns `None`
-/// (treated as missing, so the caller rebuilds by walking) when the
-/// file is missing, empty, contains no non-empty lines, or cannot be
-/// read. Empty lines are skipped.
-fn read_index_cache(cache_path: &Path) -> Option<Vec<PathBuf>> {
-    let file = std::fs::File::open(cache_path).ok()?;
-    let reader = BufReader::new(file);
-    let mut paths = Vec::new();
-    for line in reader.lines() {
-        let line = line.ok()?;
-        if line.is_empty() {
+/// Outcome of a streaming cache scan (see
+/// [`stream_search_index_cache`]): either the scan already sent its
+/// terminal `Done` (or the receiver went away), or nothing was sent
+/// and the caller must fall back to building the index by walking.
+enum CacheStreamOutcome {
+    Completed,
+    RetryWithBuild,
+}
+
+/// Stream-search the on-disk index cache line-by-line without ever
+/// collecting its lines: memory is O(batch + longest line), so a
+/// ~717MiB / multi-million-line cache is searched in bounded space
+/// instead of materialising every path as a `PathBuf` first.
+///
+/// Lines are read as raw bytes via `read_until(b'\n')` and converted
+/// with `String::from_utf8_lossy` per line. This deliberately avoids
+/// `BufRead::lines`, which errors on the first invalid-UTF-8 line and
+/// would poison the whole cache: a mangled (lossy) path simply does
+/// not exist on disk, so the existence validation below drops it —
+/// the failure self-heals line-by-line. (A cache line containing a
+/// literal U+FFFD filename is valid UTF-8 and round-trips normally;
+/// it too is dropped only if no such file exists.) Line-ending
+/// stripping mirrors `BufRead::lines`: a trailing `\n` is removed,
+/// plus a preceding `\r` (CRLF); a final line without `\n` keeps any
+/// trailing `\r`, exactly as `lines()` does. Empty lines are skipped.
+///
+/// Per line, in order (identical survivor semantics to the previous
+/// collect-then-`search_paths_with_include` cache path): match via
+/// [`path_matches_query`] → existence validation (`symlink_metadata`;
+/// deleted paths are dropped) → include filter if present → cap
+/// counting. Only survivors count toward [`MAX_RESULTS`]. Hits are
+/// emitted in [`BATCH_SIZE`] batches as they accumulate; scanning
+/// stops at the first survivor beyond the cap with
+/// `Done { truncated: true }` (deleted/filtered candidates beyond the
+/// cap never set `truncated`). Cancellation is checked at least every
+/// [`CANCEL_CHECK_EVERY`] lines; on cancel any pending batch is flushed
+/// and `Done { truncated: false }` is sent.
+///
+/// Returns [`CacheStreamOutcome::RetryWithBuild`] — having sent
+/// nothing — when the cache cannot be opened, is empty / has no
+/// non-empty line, or a read error occurs before the first batch was
+/// emitted: the caller then treats the cache as missing and rebuilds
+/// by walking (the historical behaviour). A read error after batches
+/// were already sent cannot be retried without duplicating hits, so
+/// the pending batch is flushed and `Done { truncated: false }` sent
+/// instead; in practice open/read failures (missing file, directory,
+/// permissions) surface on the first read, before any emission.
+fn stream_search_index_cache(
+    cache_path: &Path,
+    needle: &str,
+    cancel: &AtomicBool,
+    include_filter: Option<&HitFilter>,
+    tx: &mpsc::Sender<SearchBatch>,
+) -> CacheStreamOutcome {
+    let Ok(file) = std::fs::File::open(cache_path) else {
+        return CacheStreamOutcome::RetryWithBuild;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let match_full_path = needle.contains('/');
+    let needle_non_ascii = !needle.is_ascii();
+    let mut batch: Vec<SearchHit> = Vec::with_capacity(BATCH_SIZE);
+    let mut total = 0usize;
+    let mut checked = 0usize;
+    let mut saw_nonempty = false;
+    let mut sent_any = false;
+    let mut line_buf: Vec<u8> = Vec::new();
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => {
+                if sent_any {
+                    if !batch.is_empty() {
+                        let _ = tx.send(SearchBatch::Hits(std::mem::take(&mut batch)));
+                    }
+                    let _ = tx.send(SearchBatch::Done { truncated: false });
+                    return CacheStreamOutcome::Completed;
+                }
+                return CacheStreamOutcome::RetryWithBuild;
+            }
+        }
+        checked += 1;
+        if checked.is_multiple_of(CANCEL_CHECK_EVERY) && cancel.load(Ordering::Relaxed) {
+            if !batch.is_empty() && tx.send(SearchBatch::Hits(batch)).is_err() {
+                return CacheStreamOutcome::Completed;
+            }
+            let _ = tx.send(SearchBatch::Done { truncated: false });
+            return CacheStreamOutcome::Completed;
+        }
+        // Strip the line ending exactly like `BufRead::lines`.
+        let mut bytes: &[u8] = &line_buf;
+        if bytes.last() == Some(&b'\n') {
+            bytes = &bytes[..bytes.len() - 1];
+            if bytes.last() == Some(&b'\r') {
+                bytes = &bytes[..bytes.len() - 1];
+            }
+        }
+        if bytes.is_empty() {
             continue;
         }
-        paths.push(PathBuf::from(line));
+        saw_nonempty = true;
+        // Lossy per line (see fn doc): valid UTF-8 borrows with no
+        // allocation; an invalid line becomes a mangled path that the
+        // existence check below drops.
+        let text = String::from_utf8_lossy(bytes);
+        let path = Path::new(text.as_ref());
+        if !path_matches_query(path, needle, match_full_path, needle_non_ascii) {
+            continue;
+        }
+        // Existence before the caller's filter, as in the previous
+        // existence_filter chain: a deleted hit is neither emitted,
+        // counted toward the cap, nor allowed to set `truncated`.
+        if std::fs::symlink_metadata(path).is_err() {
+            continue;
+        }
+        let is_dir = path.is_dir();
+        if let Some(include) = include_filter {
+            if !include(path, is_dir) {
+                continue;
+            }
+        }
+        if total >= MAX_RESULTS {
+            // First survivor beyond the cap: truncated, stop scanning.
+            if !batch.is_empty() {
+                let _ = tx.send(SearchBatch::Hits(batch));
+            }
+            let _ = tx.send(SearchBatch::Done { truncated: true });
+            return CacheStreamOutcome::Completed;
+        }
+        batch.push(SearchHit {
+            path: PathBuf::from(path),
+            is_dir,
+        });
+        total += 1;
+        if batch.len() >= BATCH_SIZE {
+            if tx
+                .send(SearchBatch::Hits(std::mem::take(&mut batch)))
+                .is_err()
+            {
+                return CacheStreamOutcome::Completed;
+            }
+            sent_any = true;
+        }
     }
-    if paths.is_empty() {
-        None
-    } else {
-        Some(paths)
+    if !saw_nonempty {
+        return CacheStreamOutcome::RetryWithBuild;
     }
+    if !batch.is_empty() && tx.send(SearchBatch::Hits(batch)).is_err() {
+        return CacheStreamOutcome::Completed;
+    }
+    let _ = tx.send(SearchBatch::Done { truncated: false });
+    CacheStreamOutcome::Completed
 }
 
 /// Create a fresh temp file for the index cache in `dir` (or the
@@ -522,8 +684,12 @@ fn collect_index_paths(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<Path
         .skip_hidden(false)
         .follow_links(false)
         .process_read_dir(move |_depth, _path, _state, children| {
+            // As in live search: skip the per-entry `path()` build unless
+            // the root is "/" (the only case `is_pruned` can prune).
             children.retain(|entry| match entry {
-                Ok(dir_entry) => !is_pruned(&prune_root, &dir_entry.path()),
+                Ok(dir_entry) => {
+                    prune_root != Path::new("/") || !is_pruned(&prune_root, &dir_entry.path())
+                }
                 Err(_) => false,
             });
         });
@@ -556,9 +722,11 @@ fn collect_index_paths(walk_root: &Path, cancel: &AtomicBool) -> Option<Vec<Path
 ///
 /// Flow: an empty/whitespace query sends `Done { truncated: false }`
 /// immediately with no I/O (mirroring live search). If the cache file
-/// exists, is non-empty and readable, it is stream-read and searched
-/// with [`search_paths`] capped at [`MAX_RESULTS`]. On any cache read
-/// problem the cache is treated as missing and rebuilt by walking
+/// exists, is non-empty and readable, it is stream-searched
+/// line-by-line (see [`stream_search_index_cache`]) capped at
+/// [`MAX_RESULTS`], without loading it all into memory. On any cache
+/// read problem before any hit was emitted, the cache is treated as
+/// missing and rebuilt by walking
 /// `walk_root` with the same walker/prune rules as live search; the
 /// collected paths are then written to the cache atomically (temp
 /// file in the same directory + rename, parent directories created)
@@ -611,27 +779,32 @@ pub fn search_indexed_filtered(
             return;
         }
 
-        let paths = match read_index_cache(&cache_path) {
-            Some(paths) => paths,
-            None => {
-                // Cache miss: drop any poisoned v1 sibling (best effort)
-                // before rebuilding as v2. See `remove_stale_v1_cache`.
-                remove_stale_v1_cache(&cache_path);
-                let Some(built) = collect_index_paths(&walk_root, &cancel) else {
-                    // Cancelled during the build walk: send Done promptly.
-                    let _ = tx.send(SearchBatch::Done { truncated: false });
-                    return;
-                };
-                // Best effort: a write failure must not break the search.
-                let _ = write_index_cache(&cache_path, &built);
-                built
-            }
+        // Fast path: stream the cache line-by-line (bounded memory).
+        // `Completed` means the scan already sent its terminal Done.
+        match stream_search_index_cache(&cache_path, &needle, &cancel, include_filter.as_ref(), &tx)
+        {
+            CacheStreamOutcome::Completed => return,
+            CacheStreamOutcome::RetryWithBuild => {}
+        }
+
+        // Cache miss / unreadable / empty (or a read error before any
+        // batch was emitted): drop any poisoned v1 sibling (best
+        // effort) before rebuilding as v2. See `remove_stale_v1_cache`.
+        remove_stale_v1_cache(&cache_path);
+        let Some(built) = collect_index_paths(&walk_root, &cancel) else {
+            // Cancelled during the build walk: send Done promptly.
+            let _ = tx.send(SearchBatch::Done { truncated: false });
+            return;
         };
+        // Best effort: a write failure must not break the search.
+        let _ = write_index_cache(&cache_path, &built);
 
         // Existence validation chained ahead of the caller's filter:
         // `search_paths_with_include` runs the include predicate
         // BEFORE cap counting / truncation, so deleted hits never
-        // consume cap. Pure `search_paths` is left untouched.
+        // consume cap. Pure `search_paths` is left untouched. The
+        // freshly built list was just collected by the walk, so
+        // searching it in memory (via the shared predicate) is fine.
         let existence_filter: HitFilter = Arc::new(move |path: &Path, is_dir: bool| {
             if std::fs::symlink_metadata(path).is_err() {
                 return false;
@@ -642,7 +815,7 @@ pub fn search_indexed_filtered(
             }
         });
         let (hits, truncated) = search_paths_with_include(
-            &paths,
+            &built,
             &query,
             MAX_RESULTS,
             &cancel,
@@ -1421,6 +1594,187 @@ mod tests {
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert!(hits[0].path.ends_with("match-keep.txt"));
 
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn streaming_indexed_search_handles_invalid_utf8_deleted_and_crlf() {
+        // Manually-written cache (not built by a walk): valid keeper and
+        // CRLF keeper lines survive; deleted, non-matching, invalid-UTF-8,
+        // and literal U+FFFD lines are dropped without poisoning the rest.
+        // walk_root is a separate EMPTY dir, so a rebuild fallback (the old
+        // whole-cache poisoning behaviour) cannot resurrect hits; an
+        // uncached real file must likewise never appear.
+        let files = temp_dir("stream-files");
+        let cache_dir = temp_dir("stream-cache");
+        let walk_root = temp_dir("stream-empty-walk");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let keeper = files.join("keeper-report.txt");
+        let crlf = files.join("crlf-report.txt");
+        let uncached = files.join("uncached-report.txt");
+        fs::write(&keeper, b"x").unwrap();
+        fs::write(&crlf, b"x").unwrap();
+        fs::write(&uncached, b"x").unwrap();
+        let deleted = files.join("gone-report.txt");
+        let ghost = files.join("ghost-\u{FFFD}-report.txt");
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(keeper.as_os_str().as_encoded_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(deleted.as_os_str().as_encoded_bytes());
+        bytes.push(b'\n');
+        bytes.extend_from_slice(b"/nonexistent/other.bin\n");
+        // Invalid-UTF-8 line (raw 0xFF): lossy path will not exist -> dropped.
+        bytes.extend_from_slice(files.as_os_str().as_encoded_bytes());
+        bytes.extend_from_slice(b"/bad-\xff-report.txt\n");
+        // Literal U+FFFD filename (valid UTF-8, nonexistent) -> dropped.
+        bytes.extend_from_slice(ghost.as_os_str().as_encoded_bytes());
+        bytes.push(b'\n');
+        bytes.push(b'\n'); // empty line, skipped
+                           // CRLF-terminated keeper line.
+        bytes.extend_from_slice(crlf.as_os_str().as_encoded_bytes());
+        bytes.extend_from_slice(b"\r\n");
+        fs::write(&cache_path, &bytes).unwrap();
+
+        let (hits, truncated) = collect_indexed(
+            &cache_path,
+            &walk_root,
+            "report",
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!truncated, "{hits:?}");
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().any(|h| h.path == keeper), "{hits:?}");
+        assert!(hits.iter().any(|h| h.path == crlf), "{hits:?}");
+        assert!(!hits.iter().any(|h| h.path == uncached), "{hits:?}");
+        assert!(!hits.iter().any(|h| h.path == deleted), "{hits:?}");
+        assert!(!hits.iter().any(|h| h.path == ghost), "{hits:?}");
+        let _ = fs::remove_dir_all(&files);
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(&walk_root);
+    }
+
+    #[test]
+    fn streaming_indexed_truncated_only_when_survivor_beyond_cap() {
+        // Duplicate lines for one real file are the cheapest survivors:
+        // MAX_RESULTS of them fill the cap exactly.
+        let files = temp_dir("stream-cap-files");
+        let cache_dir = temp_dir("stream-cap-cache");
+        let walk_root = temp_dir("stream-cap-empty-walk");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let keeper = files.join("capmatch.txt");
+        fs::write(&keeper, b"x").unwrap();
+        let keeper_line = format!("{}\n", keeper.display());
+        let deleted_line = format!("{}\n", files.join("gone-capmatch.txt").display());
+
+        // Exactly cap survivors, then only DELETED matches beyond the cap:
+        // not truncated (a deleted/filtered candidate is not a survivor).
+        let mut content = keeper_line.repeat(MAX_RESULTS);
+        content.push_str(&deleted_line.repeat(8));
+        fs::write(&cache_path, &content).unwrap();
+        let (hits, truncated) = collect_indexed(
+            &cache_path,
+            &walk_root,
+            "capmatch",
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(hits.len(), MAX_RESULTS, "{hits:?}");
+        assert!(!truncated);
+
+        // One more SURVIVOR beyond the cap -> truncated, still cap hits.
+        let mut content = keeper_line.repeat(MAX_RESULTS + 1);
+        content.push_str(&deleted_line.repeat(8));
+        fs::write(&cache_path, &content).unwrap();
+        let (hits, truncated) = collect_indexed(
+            &cache_path,
+            &walk_root,
+            "capmatch",
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(hits.len(), MAX_RESULTS, "{hits:?}");
+        assert!(truncated);
+        let _ = fs::remove_dir_all(&files);
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(&walk_root);
+    }
+
+    #[test]
+    fn streaming_indexed_large_cache_completes() {
+        // Perf sanity only (no timing assert): a 50k-line hand-written
+        // cache is scanned to EOF and yields just the matching survivors.
+        let files = temp_dir("stream-large-files");
+        let cache_dir = temp_dir("stream-large-cache");
+        let walk_root = temp_dir("stream-large-empty-walk");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let keeper = files.join("uniqneedle-keeper.txt");
+        fs::write(&keeper, b"x").unwrap();
+        let mut content = String::new();
+        content.push_str(&format!("{}\n", keeper.display()));
+        for i in 0..50_000 {
+            content.push_str(&format!("/nonexistent/zzz{i}.bin\n"));
+        }
+        content.push_str(&format!("{}\n", keeper.display()));
+        fs::write(&cache_path, &content).unwrap();
+        let (hits, truncated) = collect_indexed(
+            &cache_path,
+            &walk_root,
+            "uniqneedle",
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!truncated);
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert!(hits.iter().all(|h| h.path == keeper), "{hits:?}");
+        let _ = fs::remove_dir_all(&files);
+        let _ = fs::remove_dir_all(&cache_dir);
+        let _ = fs::remove_dir_all(&walk_root);
+    }
+
+    #[test]
+    fn streaming_empty_cache_file_falls_back_to_build() {
+        // An existing but empty cache is treated as missing (historical
+        // read_index_cache semantics) and rebuilt by walking.
+        let dir = temp_dir("stream-emptycache-root");
+        let cache_dir = temp_dir("stream-emptycache-cache");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        fs::write(&cache_path, b"").unwrap();
+        fs::write(dir.join("built-needle.txt"), b"x").unwrap();
+        let (hits, truncated) = collect_indexed(
+            &cache_path,
+            &dir,
+            "needle",
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("built-needle.txt"));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn streaming_cache_read_error_falls_back_to_build() {
+        // A directory at cache_path: open succeeds on unix but the first
+        // read fails (EISDIR) before any batch is emitted, so the search
+        // falls back to building by walking (cache write then fails
+        // silently over the directory, which must not break search).
+        let dir = temp_dir("stream-direrr-root");
+        let cache_dir = temp_dir("stream-direrr-cache");
+        let cache_path = cache_dir.join("folder/filename-index-v2.txt");
+        fs::create_dir_all(&cache_path).unwrap();
+        fs::write(dir.join("direrr-needle.txt"), b"x").unwrap();
+        let (hits, truncated) = collect_indexed(
+            &cache_path,
+            &dir,
+            "needle",
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(!truncated);
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert!(hits[0].path.ends_with("direrr-needle.txt"));
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cache_dir);
     }
